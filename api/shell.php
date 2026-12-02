@@ -12,7 +12,9 @@
 // Autenticação:
 //   • Web    → só sessão PHP (tokens da PWA NÃO dão acesso a shells). POST exige header X-PK-Shell: 1.
 //   • Agente → "Authorization: Bearer <token>" ou "X-PK-Agent-Token: <token>".
-// Permissões: só o dono do dispositivo abre shells. Admins vêem todos e podem revogar/apagar.
+// Permissões: dispositivo partilhado (shared=1, por omissão) → qualquer utilizador do PK vê e abre shells
+// (cada um com a sua sessão, registada no histórico). Privado → só o dono. Editar/re-emparelhar: dono;
+// revogar/apagar/actualizar: dono ou admin. O instalador (pair_code) só é mostrado ao dono e aos admins.
 // Se o browser deixar de ler o output durante 90 s a sessão é fechada (fecha o PTY no PC).
 
 header('X-Content-Type-Options: nosniff');
@@ -87,6 +89,7 @@ foreach ([
     'run_as'           => "VARCHAR(64) NULL AFTER notes",
     'update_requested' => "TINYINT(1) NOT NULL DEFAULT 0",
     'update_msg'       => "VARCHAR(255) NULL",
+    'shared'           => "TINYINT(1) NOT NULL DEFAULT 1",   // 1 = todos os utilizadores do PK podem abrir a shell
 ] as $col => $def) {
     $st = $pdo->prepare("SELECT 1 FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='shell_devices' AND COLUMN_NAME=?");
     $st->execute([$col]);
@@ -352,12 +355,19 @@ try {
     $isAdmin = (bool)$st->fetchColumn();
 } catch (PDOException $e) {}
 
-function sh_device(PDO $pdo, int $id, int $uid, bool $isAdmin, bool $ownerOnly = false): array {
+function sh_device(PDO $pdo, int $id, int $uid, bool $isAdmin, string $need = 'manage'): array {
     $st = $pdo->prepare("SELECT * FROM shell_devices WHERE id=?");
     $st->execute([$id]);
     $d = $st->fetch();
     if (!$d) sh_err(404, 'Dispositivo não encontrado');
-    if ((int)$d['owner_id'] !== $uid && ($ownerOnly || !$isAdmin)) sh_err(403, 'Sem permissão para este dispositivo');
+    $owner = (int)$d['owner_id'] === $uid;
+    $ok = match ($need) {
+        'owner'  => $owner,
+        'shell'  => $owner || (int)$d['shared'] === 1,
+        'view'   => $owner || $isAdmin || (int)$d['shared'] === 1,
+        default  => $owner || $isAdmin,   // manage
+    };
+    if (!$ok) sh_err(403, 'Sem permissão para este dispositivo');
     return $d;
 }
 function sh_session(PDO $pdo, int $sid, int $uid): array {
@@ -382,12 +392,15 @@ function sh_pairing_info(array $d): array {
                                      : "$dl && python3 pk_shell_agent.py",
     ];
 }
-function sh_public(array $d, int $uid, array $names): array {
+function sh_public(array $d, int $uid, array $names, bool $isAdmin = false): array {
+    $mine = (int)$d['owner_id'] === $uid;
     $online = $d['token_hash'] && $d['last_seen'] && (time() - strtotime($d['last_seen'])) < SH_ONLINE_SECS;
     return [
         'id' => (int)$d['id'], 'name' => $d['name'], 'notes' => (string)$d['notes'],
         'owner_id' => (int)$d['owner_id'], 'owner' => $names[(int)$d['owner_id']] ?? ('user' . $d['owner_id']),
-        'mine' => (int)$d['owner_id'] === $uid,
+        'mine' => $mine, 'shared' => (bool)($d['shared'] ?? 1),
+        'can_shell' => (bool)$d['token_hash'] && ($mine || (int)($d['shared'] ?? 1) === 1),
+        'can_manage' => $mine || $isAdmin,
         'paired' => (bool)$d['token_hash'], 'online' => $online,
         'hostname' => $d['hostname'], 'os' => $d['os_info'], 'agent_user' => $d['agent_user'],
         'agent_version' => $d['agent_version'], 'last_ip' => $d['last_ip'],
@@ -396,7 +409,7 @@ function sh_public(array $d, int $uid, array $names): array {
         'outdated' => $d['token_hash'] && $d['agent_version'] && version_compare($d['agent_version'], sh_latest_version(), '<'),
         'last_seen' => $d['last_seen'], 'paired_at' => $d['paired_at'], 'created_at' => $d['created_at'],
         'active_sessions' => (int)($d['active_sessions'] ?? 0),
-    ] + sh_pairing_info($d);
+    ] + (($mine || $isAdmin) ? sh_pairing_info($d) : []);
 }
 function sh_names(PDO $pdo): array {
     try { return $pdo->query("SELECT user_id, username FROM user_tokens")->fetchAll(PDO::FETCH_KEY_PAIR); }
@@ -413,9 +426,9 @@ switch ($action) {
     case 'devices': {
         sh_housekeeping($pdo);
         $sql = "SELECT d.*, (SELECT COUNT(*) FROM shell_sessions s WHERE s.device_id=d.id AND s.status IN ('pending','open')) AS active_sessions
-                FROM shell_devices d " . ($isAdmin ? '' : 'WHERE d.owner_id=' . $uid) . " ORDER BY d.owner_id=$uid DESC, d.name";
+                FROM shell_devices d " . ($isAdmin ? '' : 'WHERE d.owner_id=' . $uid . ' OR d.shared=1') . " ORDER BY d.owner_id=$uid DESC, d.name";
         $names = sh_names($pdo);
-        $out = array_map(fn($d) => sh_public($d, $uid, $names), $pdo->query($sql)->fetchAll());
+        $out = array_map(fn($d) => sh_public($d, $uid, $names, $isAdmin), $pdo->query($sql)->fetchAll());
         sh_json(['devices' => $out, 'is_admin' => $isAdmin, 'me' => $uid, 'online_secs' => SH_ONLINE_SECS,
                  'latest_version' => sh_latest_version()]);
     }
@@ -423,20 +436,27 @@ switch ($action) {
         if ($method !== 'POST') sh_err(405, 'POST');
         $name = trim((string)($in['name'] ?? ''));
         if ($name === '') sh_err(400, 'Dá um nome ao computador');
-        $pdo->prepare("INSERT INTO shell_devices (owner_id, name, notes, run_as) VALUES (?, ?, ?, ?)")
-            ->execute([$uid, mb_substr($name, 0, 120), mb_substr((string)($in['notes'] ?? ''), 0, 20000), sh_valid_user($in['run_as'] ?? '')]);
+        $pdo->prepare("INSERT INTO shell_devices (owner_id, name, notes, run_as, shared) VALUES (?, ?, ?, ?, ?)")
+            ->execute([$uid, mb_substr($name, 0, 120), mb_substr((string)($in['notes'] ?? ''), 0, 20000), sh_valid_user($in['run_as'] ?? ''), array_key_exists('shared', $in) ? (!empty($in['shared']) ? 1 : 0) : 1]);
         $id = (int)$pdo->lastInsertId();
         sh_new_pair_code($pdo, $id);
-        sh_json(['device' => sh_public(sh_device($pdo, $id, $uid, $isAdmin), $uid, sh_names($pdo))]);
+        sh_json(['device' => sh_public(sh_device($pdo, $id, $uid, $isAdmin), $uid, sh_names($pdo), $isAdmin)]);
     }
     case 'update': {
         if ($method !== 'POST') sh_err(405, 'POST');
-        $d = sh_device($pdo, (int)($in['id'] ?? 0), $uid, $isAdmin, true);
+        $d = sh_device($pdo, (int)($in['id'] ?? 0), $uid, $isAdmin, 'owner');
         $name = trim((string)($in['name'] ?? $d['name']));
         if ($name === '') sh_err(400, 'Nome vazio');
-        $pdo->prepare("UPDATE shell_devices SET name=?, notes=?, run_as=? WHERE id=?")
+        $pdo->prepare("UPDATE shell_devices SET name=?, notes=?, run_as=?, shared=? WHERE id=?")
             ->execute([mb_substr($name, 0, 120), mb_substr((string)($in['notes'] ?? $d['notes']), 0, 20000),
-                       array_key_exists('run_as', $in) ? sh_valid_user($in['run_as']) : $d['run_as'], $d['id']]);
+                       array_key_exists('run_as', $in) ? sh_valid_user($in['run_as']) : $d['run_as'],
+                       array_key_exists('shared', $in) ? (!empty($in['shared']) ? 1 : 0) : (int)$d['shared'], $d['id']]);
+        if (array_key_exists('shared', $in) && empty($in['shared'])) {   // tornou-se privado → fecha shells de outros
+            $st = $pdo->prepare("SELECT id FROM shell_sessions WHERE device_id=? AND user_id<>? AND status IN ('pending','open')");
+            $st->execute([$d['id'], $uid]);
+            foreach ($st->fetchAll(PDO::FETCH_COLUMN) as $sid)
+                $pdo->prepare("UPDATE shell_sessions SET status='closing', exit_info='Computador deixou de ser partilhado' WHERE id=?")->execute([$sid]);
+        }
         sh_json(['ok' => true]);
     }
     case 'update_agent': {   // pede ao agente que descarregue a versão actual do script
@@ -450,12 +470,12 @@ switch ($action) {
     }
     case 'repair': {   // novo código: invalida o token actual (desliga o agente)
         if ($method !== 'POST') sh_err(405, 'POST');
-        $d = sh_device($pdo, (int)($in['id'] ?? 0), $uid, $isAdmin, true);
+        $d = sh_device($pdo, (int)($in['id'] ?? 0), $uid, $isAdmin, 'owner');
         $pdo->prepare("UPDATE shell_devices SET token_hash=NULL WHERE id=?")->execute([$d['id']]);
         foreach ($pdo->query("SELECT id FROM shell_sessions WHERE device_id=" . (int)$d['id'] . " AND status<>'closed'")->fetchAll(PDO::FETCH_COLUMN) as $sid)
             sh_close_session($pdo, (int)$sid, 'Dispositivo re-emparelhado');
         sh_new_pair_code($pdo, (int)$d['id']);
-        sh_json(['device' => sh_public(sh_device($pdo, (int)$d['id'], $uid, $isAdmin), $uid, sh_names($pdo))]);
+        sh_json(['device' => sh_public(sh_device($pdo, (int)$d['id'], $uid, $isAdmin), $uid, sh_names($pdo), $isAdmin)]);
     }
     case 'revoke': {   // corta o acesso sem gerar código novo
         if ($method !== 'POST') sh_err(405, 'POST');
@@ -475,7 +495,7 @@ switch ($action) {
     }
     case 'open': {
         if ($method !== 'POST') sh_err(405, 'POST');
-        $d = sh_device($pdo, (int)($in['device_id'] ?? 0), $uid, $isAdmin, true);
+        $d = sh_device($pdo, (int)($in['device_id'] ?? 0), $uid, $isAdmin, 'shell');
         if (!$d['token_hash']) sh_err(409, 'O computador ainda não foi emparelhado');
         if (!$d['last_seen'] || time() - strtotime($d['last_seen']) >= SH_ONLINE_SECS) sh_err(409, 'O agente está offline');
         $cols = max(20, min(500, (int)($in['cols'] ?? 80)));
@@ -540,7 +560,7 @@ switch ($action) {
         ]);
     }
     case 'history': {
-        $d = sh_device($pdo, (int)($_GET['device_id'] ?? 0), $uid, $isAdmin);
+        $d = sh_device($pdo, (int)($_GET['device_id'] ?? 0), $uid, $isAdmin, 'view');
         $names = sh_names($pdo);
         $st = $pdo->prepare("SELECT id, user_id, status, created_at, closed_at, exit_info FROM shell_sessions WHERE device_id=? ORDER BY id DESC LIMIT 30");
         $st->execute([$d['id']]);

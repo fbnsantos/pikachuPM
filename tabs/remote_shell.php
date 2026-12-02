@@ -44,7 +44,7 @@
   <div class="alert alert-warning py-2 small">
     <i class="bi bi-shield-exclamation"></i>
     Quem abre a shell tem os mesmos poderes que o utilizador que corre o agente nesse PC — instala-o com um utilizador normal, não root.
-    Só o dono de cada computador pode abrir a shell; os administradores podem revogar o acesso.
+    Por omissão cada computador é <strong>partilhado</strong>: todos os utilizadores do PK podem abrir a shell (com a conta Linux do agente) e cada sessão fica registada com o nome de quem a abriu. O dono pode torná-lo privado; os administradores podem revogar o acesso.
   </div>
   <div id="rsList"><div class="rs-meta">A carregar…</div></div>
 </div>
@@ -62,6 +62,10 @@
         <label class="form-label small mb-0">Utilizador Linux do serviço (opcional)</label>
         <input class="form-control" name="run_as" maxlength="32" pattern="[a-z_][a-z0-9_.\-]*" placeholder="ex: robot — vazio = quem corre o instalador" autocapitalize="off" spellcheck="false">
         <div class="form-text">Se definires, o instalador cria um serviço de sistema (com <code>sudo</code>) que corre como esse utilizador — as shells abertas no PK são dele.</div>
+        <div class="form-check form-switch mt-2">
+          <input class="form-check-input" type="checkbox" name="shared" id="rsNewShared" checked>
+          <label class="form-check-label small" for="rsNewShared">Partilhado: todos os utilizadores do PK podem abrir a shell</label>
+        </div>
       </div>
       <div class="modal-footer"><button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Cancelar</button><button class="btn btn-primary">Criar e gerar instalador</button></div>
     </form>
@@ -144,11 +148,11 @@
         <h6><span class="rs-dot ${cls}" title="${esc(txt)}"></span>${esc(d.name)}</h6>
         <div class="rs-meta">${esc(txt)}${d.active_sessions ? ` · <strong>${d.active_sessions} sessão(ões) aberta(s)</strong>` : ''}</div>
         ${d.paired ? `<div class="rs-meta"><i class="bi bi-pc-display"></i> ${esc(d.agent_user || '')}@${esc(d.hostname || '?')} · ${esc(d.os || '')}</div>` : ''}
-        ${!d.mine ? `<div class="rs-meta"><i class="bi bi-person"></i> ${esc(d.owner)}</div>` : ''}
+        ${d.paired ? `<div class="rs-meta">${d.shared ? '<i class="bi bi-people"></i> Partilhado com todos' : '<i class="bi bi-lock"></i> Privado'}${!d.mine ? ' · dono: ' + esc(d.owner) : ''}</div>` : (!d.mine ? `<div class="rs-meta"><i class="bi bi-person"></i> ${esc(d.owner)}</div>` : '')}
         ${updBadge(d)}
         ${d.notes ? `<div class="rs-notes">${esc(d.notes)}</div>` : ''}
         <div class="rs-actions">
-          ${d.mine && d.paired ? `<button class="btn btn-sm btn-dark" data-act="shell" data-id="${d.id}" ${d.online ? '' : 'disabled'}><i class="bi bi-terminal"></i> Abrir shell</button>` : ''}
+          ${d.can_shell ? `<button class="btn btn-sm btn-dark" data-act="shell" data-id="${d.id}" ${d.online ? '' : 'disabled'}><i class="bi bi-terminal"></i> Abrir shell</button>` : ''}
           <button class="btn btn-sm btn-outline-secondary" data-act="details" data-id="${d.id}">${d.paired ? '<i class="bi bi-info-circle"></i> Detalhes e notas' : '<i class="bi bi-download"></i> Instalador e notas'}</button>
         </div>
       </div>`;
@@ -198,7 +202,7 @@
         <div class="col-sm-6"><div class="rs-meta">Sistema</div><div>${esc(d.os || '—')}</div></div>
         <div class="col-sm-6"><div class="rs-meta">Último IP · agente</div><div>${esc(d.last_ip || '—')} · v${esc(d.agent_version || '?')}
           ${d.outdated ? `<span class="badge bg-warning text-dark">v${esc(LATEST)} disponível</span>` : (d.agent_version === LATEST ? '<span class="badge bg-light text-success border">actual</span>' : '')}</div></div>
-        <div class="col-12">
+        ${d.can_manage ? `<div class="col-12">
           <div class="rs-meta">Actualização remota do agente</div>
           <div class="d-flex flex-wrap align-items-center gap-2">
             ${d.update_requested
@@ -207,7 +211,7 @@
               : `<button class="btn btn-sm ${d.outdated ? 'btn-warning' : 'btn-outline-secondary'}" data-act="update" data-id="${d.id}"><i class="bi bi-arrow-up-circle"></i> ${d.outdated ? 'Atualizar agente para v' + esc(LATEST) : 'Reinstalar v' + esc(LATEST)}</button>`}
             ${d.update_msg ? `<span class="small rs-meta">${esc(d.update_msg)}</span>` : ''}
           </div>
-        </div>
+        </div>` : ''}
         <div class="col-sm-6"><div class="rs-meta">Emparelhado em</div><div>${esc(d.paired_at || '')}</div></div>` : ''}
         ${!d.mine ? `<div class="col-sm-6"><div class="rs-meta">Dono</div><div>${esc(d.owner)}</div></div>` : ''}
       </div>
@@ -219,14 +223,18 @@
         <label class="form-label small mb-0">Utilizador Linux do serviço</label>
         <input class="form-control" name="run_as" value="${esc(d.run_as)}" maxlength="32" ${canEdit ? '' : 'disabled'} placeholder="vazio = quem corre o instalador" autocapitalize="off" spellcheck="false">
         <div class="form-text">${d.paired ? 'Só afecta instalações novas (re-emparelhar). Agora corre como <strong>' + esc(d.agent_user || '?') + '</strong>.' : 'Muda os comandos do instalador acima depois de guardar.'}</div>
-        ${canEdit ? '<button class="btn btn-primary btn-sm mt-2">Guardar notas</button> <span class="small text-success d-none" id="rsSaved">Guardado</span>' : ''}
+        <div class="form-check form-switch mt-2">
+          <input class="form-check-input" type="checkbox" name="shared" id="rsShared" ${d.shared ? 'checked' : ''} ${canEdit ? '' : 'disabled'}>
+          <label class="form-check-label small" for="rsShared">Partilhado: todos os utilizadores do PK podem abrir a shell</label>
+        </div>
+        ${canEdit ? '<button class="btn btn-primary btn-sm mt-2">Guardar</button> <span class="small text-success d-none" id="rsSaved">Guardado</span>' : ''}
       </form>
       <hr>
       <div class="d-flex flex-wrap gap-2">
-        ${d.mine && d.paired ? `<button class="btn btn-sm btn-dark" data-act="shell" data-id="${d.id}" ${d.online ? '' : 'disabled'}><i class="bi bi-terminal"></i> Abrir shell</button>` : ''}
+        ${d.can_shell ? `<button class="btn btn-sm btn-dark" data-act="shell" data-id="${d.id}" ${d.online ? '' : 'disabled'}><i class="bi bi-terminal"></i> Abrir shell</button>` : ''}
         ${d.mine ? `<button class="btn btn-sm btn-outline-primary" data-act="repair" data-id="${d.id}"><i class="bi bi-arrow-repeat"></i> ${d.paired ? 'Re-emparelhar (novo instalador)' : 'Gerar novo código'}</button>` : ''}
-        ${d.paired ? `<button class="btn btn-sm btn-outline-warning" data-act="revoke" data-id="${d.id}"><i class="bi bi-slash-circle"></i> Revogar acesso</button>` : ''}
-        <button class="btn btn-sm btn-outline-danger" data-act="delete" data-id="${d.id}"><i class="bi bi-trash"></i> Apagar</button>
+        ${d.paired && d.can_manage ? `<button class="btn btn-sm btn-outline-warning" data-act="revoke" data-id="${d.id}"><i class="bi bi-slash-circle"></i> Revogar acesso</button>` : ''}
+        ${d.can_manage ? `<button class="btn btn-sm btn-outline-danger" data-act="delete" data-id="${d.id}"><i class="bi bi-trash"></i> Apagar</button>` : ''}
       </div>
       <div class="mt-3"><div class="rs-meta mb-1">Sessões recentes</div><div id="rsHist" class="small rs-meta">…</div></div>`;
     bootstrap.Modal.getOrCreateInstance($('#rsDevModal')).show();
@@ -235,7 +243,7 @@
       ev.preventDefault();
       try {
         const userChanged = f.run_as.value.trim() !== (d.run_as || '');
-        await api('update', {id: d.id, name: f.name.value, notes: f.notes.value, run_as: f.run_as.value});
+        await api('update', {id: d.id, name: f.name.value, notes: f.notes.value, run_as: f.run_as.value, shared: f.shared.checked});
         $('#rsSaved').classList.remove('d-none');
         setTimeout(() => $('#rsSaved')?.classList.add('d-none'), 2000);
         $('#rsDevTitle').textContent = f.name.value;
@@ -391,7 +399,7 @@
     ev.preventDefault();
     const f = ev.target;
     try {
-      const r = await api('create', {name: f.name.value, notes: f.notes.value, run_as: f.run_as.value});
+      const r = await api('create', {name: f.name.value, notes: f.notes.value, run_as: f.run_as.value, shared: f.shared.checked});
       bootstrap.Modal.getInstance($('#rsNewModal')).hide();
       await load();
       openDetails(r.device.id);

@@ -891,6 +891,7 @@ if ($has_local_auth) {
         'research_ideas'             => 'Research Ideas',
         'publication_venues'         => 'Onde Publicar',
         'equipment'                  => 'Infraestrutura',
+        'remote_shell'               => 'Shell remota',
         'prototypes/prototypesv2'    => 'Prototypes',
         'projectos'                  => 'Projects',
         'sprints'                    => 'Sprints',

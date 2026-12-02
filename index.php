@@ -133,6 +133,7 @@ $tabs = [
         'submenu' => [
             'equipment'   => 'Equipamentos',
             'inventario'  => 'Inventário',
+            'remote_shell' => 'Shell remota',
         ]
     ],
     'prototypes/prototypesv2' => 'Prototypes',

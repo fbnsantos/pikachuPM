@@ -43,7 +43,7 @@ API_URL = "__PK_API_URL__"
 PAIR_CODE = "__PK_PAIR_CODE__"
 SERVER_NAME = "__PK_SERVER__"
 
-VERSION = "1.0"
+VERSION = "1.1"
 EXIT_REVOKED = 3
 SERVICE = "pk-broker-agent"
 
@@ -191,10 +191,41 @@ def systemctl(*args):
     return run(["systemctl"] + list(args))
 
 
-def journal(svc, lines=80):
+def mosq_logfiles(conf_dir="/etc/mosquitto"):
+    """Ficheiros de 'log_dest file …' no mosquitto.conf e conf.d — no Debian/Ubuntu os erros vão para lá, não para o journal."""
+    files, confs = [], [conf_dir + "/mosquitto.conf"]
+    try:
+        confs += sorted(os.path.join(conf_dir, "conf.d", f) for f in os.listdir(ROOT + conf_dir + "/conf.d") if f.endswith(".conf"))
+    except OSError:
+        pass
+    for c in confs:
+        for m in re.finditer(r"^\s*log_dest\s+file\s+(\S+)", read_file(c) or "", re.M):
+            if m.group(1) not in files:
+                files.append(m.group(1))
+    return files
+
+
+def tail_file(path, lines):
+    try:
+        with open(ROOT + path, "rb") as f:
+            f.seek(0, 2)
+            f.seek(max(0, f.tell() - 64000))
+            return "\n".join(f.read().decode("utf-8", "replace").splitlines()[-lines:])
+    except OSError as e:
+        return "(não foi possível ler %s: %s)" % (path, e.strerror)
+
+
+def journal(svc, lines=80, since=None):
+    """Journal do serviço (desde 'since', se dado) + o ficheiro de log próprio do mosquitto, se existir."""
     if FAKE_SYSTEMD:
-        return "(simulado) últimas linhas de %s\n" % svc
-    return run(["journalctl", "-u", svc, "-n", str(lines), "--no-pager", "-o", "short-iso"])[1]
+        out = "(simulado) últimas linhas de %s\n" % svc
+    else:
+        cmd = ["journalctl", "-u", svc, "--no-pager", "-o", "short-iso"] + (["--since", since] if since else ["-n", str(lines)])
+        out = "\n".join(run(cmd)[1].splitlines()[-lines:]) + "\n"
+    if "mosquitto" in svc:
+        for lf in mosq_logfiles():
+            out += "\n--- %s (últimas linhas) ---\n%s\n" % (lf, tail_file(lf, 30))
+    return out
 
 
 def svc_state(svc):
@@ -328,6 +359,7 @@ def apply_bundle(cfg, b):
         return True, "Sem alterações nos ficheiros (rev %d)." % rev + ("; " + "; ".join(notes) if notes else "")
 
     failed = []
+    since = time.strftime("%Y-%m-%d %H:%M:%S")
     for svc, how in changed.items():
         if not svc_state(svc)["loaded"]:
             failed.append("%s: serviço não instalado (usa --install-deps)" % svc)
@@ -340,7 +372,7 @@ def apply_bundle(cfg, b):
             rc, out = systemctl("restart", svc)
         time.sleep(0 if FAKE_SYSTEMD else 3)
         if rc != 0 or systemctl("is-active", svc)[0] != 0:
-            failed.append("%s não arrancou:\n%s" % (svc, journal(svc, 25)))
+            failed.append("%s não arrancou:\n%s" % (svc, journal(svc, 40, since)))
 
     if failed:
         for p, old, secret, grp_ in backups:
@@ -351,9 +383,20 @@ def apply_bundle(cfg, b):
                     pass
             else:
                 write_file(p, old, secret, grp_)
+        down = []
         for svc in changed:
             systemctl("restart", svc)
-        return False, "Configuração rev %d recusada — repostos os ficheiros anteriores.\n\n%s" % (rev, "\n\n".join(failed))
+        time.sleep(0 if FAKE_SYSTEMD else 3)
+        for svc in changed:
+            if systemctl("is-active", svc)[0] != 0:
+                down.append(svc)
+        head = "Configuração rev %d recusada — repostos os ficheiros anteriores." % rev
+        if down:
+            head += ("\n\n⚠ ATENÇÃO: %s continua PARADO mesmo com a configuração anterior — o problema não vem da configuração do PK"
+                     " (ex: base de dados de persistência, permissões, porta ocupada). Vê o erro abaixo." % ", ".join(down))
+        else:
+            head += " Os serviços voltaram a arrancar com a configuração anterior."
+        return False, head + "\n\n" + "\n\n".join(failed)
     msg = "Aplicada rev %d: %s." % (rev, ", ".join("%s %s" % (s, "recarregado" if h == "reload" else "reiniciado") for s, h in changed.items()))
     if notes:
         msg += " " + "; ".join(notes)

@@ -92,6 +92,36 @@ function bk_mosq_hash(string $pass): string {
 }
 function bk_mtx_hash(string $pass): string { return 'sha256:' . base64_encode(hash('sha256', $pass, true)); }
 
+// Password cifrada (AES-256-GCM) para se poder ver no PK. Chave: constante PK_BROKER_KEY (config.php)
+// ou ficheiro files/broker/secret.php gerado na 1.ª utilização (PHP → não é servido como texto; fora do git).
+function bk_key(): string {
+    if (defined('PK_BROKER_KEY') && PK_BROKER_KEY) return hash('sha256', PK_BROKER_KEY, true);
+    $f = __DIR__ . '/../files/broker/secret.php';
+    if (!is_file($f)) {
+        @mkdir(dirname($f), 0700, true);
+        $k = base64_encode(random_bytes(32));
+        if (@file_put_contents($f, "<?php\n// Chave das passwords MQTT/WebRTC do PK. Se se perder, as passwords deixam de se poder ver (os hashes continuam válidos).\nreturn '$k';\n", LOCK_EX) === false)
+            throw new RuntimeException('Não foi possível criar ' . $f);
+        @chmod($f, 0600);
+    }
+    $k = base64_decode((string)(include $f), true);
+    if (!$k || strlen($k) !== 32) throw new RuntimeException('Chave inválida em ' . $f);
+    return $k;
+}
+function bk_encrypt(string $plain): ?string {
+    if (!function_exists('openssl_encrypt')) return null;
+    $iv = random_bytes(12);
+    $ct = openssl_encrypt($plain, 'aes-256-gcm', bk_key(), OPENSSL_RAW_DATA, $iv, $tag);
+    return $ct === false ? null : 'v1:' . base64_encode($iv . $tag . $ct);
+}
+function bk_decrypt(?string $enc): ?string {
+    if (!$enc || !str_starts_with($enc, 'v1:') || !function_exists('openssl_decrypt')) return null;
+    $raw = base64_decode(substr($enc, 3), true);
+    if ($raw === false || strlen($raw) < 29) return null;
+    $p = openssl_decrypt(substr($raw, 28), 'aes-256-gcm', bk_key(), OPENSSL_RAW_DATA, substr($raw, 0, 12), substr($raw, 12, 16));
+    return $p === false ? null : $p;
+}
+
 // YAML: strings em JSON (subconjunto válido de YAML)
 function bk_y($v): string {
     if (is_bool($v)) return $v ? 'true' : 'false';
@@ -110,7 +140,7 @@ function bk_load_all(PDO $pdo, int $sid): array {
     $paths  = $q("SELECT * FROM broker_paths WHERE server_id=? ORDER BY name");
     $member = [];
     foreach ($ug as $r) $member[(int)$r['user_id']][] = (int)$r['group_id'];
-    foreach ($users as &$u) { $u['groups'] = $member[(int)$u['id']] ?? []; unset($u['mosq_hash'], $u['mtx_hash_raw']); }
+    foreach ($users as &$u) { $u['groups'] = $member[(int)$u['id']] ?? []; $u['can_view_pass'] = !empty($u['pass_enc']); unset($u['mosq_hash'], $u['mtx_hash_raw'], $u['pass_enc']); }
     unset($u);
     return compact('users', 'groups', 'topics', 'acls', 'paths');
 }

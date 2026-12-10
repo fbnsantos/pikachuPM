@@ -79,6 +79,9 @@ $pdo->exec("CREATE TABLE IF NOT EXISTS broker_users (
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
     UNIQUE KEY uk_user (server_id, username)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci");
+$st = $pdo->prepare("SELECT 1 FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='broker_users' AND COLUMN_NAME='pass_enc'");
+$st->execute();
+if (!$st->fetchColumn()) $pdo->exec("ALTER TABLE broker_users ADD COLUMN pass_enc VARCHAR(400) NULL AFTER mtx_hash");
 $pdo->exec("CREATE TABLE IF NOT EXISTS broker_groups (
     id INT AUTO_INCREMENT PRIMARY KEY,
     server_id INT NOT NULL,
@@ -417,6 +420,7 @@ switch ($action) {
         $pass = (string)($in['password'] ?? '');
         if ($pass !== '' && strlen($pass) < 8) bk_err(400, 'A password tem de ter pelo menos 8 caracteres');
         if (preg_match('/[\r\n:]/', $pass)) bk_err(400, 'A password não pode ter ":" nem quebras de linha');
+        if (strlen($pass) > 128) bk_err(400, 'A password tem no máximo 128 caracteres');
         $id = (int)($in['id'] ?? 0);
         try {
             if ($id) {
@@ -434,7 +438,7 @@ switch ($action) {
             throw $e;
         }
         if ($pass !== '') {
-            $pdo->prepare("UPDATE broker_users SET mosq_hash=?, mtx_hash=?, pass_set_at=NOW() WHERE id=?")->execute([bk_mosq_hash($pass), bk_mtx_hash($pass), $id]);
+            $pdo->prepare("UPDATE broker_users SET mosq_hash=?, mtx_hash=?, pass_enc=?, pass_set_at=NOW() WHERE id=?")->execute([bk_mosq_hash($pass), bk_mtx_hash($pass), bk_encrypt($pass), $id]);
         }
         if (isset($in['groups']) && is_array($in['groups'])) {
             $pdo->prepare("DELETE FROM broker_user_groups WHERE user_id=?")->execute([$id]);
@@ -443,6 +447,16 @@ switch ($action) {
         }
         bk_touch($pdo, $sid);
         bk_json(['id' => $id]);
+    }
+    case 'user_password': {
+        $s = bk_server($pdo, (int)($in['server_id'] ?? 0), $uid, $isAdmin);
+        $st = $pdo->prepare("SELECT pass_enc FROM broker_users WHERE id=? AND server_id=?");
+        $st->execute([(int)($in['id'] ?? 0), (int)$s['id']]);
+        $enc = $st->fetchColumn();
+        if ($enc === false) bk_err(404, 'Utilizador não encontrado');
+        $p = bk_decrypt($enc ?: null);
+        if ($p === null) bk_err(404, $enc ? 'Não foi possível decifrar a password (a chave mudou?). Define uma nova.' : 'Esta password foi definida antes de o PK as guardar. Define uma nova para a poderes ver.');
+        bk_json(['password' => $p]);
     }
     case 'user_delete': {
         $s = bk_server($pdo, (int)($in['server_id'] ?? 0), $uid, $isAdmin);

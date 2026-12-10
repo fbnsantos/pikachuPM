@@ -300,7 +300,8 @@
       <table class="table table-sm bk-table mt-2"><thead><tr><th>Utilizador</th><th>Descrição</th><th>Grupos</th><th>Password</th><th></th></tr></thead><tbody>
       ${D.users.map(u => `<tr class="${+u.enabled ? '' : 'text-muted'}"><td><strong>${esc(u.username)}</strong> ${+u.is_admin ? '<span class="badge bg-danger">admin</span>' : ''} ${+u.enabled ? '' : '<span class="badge bg-secondary">desactivado</span>'}</td>
         <td class="bk-meta">${esc(u.description || '')}</td><td>${u.groups.map(g => `<span class="badge bg-light text-dark border">${esc(gname(g))}</span>`).join(' ')}</td>
-        <td class="bk-meta">${u.pass_set_at ? 'definida ' + esc(u.pass_set_at.slice(0, 10)) : '<span class="text-danger">sem password</span>'}</td>
+        <td class="bk-meta">${u.pass_set_at ? `<span class="bk-pw" data-uid="${u.id}">${u.can_view_pass ? '••••••••' : 'definida ' + esc(u.pass_set_at.slice(0, 10))}</span>
+          ${u.can_view_pass ? `<button class="btn btn-sm btn-link p-0 ms-1" data-act="pw-show" data-id="${u.id}" title="Ver password"><i class="bi bi-eye"></i></button><button class="btn btn-sm btn-link p-0 ms-1" data-act="pw-copy" data-id="${u.id}" title="Copiar password"><i class="bi bi-clipboard"></i></button>` : '<span class="ms-1" title="Definida antes de o PK guardar passwords — define uma nova para a poderes ver">🔒</span>'}` : '<span class="text-danger">sem password</span>'}</td>
         <td class="text-end text-nowrap"><button class="btn btn-sm btn-outline-secondary" data-act="user-edit" data-id="${u.id}"><i class="bi bi-pencil"></i></button> <button class="btn btn-sm btn-outline-danger" data-act="user-del" data-id="${u.id}"><i class="bi bi-trash"></i></button></td></tr>`).join('') || '<tr><td colspan="5" class="bk-meta">Sem utilizadores.</td></tr>'}
       </tbody></table>
       <div class="d-flex align-items-center justify-content-between mt-4"><h6 class="mb-0">Grupos <span class="bk-meta">(para dar os mesmos acessos a vários utilizadores)</span></h6>
@@ -324,7 +325,7 @@
         <div class="col-12"><label class="form-label">${u.id ? 'Nova password (vazio = mantém)' : 'Password *'}</label>
           <div class="input-group"><input class="form-control font-monospace" name="password" minlength="8" ${u.id ? '' : 'required'} autocomplete="new-password">
           <button type="button" class="btn btn-outline-secondary" data-gen>Gerar</button><button type="button" class="btn btn-outline-secondary" data-copypw title="Copiar"><i class="bi bi-clipboard"></i></button></div>
-          <div class="form-text">O PK guarda só o hash: copia a password agora, depois não é possível vê-la.</div></div>
+          <div class="form-text">${u.can_view_pass ? '<a href="#" data-pwform>Ver a password actual</a> · ' : ''}Fica guardada cifrada no PK e pode ser vista depois na lista de utilizadores.</div></div>
         <div class="col-12"><label class="form-label">Grupos</label><div>${D.groups.map(g => `<label class="me-3 small"><input type="checkbox" name="groups" value="${g.id}" ${u.groups.includes(+g.id) ? 'checked' : ''}> ${esc(g.name)}</label>`).join('') || '<span class="bk-meta">Sem grupos (cria em Utilizadores → Grupos).</span>'}</div></div>
         <div class="col-sm-6"><div class="form-check form-switch"><input class="form-check-input" type="checkbox" name="enabled" id="uEn" ${+u.enabled ? 'checked' : ''}><label class="form-check-label small" for="uEn">Activo</label></div></div>
         <div class="col-sm-6"><div class="form-check form-switch"><input class="form-check-input" type="checkbox" name="is_admin" id="uAd" ${+u.is_admin ? 'checked' : ''}><label class="form-check-label small" for="uAd">Administrador (acesso a tudo)</label></div></div>
@@ -335,7 +336,10 @@
     const f = $('#bkModalForm');
     f.querySelector('[data-gen]').onclick = () => { f.password.value = genPass(); f.password.type = 'text'; };
     f.querySelector('[data-copypw]').onclick = () => navigator.clipboard?.writeText(f.password.value);
+    const pf = f.querySelector('[data-pwform]');
+    if (pf) pf.onclick = async e => { e.preventDefault(); try { pf.outerHTML = `<code class="user-select-all">${esc(await getPass(u.id))}</code>`; } catch (er) { toastErr(er); } };
   }
+  const getPass = async id => (await api('user_password', {server_id: D.server.id, id})).password;
   function groupForm(g) {
     g = g || {};
     modal(g.id ? 'Editar grupo' : 'Novo grupo', `
@@ -549,6 +553,14 @@
         case 'save-cfg': saveCfg(); break;
         case 'user-new': userForm(); break;
         case 'user-edit': userForm(find(D.users)); break;
+        case 'pw-show': {
+          const el = document.querySelector(`.bk-pw[data-uid="${id}"]`);
+          if (el.dataset.shown) { el.textContent = '••••••••'; delete el.dataset.shown; b.innerHTML = '<i class="bi bi-eye"></i>'; break; }
+          el.innerHTML = `<code class="user-select-all">${esc(await getPass(id))}</code>`; el.dataset.shown = 1; b.innerHTML = '<i class="bi bi-eye-slash"></i>';
+          break;
+        }
+        case 'pw-copy':
+          await navigator.clipboard.writeText(await getPass(id)); b.innerHTML = '<i class="bi bi-check2"></i>'; setTimeout(() => b.innerHTML = '<i class="bi bi-clipboard"></i>', 1500); break;
         case 'user-del': if (confirm('Apagar o utilizador e os seus acessos?')) { await api('user_delete', {server_id: s.id, id}); await openServer(s.id, true); } break;
         case 'group-new': groupForm(); break;
         case 'group-edit': groupForm(find(D.groups)); break;

@@ -135,6 +135,7 @@ $tabs = [
             'inventario'  => 'Inventário',
             'remote_shell' => 'Shell remota',
             'broker'       => 'MQTT & WebRTC',
+            'shellmq'      => 'ShellMQ',
         ]
     ],
     'prototypes/prototypesv2' => 'Prototypes',

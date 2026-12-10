@@ -380,7 +380,7 @@ switch ($action) {
         $s = bk_server($pdo, (int)($in['id'] ?? 0), $uid, $isAdmin);
         $type = (string)($in['type'] ?? '');
         $arg = (string)($in['arg'] ?? '');
-        if (!in_array($type, ['restart', 'logs', 'status', 'reapply'], true)) bk_err(400, 'Comando desconhecido');
+        if (!in_array($type, ['restart', 'logs', 'status', 'reapply', 'acme_renew'], true)) bk_err(400, 'Comando desconhecido');
         if (in_array($type, ['restart', 'logs'], true) && !in_array($arg, bk_services($s), true)) bk_err(400, 'Serviço não gerido por este servidor');
         $pdo->prepare("INSERT INTO broker_commands (server_id, user_id, type, arg) VALUES (?,?,?,?)")->execute([$s['id'], $uid, $type, $arg ?: null]);
         bk_json(['command_id' => (int)$pdo->lastInsertId()]);
@@ -433,9 +433,37 @@ switch ($action) {
         [$m['certfile'], $m['keyfile']] = bk_cert_paths($m);
         $note = '';
         if (!$m['tls_port'] && !$m['wss_port']) { $m['tls_port'] = 8883; $note = ' Activada a porta MQTT/TLS 8883.'; }
+        $m['acme_domains'] = '';   // certificado carregado substitui o Let's Encrypt
         $pdo->prepare("UPDATE broker_servers SET cert_pem=?, cert_key_enc=?, cert_set_at=NOW(), mqtt_json=?, dirty=1 WHERE id=?")
             ->execute([$cert, $enc, json_encode($m), $s['id']]);
         bk_json(['ok' => true, 'msg' => 'Certificado guardado (' . ($info['cn'] ?? '') . ', válido até ' . date('Y-m-d', $info['valid_to'] ?? 0) . ').' . $note]);
+    }
+    case 'acme_save': {
+        $s = bk_server($pdo, (int)($in['id'] ?? 0), $uid, $isAdmin);
+        $m = bk_cfg($s['mqtt_json'], bk_mqtt_defaults());
+        if (!empty($in['disable'])) {
+            $m['acme_domains'] = '';
+            $pdo->prepare("UPDATE broker_servers SET mqtt_json=?, dirty=1 WHERE id=?")->execute([json_encode($m), $s['id']]);
+            bk_json(['ok' => true]);
+        }
+        $raw = (string)($in['domains'] ?? '');
+        $domains = bk_acme_domains($raw);
+        $bad = array_diff(preg_split('/[\s,;]+/', strtolower($raw), -1, PREG_SPLIT_NO_EMPTY), $domains);
+        if ($bad) bk_err(400, 'Domínio inválido: ' . implode(', ', $bad) . ' (usa nomes DNS públicos, sem wildcards nem IPs)');
+        if (!$domains) bk_err(400, 'Indica pelo menos um domínio (ex: broker.exemplo.pt)');
+        $email = trim((string)($in['email'] ?? ''));
+        if ($email !== '' && !filter_var($email, FILTER_VALIDATE_EMAIL)) bk_err(400, 'Email inválido');
+        if (empty($in['agree'])) bk_err(400, 'Tens de aceitar os termos do Let\'s Encrypt');
+        $method = ($in['method'] ?? '') === 'webroot' ? 'webroot' : 'standalone';
+        $webroot = trim((string)($in['webroot'] ?? ''));
+        if ($method === 'webroot' && !preg_match('~^/[\w./-]+$~', $webroot)) bk_err(400, 'Pasta webroot inválida (ex: /var/www/html)');
+        $m = array_merge($m, ['acme_domains' => implode(' ', $domains), 'acme_email' => $email, 'acme_method' => $method,
+                              'acme_webroot' => $method === 'webroot' ? $webroot : '', 'acme_staging' => !empty($in['staging'])]);
+        [$m['certfile'], $m['keyfile']] = bk_cert_paths($m);
+        $note = '';
+        if (!$m['tls_port'] && !$m['wss_port']) { $m['tls_port'] = 8883; $note = ' Activada a porta MQTT/TLS 8883.'; }
+        $pdo->prepare("UPDATE broker_servers SET mqtt_json=?, cert_pem=NULL, cert_key_enc=NULL, cert_set_at=NULL, dirty=1 WHERE id=?")->execute([json_encode($m), $s['id']]);
+        bk_json(['ok' => true, 'msg' => 'Guardado. Carrega em "Aplicar configuração": o agente pede o certificado e instala-o.' . $note]);
     }
     case 'cert_delete': {
         $s = bk_server($pdo, (int)($in['id'] ?? 0), $uid, $isAdmin);

@@ -296,11 +296,65 @@
       ${fld('mqtt', 'extra', 'Opções extra (linhas do mosquitto.conf)', 'area', {ph: 'max_inflight_messages 20\nmessage_size_limit 1048576'})}
     </div>${saveBar()}`;
   }
+  function acmeBox() {
+    const m = D.server.mqtt, st = D.server.status || {}, a = st.acme;
+    const certfile = m.certfile || m.conf_dir + '/certs/server.crt';
+    const inst = (st.certs || []).find(x => x.path === certfile) || (a && a.live && a.live.exists ? a.live : null);
+    const d = inst && inst.not_after ? daysLeft(inst.not_after) : null;
+    const old = st.agent && st.agent.localeCompare('1.3', undefined, {numeric: true}) < 0;
+    const state = !D.server.paired ? 'O servidor ainda não está emparelhado.'
+      : old ? `<span class="text-warning-emphasis">O agente v${esc(st.agent)} não sabe pedir certificados — atualiza-o para v${esc(LATEST)} (separador Estado).</span>`
+      : !a ? (D.server.dirty || D.server.config_rev > D.server.applied_rev ? 'Ainda não pedido — carrega em <strong>Aplicar configuração</strong>.' : D.server.apply_ok === false ? '<span class="text-danger">O último pedido falhou — vê a mensagem em Estado → Última aplicação.</span>' : 'À espera do agente…')
+      : `Renovação automática: ${a.timer === 'inactive' ? '<span class="text-danger">sem timer do certbot activo!</span>' : '<span class="text-success">' + esc(a.timer) + ' ✔</span>'}`;
+    return `<div class="bk-certbox"><div class="d-flex flex-wrap align-items-start gap-2">
+        <div class="flex-grow-1 small">
+          <div><i class="bi bi-shield-lock"></i> <strong>Let's Encrypt</strong> ${m.acme_staging ? '<span class="badge bg-warning text-dark" title="Certificados de teste, não reconhecidos pelos browsers">staging</span>' : ''}
+            <span class="bk-topic">${esc(m.acme_domains)}</span></div>
+          <div class="bk-meta">Método: ${m.acme_method === 'webroot' ? 'webroot (' + esc(m.acme_webroot) + ')' : 'standalone (porta 80)'} · instalado em <span class="bk-topic">${esc(certfile)}</span></div>
+          ${inst && inst.exists ? `<div class="bk-meta">${esc(inst.subject || '')}${inst.issuer ? ' · emitido por ' + esc(inst.issuer) : ''}</div>
+            ${d !== null ? `<div class="${d < 0 ? 'text-danger fw-semibold' : d < 21 ? 'text-warning-emphasis fw-semibold' : 'bk-meta'}">${d < 0 ? 'Expirou' : 'Válido até'} ${dateOf(inst.not_after)}${d >= 0 ? ' (' + d + ' dias)' : ''}</div>` : ''}` : ''}
+          <div class="mt-1">${state}</div>
+        </div>
+        <button type="button" class="btn btn-sm btn-outline-primary" data-act="acme-form"><i class="bi bi-pencil"></i> Alterar</button>
+        ${a ? `<button type="button" class="btn btn-sm btn-outline-secondary" data-act="acme-renew" ${D.server.online ? '' : 'disabled'} title="certbot renew (só renova se faltarem menos de 30 dias)"><i class="bi bi-arrow-repeat"></i> Renovar</button>` : ''}
+        <button type="button" class="btn btn-sm btn-outline-secondary" data-act="acme-off" title="Deixar de usar o Let's Encrypt"><i class="bi bi-x-lg"></i></button>
+      </div>
+      ${!m.tls_port && !m.wss_port ? '<div class="small text-warning-emphasis mt-1">Nenhuma porta TLS activa — define a porta mqtts e/ou wss abaixo.</div>' : ''}
+      <div id="bkOut" class="mt-2"></div></div>`;
+  }
+  function acmeForm() {
+    const m = D.server.mqtt;
+    modal("Certificado Let's Encrypt", `
+      <div class="alert alert-light border small">O agente instala o <code>certbot</code> no servidor, pede o certificado e copia-o para o mosquitto.
+        O certbot renova-o sozinho (~60 dias) e reinicia o mosquitto. <strong>Requisitos:</strong> o domínio tem de apontar (DNS público) para este servidor e a
+        <strong>porta 80</strong> tem de estar acessível da internet durante a validação.</div>
+      <div class="row g-2">
+        <div class="col-12"><label class="form-label">Domínios *</label><input class="form-control font-monospace" name="domains" value="${esc(m.acme_domains || (D.server.hostname && D.server.hostname.includes('.') ? D.server.hostname : ''))}" required placeholder="broker.exemplo.pt mqtt.exemplo.pt">
+          <div class="form-text">Separados por espaço. O primeiro é o nome principal. Os clientes têm de ligar por um destes nomes (não pelo IP).</div></div>
+        <div class="col-sm-6"><label class="form-label">Email para avisos (opcional)</label><input class="form-control" type="email" name="email" value="${esc(m.acme_email)}" placeholder="avisos de expiração">
+        </div>
+        <div class="col-sm-6"><label class="form-label">Método de validação</label><select class="form-select" name="method">
+          <option value="standalone" ${m.acme_method !== 'webroot' ? 'selected' : ''}>standalone — o certbot usa a porta 80</option>
+          <option value="webroot" ${m.acme_method === 'webroot' ? 'selected' : ''}>webroot — já há um site (nginx/apache) na porta 80</option></select></div>
+        <div class="col-12" id="aWr"><label class="form-label">Pasta do site servido na porta 80</label><input class="form-control font-monospace" name="webroot" value="${esc(m.acme_webroot)}" placeholder="/var/www/html">
+          <div class="form-text">O certbot escreve aí <code>.well-known/acme-challenge/…</code>; o site tem de servir essa pasta em http://domínio/.</div></div>
+        <div class="col-12"><div class="form-check"><input class="form-check-input" type="checkbox" name="staging" id="aStg" ${m.acme_staging ? 'checked' : ''}><label class="form-check-label small" for="aStg">Ambiente de teste (staging) — para experimentar sem gastar os limites do Let's Encrypt; o certificado não é reconhecido pelos browsers</label></div></div>
+        <div class="col-12"><div class="form-check"><input class="form-check-input" type="checkbox" name="agree" id="aTos" required><label class="form-check-label small" for="aTos">Aceito os <a href="https://letsencrypt.org/repository/" target="_blank" rel="noopener">termos do Let's Encrypt</a> (Subscriber Agreement)</label></div></div>
+      </div>`, async f => {
+        const r = await api('acme_save', {id: D.server.id, domains: f.domains.value, email: f.email.value, method: f.method.value, webroot: f.webroot.value, staging: f.staging.checked, agree: f.agree.checked});
+        flash(r.msg);
+      });
+    const f = $('#bkModalForm'), t = () => { $('#aWr').style.display = f.method.value === 'webroot' ? '' : 'none'; f.webroot.required = f.method.value === 'webroot'; };
+    f.method.onchange = t; t();
+  }
   function certBox() {
     const c = D.server.cert, m = D.server.mqtt;
+    if (m.acme_domains) return acmeBox();
     if (!c) return `<div class="bk-certbox d-flex flex-wrap align-items-center gap-2">
         <div class="flex-grow-1 small">${m.certfile && m.keyfile ? `O mosquitto usa <span class="bk-topic">${esc(m.certfile)}</span>, que não é gerido pelo PK (ex: certbot).` : 'Sem certificado.'}
-          <div class="bk-meta">Carrega aqui o certificado (.crt/.pem, de preferência a cadeia completa) e a chave (.key): o PK guarda-os (chave cifrada) e o agente instala-os em <span class="bk-topic">${esc((m.certfile || m.conf_dir + '/certs/server.crt'))}</span> / <span class="bk-topic">${esc((m.keyfile || m.conf_dir + '/certs/server.key'))}</span> ao aplicar.</div></div>
+          <div class="bk-meta"><strong>Let's Encrypt</strong>: o agente pede um certificado gratuito e o certbot renova-o sozinho (precisa de DNS público e porta 80 aberta).
+            Ou carrega um certificado teu (.crt/.pem + .key; a chave fica cifrada no PK). Em ambos os casos fica em <span class="bk-topic">${esc((m.certfile || m.conf_dir + '/certs/server.crt'))}</span> / <span class="bk-topic">${esc((m.keyfile || m.conf_dir + '/certs/server.key'))}</span> ao aplicar.</div></div>
+        <button type="button" class="btn btn-sm btn-primary" data-act="acme-form"><i class="bi bi-magic"></i> Gerar com Let's Encrypt</button>
         <button type="button" class="btn btn-sm btn-outline-primary" data-act="cert-upload"><i class="bi bi-upload"></i> Carregar certificado</button></div>`;
     if (c.invalid) return `<div class="bk-certbox text-danger small">Certificado guardado inválido. <button type="button" class="btn btn-sm btn-outline-primary ms-2" data-act="cert-upload">Substituir</button></div>`;
     const d = daysLeft(c.valid_to);
@@ -678,6 +732,11 @@
           await api('update_agent', {id: s.id, cancel: b.dataset.act === 'update-cancel'}); await openServer(s.id, true); break;
         case 'save-cfg': saveCfg(); break;
         case 'cert-upload': certForm(); break;
+        case 'acme-form': acmeForm(); break;
+        case 'acme-renew': runCommand('acme_renew', ''); break;
+        case 'acme-off':
+          if (!confirm("Deixar de usar o Let's Encrypt? O certificado instalado fica no servidor, mas o PK deixa de o actualizar.")) return;
+          await api('acme_save', {id: s.id, disable: true}); await openServer(s.id, true); break;
         case 'cert-del':
           if (!confirm('Deixar de gerir o certificado no PK? Os ficheiros já instalados no servidor ficam como estão.')) return;
           await api('cert_delete', {id: s.id}); await openServer(s.id, true); break;

@@ -26,7 +26,9 @@ function bk_rand(int $bytes): string { return rtrim(strtr(base64_encode(random_b
 function bk_mqtt_defaults(): array {
     return ['enabled' => true, 'port' => 1883, 'bind' => '', 'ws_enabled' => true, 'ws_port' => 9001,
             'allow_anonymous' => false, 'tls_port' => 0, 'wss_port' => 0, 'certfile' => '', 'keyfile' => '', 'cafile' => '',
-            'conf_dir' => '/etc/mosquitto', 'service' => 'mosquitto', 'extra' => ''];
+            'conf_dir' => '/etc/mosquitto', 'service' => 'mosquitto', 'extra' => '',
+            // Let's Encrypt pelo agente (certbot): domínios separados por espaço/vírgula; vazio = desligado
+            'acme_domains' => '', 'acme_email' => '', 'acme_method' => 'standalone', 'acme_webroot' => '', 'acme_staging' => false];
 }
 function bk_webrtc_defaults(): array {
     return ['enabled' => true, 'http_port' => 8889, 'udp_port' => 8189, 'additional_hosts' => '',
@@ -47,7 +49,9 @@ function bk_clean_cfg(array $in, array $def): array {
         elseif (is_int($d))   $out[$k] = max(0, min(65535, (int)$v));
         else                  $out[$k] = mb_substr(str_replace("\r", '', (string)$v), 0, $k === 'raw_yaml' || $k === 'extra' ? 60000 : 1000);
     }
-    foreach (['conf_dir', 'config_path', 'certfile', 'keyfile', 'cafile', 'record_path'] as $k) {
+    if (isset($out['acme_domains'])) $out['acme_domains'] = implode(' ', bk_acme_domains($out['acme_domains']));
+    if (isset($out['acme_method']) && !in_array($out['acme_method'], ['standalone', 'webroot'], true)) $out['acme_method'] = 'standalone';
+    foreach (['conf_dir', 'config_path', 'certfile', 'keyfile', 'cafile', 'record_path', 'acme_webroot'] as $k) {
         if (isset($out[$k]) && $out[$k] !== '' && !preg_match('~^/[\w./%-]+$~', $out[$k])) bk_err(400, "Caminho inválido em $k (tem de ser absoluto, sem espaços)");
     }
     foreach (['service'] as $k) if (isset($out[$k]) && !preg_match('/^[\w@.-]{1,80}$/', $out[$k])) bk_err(400, 'Nome de serviço inválido');
@@ -188,6 +192,12 @@ function bk_cert_validate(string $cert, string $key, ?string $oldKey): array {
     if ($info && $info['valid_to'] < time()) bk_err(400, 'Este certificado já expirou em ' . date('Y-m-d', $info['valid_to']));
     return [$cert, $key, $info];
 }
+function bk_acme_domains(string $s): array {
+    $out = [];
+    foreach (preg_split('/[\s,;]+/', strtolower($s), -1, PREG_SPLIT_NO_EMPTY) as $d)
+        if (strlen($d) <= 253 && preg_match('/^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/', $d)) $out[] = $d;
+    return array_slice(array_values(array_unique($out)), 0, 20);
+}
 function bk_cert_paths(array $m): array {
     $dir = rtrim($m['conf_dir'], '/');
     return [$m['certfile'] !== '' ? $m['certfile'] : "$dir/certs/server.crt", $m['keyfile'] !== '' ? $m['keyfile'] : "$dir/certs/server.key"];
@@ -242,8 +252,9 @@ function bk_bundle(PDO $pdo, array $srv): array {
         $c .= "listener {$m['port']}" . ($m['bind'] !== '' ? " {$m['bind']}" : '') . "\nprotocol mqtt\n\n";
         if ($m['ws_enabled']) $c .= "listener {$m['ws_port']}" . ($m['bind'] !== '' ? " {$m['bind']}" : '') . "\nprotocol websockets\n\n";
         // TLS: com certificado carregado no PK os caminhos por omissão são <pasta>/certs/server.crt|key
-        $hasCert = !empty($srv['cert_pem']) && !empty($srv['cert_key_enc']);
-        [$certfile, $keyfile] = $hasCert ? bk_cert_paths($m) : [$m['certfile'], $m['keyfile']];
+        $acmeDomains = bk_acme_domains($m['acme_domains']);
+        $hasCert = !$acmeDomains && !empty($srv['cert_pem']) && !empty($srv['cert_key_enc']);
+        [$certfile, $keyfile] = $hasCert || $acmeDomains ? bk_cert_paths($m) : [$m['certfile'], $m['keyfile']];
         if ($certfile && $keyfile) {
             $tls = "certfile $certfile\nkeyfile $keyfile\n" . ($m['cafile'] ? "cafile {$m['cafile']}\n" : '');
             if ($m['tls_port']) $c .= "listener {$m['tls_port']}" . ($m['bind'] !== '' ? " {$m['bind']}" : '') . "\nprotocol mqtt\n$tls\n";
@@ -290,6 +301,9 @@ function bk_bundle(PDO $pdo, array $srv): array {
             if ($key !== null) { $files[$certfile] = $srv['cert_pem']; $files[$keyfile] = $key; }
         }
         $out['mosquitto'] = ['dir' => $dir, 'service' => $m['service'], 'files' => $files];
+        if ($acmeDomains) $out['acme'] = ['cert_name' => 'pk-mosquitto', 'domains' => $acmeDomains, 'email' => $m['acme_email'],
+            'method' => $m['acme_method'], 'webroot' => $m['acme_webroot'], 'staging' => (bool)$m['acme_staging'],
+            'certfile' => $certfile, 'keyfile' => $keyfile, 'service' => $m['service']];
     }
 
     // MediaMTX

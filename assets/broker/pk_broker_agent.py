@@ -18,6 +18,7 @@ Segurança (definida localmente em /etc/pk-broker/agent.json, o PK não a pode a
   allowed_services  serviços que o PK pode reiniciar / ver logs
   allow_run_hooks   false → recusa configurações MediaMTX com runOn* (execução de comandos)
   allow_mosquitto_plugins false → recusa linhas plugin/auth_plugin nas opções extra do mosquitto
+  allow_acme        false → recusa pedidos de certificados Let's Encrypt (certbot)
 
 Só usa a biblioteca padrão do Python (3.6+).
 """
@@ -43,7 +44,7 @@ API_URL = "__PK_API_URL__"
 PAIR_CODE = "__PK_PAIR_CODE__"
 SERVER_NAME = "__PK_SERVER__"
 
-VERSION = "1.2"
+VERSION = "1.3"
 EXIT_REVOKED = 3
 SERVICE = "pk-broker-agent"
 
@@ -61,6 +62,7 @@ DEFAULT_LOCAL = {
     "allowed_services": ["mosquitto", "mediamtx"],
     "allow_run_hooks": False,
     "allow_mosquitto_plugins": False,
+    "allow_acme": True,   # deixa o PK pedir certificados Let's Encrypt (instala o certbot e usa a porta 80 durante segundos)
 }
 
 
@@ -434,6 +436,135 @@ def read_file(real):
         return None
 
 
+# ── Let's Encrypt (certbot) ──────────────────────────────────────────────
+LE_DIR = ROOT + "/etc/letsencrypt"
+DOMAIN_RE = re.compile(r"^(?=.{1,253}$)(\*\.)?([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$")
+
+
+def certbot_bin():
+    for c in (shutil.which("certbot"), "/snap/bin/certbot", "/usr/bin/certbot"):
+        if c and os.path.exists(c):
+            return c
+    return None
+
+
+def certbot_args():
+    # em testes (PK_BROKER_ROOT) o certbot escreve dentro da raiz falsa
+    return ["--config-dir", LE_DIR, "--work-dir", ROOT + "/var/lib/letsencrypt", "--logs-dir", ROOT + "/var/log/letsencrypt"] if ROOT else []
+
+
+def port_busy(port):
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    try:
+        s.bind(("0.0.0.0", port))
+        return False
+    except OSError:
+        return True
+    finally:
+        s.close()
+
+
+def acme_hook_path():
+    return os.path.join(CONFIG_DIR, "acme-deploy-%s.sh" % "mosquitto")
+
+
+def write_acme_hook(a):
+    """Script chamado pelo certbot após cada renovação: copia o certificado para o mosquitto e reinicia-o."""
+    own = "-o mosquitto -g mosquitto " if group_exists("mosquitto") is not None else ""
+    q = lambda x: "'" + x.replace("'", "'\\''") + "'"
+    txt = """#!/bin/sh
+# Gerado pelo PK broker agent — corre após cada renovação Let's Encrypt de %(name)s.
+set -e
+L="${RENEWED_LINEAGE:-%(live)s}"
+install -D -m 640 %(own)s"$L/fullchain.pem" %(cert)s
+install -D -m 640 %(own)s"$L/privkey.pem" %(key)s
+systemctl restart %(svc)s || true
+""" % dict(name=a["cert_name"], live=LE_DIR + "/live/" + a["cert_name"], own=own, cert=q(ROOT + a["certfile"]),
+           key=q(ROOT + a["keyfile"]), svc=q(a["service"]))
+    path = acme_hook_path()
+    os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o700)
+    with os.fdopen(fd, "w") as f:
+        f.write(txt)
+    os.chmod(path, 0o700)
+    return path
+
+
+def acme_obtain(cfg, a):
+    """Garante que existe um certificado Let's Encrypt para os domínios pedidos (certbot certonly --keep-until-expiring).
+    Devolve (fullchain, privkey, nota). Lança ApplyError se não houver certificado nenhum."""
+    if not cfg.get("allow_acme", True):
+        raise ApplyError("pedidos Let's Encrypt desactivados neste servidor (allow_acme em %s)" % CONFIG_FILE)
+    name = a.get("cert_name") or "pk-mosquitto"
+    if not re.match(r"^[\w.-]{1,64}$", name):
+        raise ApplyError("nome de certificado inválido")
+    domains = [d.lower() for d in a.get("domains", [])]
+    if not domains or len(domains) > 20 or not all(DOMAIN_RE.match(d) and not d.startswith("*") for d in domains):
+        raise ApplyError("domínios inválidos: %s" % ", ".join(domains))
+    method = a.get("method", "standalone")
+    for k in ("certfile", "keyfile"):
+        check_path(cfg, a[k])
+    live = LE_DIR + "/live/" + name
+    bin_ = certbot_bin()
+    if not bin_:
+        if not shutil.which("apt-get"):
+            raise ApplyError("certbot não está instalado e não há apt-get — instala o certbot à mão")
+        log("A instalar certbot (apt)…")
+        rc, out = run(["apt-get", "install", "-y", "certbot"], timeout=900)
+        if rc != 0:
+            run(["apt-get", "update"], timeout=900)
+            rc, out = run(["apt-get", "install", "-y", "certbot"], timeout=900)
+        bin_ = certbot_bin()
+        if not bin_:
+            raise ApplyError("falhou a instalação do certbot:\n" + out[-1500:])
+    hook = write_acme_hook(dict(a, cert_name=name))
+    cmd = [bin_, "certonly", "--non-interactive", "--agree-tos", "--keep-until-expiring", "--cert-name", name,
+           "--deploy-hook", hook] + certbot_args()
+    cmd += ["-m", a["email"]] if a.get("email") else ["--register-unsafely-without-email"]
+    if a.get("staging"):
+        cmd.append("--staging")
+    if method == "webroot":
+        wr = a.get("webroot", "")
+        if not re.match(r"^/[\w./-]+$", wr) or ".." in wr or not os.path.isdir(ROOT + wr):
+            raise ApplyError("pasta webroot inválida ou inexistente: %s" % wr)
+        cmd += ["--webroot", "-w", ROOT + wr]
+    else:
+        if port_busy(80) and not FAKE_SYSTEMD:
+            raise ApplyError("a porta 80 está ocupada (nginx/apache?) — o método standalone precisa dela livre. "
+                             "Usa o método webroot com a pasta do site (ex: /var/www/html).")
+        cmd.append("--standalone")
+    for d in domains:
+        cmd += ["-d", d]
+    log("Let's Encrypt: %s" % " ".join(domains))
+    rc, out = run(cmd, timeout=300)
+    cert, key = read_file(live[len(ROOT):] + "/fullchain.pem"), read_file(live[len(ROOT):] + "/privkey.pem")
+    tail = "\n".join(l for l in out.splitlines() if l.strip())[-2500:]
+    if rc != 0:
+        if cert and key and read_file(a["certfile"]):
+            return cert, key, "⚠ Let's Encrypt falhou — mantém-se o certificado actual:\n" + tail
+        raise ApplyError("o certbot não conseguiu obter o certificado para %s:\n%s" % (", ".join(domains), tail))
+    if not cert or not key:
+        raise ApplyError("o certbot terminou mas não encontrei %s/fullchain.pem" % live)
+    cfg["acme_cert_name"] = name
+    renewed = "not yet due" not in out.lower() and "no action taken" not in out.lower()
+    return cert, key, ("certificado Let's Encrypt %s para %s" % ("obtido" if renewed else "em dia", ", ".join(domains)))
+
+
+def acme_status(cfg):
+    name = cfg.get("acme_cert_name")
+    if not name:
+        return None
+    timer = "inactive"
+    for t in ("certbot.timer", "snap.certbot.renew.timer"):
+        if systemctl("is-active", t)[0] == 0:
+            timer = t
+            break
+    if timer == "inactive" and os.path.exists(ROOT + "/etc/cron.d/certbot"):
+        timer = "cron"
+    return {"cert_name": name, "timer": timer, "live": cert_info(LE_DIR[len(ROOT):] + "/live/%s/fullchain.pem" % name)}
+
+
 def apply_bundle(cfg, b):
     """Escreve os ficheiros alterados, reinicia os serviços afectados e faz rollback se algum falhar."""
     rev = b.get("rev", 0)
@@ -453,6 +584,22 @@ def apply_bundle(cfg, b):
             raise ApplyError("serviço %s não está em allowed_services (%s)" % (svc, CONFIG_FILE))
 
     notes, changed = [], {}
+    # Let's Encrypt: obtém/verifica o certificado antes de escrever a configuração que o usa
+    if b.get("acme") and b.get("mosquitto"):
+        a = b["acme"]
+        cert, key, note = acme_obtain(cfg, a)
+        notes.append(note)
+        plan.append(("mosquitto", b["mosquitto"]["service"], a["certfile"], cert, True, "mosquitto"))
+        plan.append(("mosquitto", b["mosquitto"]["service"], a["keyfile"], key, True, "mosquitto"))
+    elif b.get("mosquitto") and cfg.get("acme_cert_name"):
+        name = cfg.pop("acme_cert_name", None)
+        try:   # o certbot continua a renovar, mas o hook deixa de mexer no mosquitto
+            with open(acme_hook_path(), "w") as f:
+                f.write("#!/bin/sh\n# Let's Encrypt desligado no PK — não copia nada para o mosquitto.\nexit 0\n")
+        except OSError:
+            pass
+        notes.append("Let's Encrypt desligado no PK: o mosquitto deixa de receber as renovações. "
+                     "Para apagar o certificado do servidor: sudo certbot delete --cert-name %s" % name)
     # mosquitto.conf tem de incluir conf.d
     if b.get("mosquitto"):
         main = b["mosquitto"]["dir"].rstrip("/") + "/mosquitto.conf"
@@ -479,7 +626,7 @@ def apply_bundle(cfg, b):
         changed[svc] = "reload" if only_auth and prev in (None, "reload") else "restart"
 
     if not changed:
-        return True, "Sem alterações nos ficheiros (rev %d)." % rev + ("; " + "; ".join(notes) if notes else "")
+        return True, "Sem alterações nos ficheiros (rev %d)" % rev + ("; " + "; ".join(notes) if notes else "") + "."
 
     failed = []
     since = time.strftime("%Y-%m-%d %H:%M:%S")
@@ -538,7 +685,7 @@ class Agent:
               "allowed_services": self.cfg["allowed_services"], "allowed_dirs": self.cfg["allowed_dirs"]}
         for s in self.services:
             st["services"][s] = svc_state(s)
-        for k, fn in (("disk", disk_usage), ("big_files", big_files),
+        for k, fn in (("disk", disk_usage), ("big_files", big_files), ("acme", lambda: acme_status(self.cfg)),
                       ("certs", lambda: [cert_info(p) for p in mosq_conf_values("certfile")])):
             try:
                 st[k] = fn()
@@ -567,6 +714,12 @@ class Agent:
             return True, journal(arg, 150)
         if t == "status":
             return True, json.dumps(self.status(), indent=2, ensure_ascii=False)
+        if t == "acme_renew":
+            name, bin_ = self.cfg.get("acme_cert_name"), certbot_bin()
+            if not name or not bin_:
+                return False, "Este servidor não tem certificado Let's Encrypt gerido pelo PK."
+            rc, out = run([bin_, "renew", "--non-interactive", "--cert-name", name] + certbot_args(), timeout=300)
+            return rc == 0, out.strip() or "certbot terminou (código %d)" % rc
         if t == "reapply":
             self.cfg["applied_rev"] = -1
             return True, "A configuração vai ser aplicada de novo."

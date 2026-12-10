@@ -1,0 +1,586 @@
+<?php
+// tabs/broker.php — Infraestrutura → MQTT & WebRTC. Lógica em api/broker.php, agente em assets/broker/pk_broker_agent.py.
+?>
+<style>
+.bk-wrap { max-width: 1400px; }
+.bk-meta { color:#6c757d; font-size:.85em; }
+.bk-grid { display:grid; grid-template-columns:repeat(auto-fill, minmax(320px, 1fr)); gap:12px; }
+.bk-card { border:1px solid #dee2e6; border-radius:10px; padding:14px; background:#fff; display:flex; flex-direction:column; gap:6px; cursor:pointer; }
+.bk-card:hover { border-color:#86b7fe; box-shadow:0 2px 8px rgba(13,110,253,.08); }
+.bk-card h6 { margin:0; font-weight:600; display:flex; gap:8px; align-items:center; }
+.bk-dot { width:10px; height:10px; border-radius:50%; display:inline-block; flex:none; }
+.bk-dot.on { background:#198754; box-shadow:0 0 0 3px rgba(25,135,84,.2); } .bk-dot.off { background:#adb5bd; } .bk-dot.wait { background:#ffc107; } .bk-dot.bad { background:#dc3545; }
+.bk-svc { display:inline-flex; align-items:center; gap:4px; font-size:.8em; padding:1px 8px; border-radius:999px; background:#f1f3f5; margin:0 4px 4px 0; }
+.bk-empty { padding:40px; text-align:center; color:#6c757d; border:1px dashed #ced4da; border-radius:10px; }
+.bk-head { display:flex; flex-wrap:wrap; align-items:center; gap:10px; margin-bottom:10px; }
+.bk-head h4 { margin:0; }
+.bk-apply { margin-left:auto; display:flex; align-items:center; gap:8px; flex-wrap:wrap; }
+.bk-pane { display:none; } .bk-pane.active { display:block; }
+.bk-table td, .bk-table th { vertical-align:middle; font-size:.9em; }
+.bk-code { background:#1e1e1e; color:#d4d4d4; padding:10px; border-radius:6px; font-size:.8em; max-height:420px; overflow:auto; white-space:pre-wrap; word-break:break-all; }
+.bk-cmd { display:flex; gap:6px; } .bk-cmd code { flex:1; display:block; background:#1e1e1e; color:#d4d4d4; padding:8px 10px; border-radius:6px; font-size:.82em; word-break:break-all; white-space:pre-wrap; }
+.bk-topic { font-family: Menlo, Consolas, monospace; font-size:.88em; }
+.bk-tree li { list-style:none; } .bk-tree ul { padding-left:18px; border-left:1px dashed #ced4da; margin-left:6px; }
+.bk-tree .bk-node { display:flex; gap:8px; align-items:center; padding:2px 0; }
+.bk-tree .bk-node:hover .bk-node-act { visibility:visible; } .bk-node-act { visibility:hidden; }
+.bk-form .form-label { font-size:.82em; margin-bottom:0; }
+.bk-badge-dirty { background:#fff3cd; color:#664d03; border:1px solid #ffe69c; }
+</style>
+
+<div class="bk-wrap" id="bkApp"><div class="bk-meta">A carregar…</div></div>
+
+<!-- modal genérico -->
+<div class="modal fade" id="bkModal" tabindex="-1">
+  <div class="modal-dialog modal-lg modal-dialog-scrollable">
+    <form class="modal-content bk-form" id="bkModalForm" autocomplete="off">
+      <div class="modal-header"><h5 class="modal-title" id="bkModalTitle"></h5><button type="button" class="btn-close" data-bs-dismiss="modal"></button></div>
+      <div class="modal-body" id="bkModalBody"></div>
+      <div class="modal-footer"><button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Cancelar</button><button class="btn btn-primary" id="bkModalOk">Guardar</button></div>
+    </form>
+  </div>
+</div>
+
+<script>
+(function () {
+  const API = 'api/broker.php';
+  const $ = (s, r = document) => r.querySelector(s);
+  const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+  const app = $('#bkApp');
+  let LIST = [], LATEST = '', D = null, TAB = 'estado', pollT = 0;
+
+  async function api(action, body, params) {
+    const q = new URLSearchParams(Object.assign({action}, params || {}));
+    const opt = body ? {method:'POST', headers:{'Content-Type':'application/json','X-PK-Broker':'1'}, body: JSON.stringify(body)} : {};
+    opt.credentials = 'same-origin';
+    const r = await fetch(API + '?' + q, opt);
+    let j = {}; try { j = await r.json(); } catch (e) {}
+    if (!r.ok) throw new Error(j.error || ('HTTP ' + r.status));
+    return j;
+  }
+  const toastErr = e => alert(e.message || e);
+  function ago(dt) {
+    if (!dt) return 'nunca';
+    const s = Math.max(0, (Date.now() - new Date(dt.replace(' ', 'T')).getTime()) / 1000);
+    return s < 60 ? 'agora' : s < 3600 ? Math.round(s / 60) + ' min' : s < 86400 ? Math.round(s / 3600) + ' h' : Math.round(s / 86400) + ' dias';
+  }
+  function stateOf(s) {
+    if (!s.paired) return ['wait', 'À espera de emparelhamento'];
+    return s.online ? ['on', 'Online'] : ['off', 'Offline · visto há ' + ago(s.last_seen)];
+  }
+  function svcBadges(s) {
+    const st = s.status && s.status.services || {};
+    return (s.services || []).map(n => {
+      const x = st[n];
+      const cls = !x ? 'off' : !x.loaded ? 'wait' : x.active === 'active' ? 'on' : 'bad';
+      const t = !x ? 'sem informação' : !x.loaded ? 'não instalado' : x.active + (x.sub ? ' (' + x.sub + ')' : '');
+      return `<span class="bk-svc" title="${esc(t)}"><span class="bk-dot ${cls}"></span>${esc(n)}</span>`;
+    }).join('');
+  }
+  function applyBadge(s) {
+    if (!s.paired) return '';
+    if (s.dirty) return '<span class="badge bk-badge-dirty">Alterações por aplicar</span>';
+    if (s.config_rev > s.applied_rev) return '<span class="badge bg-info text-dark">A aplicar…</span>';
+    if (s.apply_ok === false) return '<span class="badge bg-danger">Última aplicação falhou</span>';
+    if (s.config_rev && s.apply_ok) return '<span class="badge bg-light text-success border">Configuração aplicada</span>';
+    return '';
+  }
+
+  // ── Lista ─────────────────────────────────────────────────────
+  async function showList() {
+    D = null; clearTimeout(pollT);
+    try {
+      const j = await api('servers');
+      LIST = j.servers; LATEST = j.latest_version;
+    } catch (e) { app.innerHTML = '<div class="alert alert-danger">' + esc(e.message) + '</div>'; return; }
+    app.innerHTML = `
+      <div class="d-flex flex-wrap align-items-center justify-content-between gap-2 mb-3">
+        <div><h4 class="mb-0"><i class="bi bi-broadcast"></i> MQTT &amp; WebRTC</h4>
+          <div class="bk-meta">Servidores Mosquitto (MQTT) e MediaMTX (WebRTC) geridos pelo PK através de um agente Python instalado como serviço.</div></div>
+        <button class="btn btn-primary" data-act="new"><i class="bi bi-plus-lg"></i> Novo servidor</button>
+      </div>
+      ${LIST.length ? '<div class="bk-grid">' + LIST.map(s => {
+        const [c, t] = stateOf(s);
+        return `<div class="bk-card" data-open="${s.id}">
+          <h6><span class="bk-dot ${c}"></span>${esc(s.name)}</h6>
+          <div class="bk-meta">${esc(t)}${s.hostname ? ' · ' + esc(s.hostname) : ''}</div>
+          <div>${svcBadges(s)}</div>
+          <div class="bk-meta"><i class="bi bi-people"></i> ${s.u} utilizadores · <i class="bi bi-camera-video"></i> ${s.p} caminhos WebRTC</div>
+          <div>${applyBadge(s)} ${s.outdated ? '<span class="badge bg-warning text-dark">Agente v' + esc(s.agent_version) + ' → v' + esc(LATEST) + '</span>' : ''}</div>
+          ${s.notes ? `<div class="bk-meta text-truncate">${esc(s.notes)}</div>` : ''}
+        </div>`;
+      }).join('') + '</div>' : '<div class="bk-empty">Ainda não há servidores.<br><button class="btn btn-outline-primary btn-sm mt-2" data-act="new">Adicionar o primeiro</button></div>'}`;
+    clearTimeout(pollT);
+    pollT = setTimeout(() => { if (!D && !document.hidden) showList(); }, 20000);
+  }
+
+  // ── Detalhe ───────────────────────────────────────────────────
+  async function openServer(id, keepTab) {
+    try { D = await api('server', null, {id}); LATEST = D.latest_version; }
+    catch (e) { toastErr(e); return showList(); }
+    if (!keepTab) TAB = D.server.paired ? 'estado' : 'instalacao';
+    history.replaceState(null, '', '#server=' + id);
+    render();
+    schedule();
+  }
+  function schedule() {
+    clearTimeout(pollT);
+    pollT = setTimeout(async () => {
+      if (!D) return;
+      if (document.hidden || $('#bkModal').classList.contains('show')) return schedule();
+      const id = D.server.id;
+      try { const n = await api('server', null, {id}); if (D && D.server.id === id) { const prev = TAB; D = n; if (prev === 'estado' || prev === 'instalacao') render(); else renderHeader(); } } catch (e) {}
+      schedule();
+    }, 8000);
+  }
+  const TABS = [['estado', 'Estado', 'activity'], ['mqtt', 'MQTT', 'diagram-3'], ['users', 'Utilizadores', 'people'], ['topics', 'Tópicos', 'list-nested'],
+                ['acls', 'Acessos', 'shield-lock'], ['webrtc', 'WebRTC', 'camera-video'], ['instalacao', 'Instalação e notas', 'gear']];
+  function headerHtml() {
+    const s = D.server, [c, t] = stateOf(s);
+    return `<div class="bk-head" id="bkHead">
+        <button class="btn btn-sm btn-outline-secondary" data-act="back"><i class="bi bi-arrow-left"></i></button>
+        <h4><span class="bk-dot ${c}"></span> ${esc(s.name)}</h4>
+        <span class="bk-meta">${esc(t)}${s.hostname ? ' · ' + esc(s.hostname) + ' · ' + esc(s.os || '') : ''}</span>
+        <div class="bk-apply">
+          ${applyBadge(s)}
+          ${s.paired ? `<button class="btn btn-sm ${s.dirty ? 'btn-warning' : 'btn-outline-primary'}" data-act="apply"><i class="bi bi-cloud-upload"></i> Aplicar configuração</button>` : ''}
+        </div>
+      </div>`;
+  }
+  function renderHeader() { const h = $('#bkHead'); if (h) h.outerHTML = headerHtml(); }
+  function render() {
+    app.innerHTML = headerHtml() + `
+      <ul class="nav nav-tabs mb-3">${TABS.map(([k, l, i]) => `<li class="nav-item"><a class="nav-link ${TAB === k ? 'active' : ''}" href="#" data-tab="${k}"><i class="bi bi-${i}"></i> ${l}</a></li>`).join('')}</ul>
+      <div id="bkPane"></div>`;
+    $('#bkPane').innerHTML = ({estado: paneEstado, mqtt: paneMqtt, users: paneUsers, topics: paneTopics, acls: paneAcls, webrtc: paneWebrtc, instalacao: paneInstall})[TAB]();
+  }
+
+  // Estado
+  function paneEstado() {
+    const s = D.server, st = s.status || {};
+    if (!s.paired) return '<div class="alert alert-info">Este servidor ainda não está emparelhado. Vai a <a href="#" data-tab="instalacao">Instalação e notas</a>.</div>';
+    const svc = st.services || {};
+    return `<div class="row g-3">
+      <div class="col-lg-7">
+        <h6>Serviços</h6>
+        <table class="table table-sm bk-table"><thead><tr><th>Serviço</th><th>Estado</th><th>Desde</th><th></th></tr></thead><tbody>
+        ${(s.services || []).map(n => { const x = svc[n] || {}; const ok = x.active === 'active';
+          return `<tr><td><strong>${esc(n)}</strong></td>
+            <td><span class="bk-dot ${!x.active ? 'off' : x.loaded === false ? 'wait' : ok ? 'on' : 'bad'}"></span> ${esc(x.loaded === false ? 'não instalado' : (x.active || '?') + (x.sub ? ' (' + x.sub + ')' : ''))}</td>
+            <td class="bk-meta">${esc(x.since || '')}</td>
+            <td class="text-end text-nowrap">
+              <button class="btn btn-sm btn-outline-danger" data-act="restart" data-svc="${esc(n)}" ${s.online ? '' : 'disabled'}><i class="bi bi-arrow-clockwise"></i> Reiniciar</button>
+              <button class="btn btn-sm btn-outline-secondary" data-act="logs" data-svc="${esc(n)}" ${s.online ? '' : 'disabled'}><i class="bi bi-journal-text"></i> Logs</button>
+            </td></tr>`; }).join('')}
+        </tbody></table>
+        <div id="bkOut"></div>
+        <h6 class="mt-3">Última aplicação de configuração</h6>
+        ${s.applied_at ? `<div class="bk-meta mb-1">rev ${s.applied_rev} · ${esc(s.applied_at)} ${s.apply_ok ? '<span class="text-success">✔</span>' : '<span class="text-danger">✘</span>'}</div>
+          <pre class="bk-code">${esc(s.apply_msg || '')}</pre>` : '<div class="bk-meta">Ainda não foi aplicada nenhuma configuração.</div>'}
+      </div>
+      <div class="col-lg-5">
+        <h6>Servidor</h6>
+        <table class="table table-sm bk-table"><tbody>
+          <tr><td class="bk-meta">Agente</td><td>v${esc(s.agent_version || '?')} ${s.outdated ? `<span class="badge bg-warning text-dark">v${esc(LATEST)} disponível</span>` : ''}</td></tr>
+          <tr><td class="bk-meta">Mosquitto</td><td>${esc((st.tools || {}).mosquitto || '—')}</td></tr>
+          <tr><td class="bk-meta">MediaMTX</td><td>${esc((st.tools || {}).mediamtx || '—')}</td></tr>
+          <tr><td class="bk-meta">IP</td><td>${esc(s.last_ip || '—')}</td></tr>
+          <tr><td class="bk-meta">Uptime</td><td>${st.uptime ? Math.floor(st.uptime / 86400) + ' d ' + Math.floor(st.uptime % 86400 / 3600) + ' h' : '—'}</td></tr>
+          <tr><td class="bk-meta">Pastas permitidas</td><td class="bk-topic">${esc((st.allowed_dirs || []).join(', '))}</td></tr>
+          <tr><td class="bk-meta">Serviços permitidos</td><td class="bk-topic">${esc((st.allowed_services || []).join(', '))}</td></tr>
+        </tbody></table>
+        <div class="d-flex flex-wrap gap-2 align-items-center">
+          ${s.update_requested ? `<span class="small">⏳ Actualização pedida</span> <button class="btn btn-sm btn-link p-0" data-act="update-cancel">cancelar</button>`
+            : `<button class="btn btn-sm ${s.outdated ? 'btn-warning' : 'btn-outline-secondary'}" data-act="update"><i class="bi bi-arrow-up-circle"></i> ${s.outdated ? 'Atualizar agente para v' + esc(LATEST) : 'Reinstalar agente v' + esc(LATEST)}</button>`}
+          <button class="btn btn-sm btn-outline-secondary" data-act="reapply" ${s.online ? '' : 'disabled'}><i class="bi bi-arrow-repeat"></i> Reaplicar configuração</button>
+        </div>
+        ${s.update_msg ? `<div class="bk-meta mt-1">${esc(s.update_msg)}</div>` : ''}
+        <h6 class="mt-3">Comandos recentes</h6>
+        <div class="small">${D.commands.length ? D.commands.map(c => `<div class="d-flex gap-2"><span class="bk-meta">${esc(c.created_at)}</span><span>${esc(c.type)} ${esc(c.arg || '')}</span><span class="bk-meta">${esc(c.user)}</span><span class="${c.status === 'error' ? 'text-danger' : c.status === 'done' ? 'text-success' : 'text-muted'}">${esc(c.status)}</span></div>`).join('') : '<span class="bk-meta">Nenhum.</span>'}</div>
+      </div></div>`;
+  }
+
+  async function runCommand(type, arg) {
+    const out = $('#bkOut');
+    if (out) out.innerHTML = `<div class="bk-meta">⏳ ${esc(type)} ${esc(arg || '')}…</div>`;
+    try {
+      const {command_id} = await api('command', {id: D.server.id, type, arg});
+      for (let i = 0; i < 60; i++) {
+        await new Promise(r => setTimeout(r, 1000));
+        const r = await api('command_result', null, {cid: command_id});
+        if (r.status === 'done' || r.status === 'error') {
+          if ($('#bkOut')) $('#bkOut').innerHTML = `<div class="small mb-1 ${r.status === 'error' ? 'text-danger' : 'text-success'}">${esc(type)} ${esc(arg || '')}: ${r.status === 'error' ? 'erro' : 'ok'}</div><pre class="bk-code">${esc(r.result || '')}</pre>`;
+          return;
+        }
+      }
+      if ($('#bkOut')) $('#bkOut').innerHTML = '<div class="text-warning small">Sem resposta do agente ainda — o resultado aparece em "Comandos recentes".</div>';
+    } catch (e) { if ($('#bkOut')) $('#bkOut').innerHTML = `<div class="text-danger small">${esc(e.message)}</div>`; }
+  }
+
+  // Formulários de configuração (MQTT / WebRTC)
+  function fld(sec, k, label, type = 'text', opt = {}) {
+    const v = D.server[sec][k];
+    const id = `f_${sec}_${k}`;
+    if (type === 'bool') return `<div class="${opt.col || 'col-12'}"><div class="form-check form-switch"><input class="form-check-input" type="checkbox" id="${id}" data-sec="${sec}" data-k="${k}" ${v ? 'checked' : ''}><label class="form-check-label small" for="${id}">${label}</label></div>${opt.help ? `<div class="form-text">${opt.help}</div>` : ''}</div>`;
+    if (type === 'area') return `<div class="${opt.col || 'col-12'}"><label class="form-label" for="${id}">${label}</label><textarea class="form-control font-monospace small" rows="${opt.rows || 4}" id="${id}" data-sec="${sec}" data-k="${k}" placeholder="${esc(opt.ph || '')}">${esc(v)}</textarea>${opt.help ? `<div class="form-text">${opt.help}</div>` : ''}</div>`;
+    return `<div class="${opt.col || 'col-sm-4'}"><label class="form-label" for="${id}">${label}</label><input class="form-control form-control-sm" type="${type}" id="${id}" data-sec="${sec}" data-k="${k}" value="${esc(v)}" placeholder="${esc(opt.ph || '')}">${opt.help ? `<div class="form-text">${opt.help}</div>` : ''}</div>`;
+  }
+  function saveBar() { return `<div class="mt-3 d-flex gap-2 align-items-center"><button class="btn btn-primary btn-sm" data-act="save-cfg">Guardar</button><span class="bk-meta">Depois de guardar, usa <strong>Aplicar configuração</strong> para enviar ao servidor.</span></div>`; }
+  function paneMqtt() {
+    return `<div class="row g-2">
+      ${fld('mqtt', 'enabled', 'Gerir o Mosquitto neste servidor', 'bool')}
+      <div class="col-12"><h6 class="mt-2 mb-0">Listeners</h6></div>
+      ${fld('mqtt', 'port', 'Porta MQTT', 'number', {col: 'col-sm-3'})}
+      ${fld('mqtt', 'bind', 'Endereço (bind)', 'text', {col: 'col-sm-3', ph: 'vazio = todos'})}
+      ${fld('mqtt', 'ws_port', 'Porta WebSockets', 'number', {col: 'col-sm-3'})}
+      <div class="col-sm-3 d-flex align-items-end">${fld('mqtt', 'ws_enabled', 'WebSockets activo', 'bool', {col: ''})}</div>
+      ${fld('mqtt', 'allow_anonymous', 'Permitir clientes anónimos (sem utilizador)', 'bool', {help: 'Os anónimos só acedem aos tópicos com regra "Anónimos" em Acessos.'})}
+      <div class="col-12"><h6 class="mt-2 mb-0">TLS (opcional)</h6></div>
+      ${fld('mqtt', 'tls_port', 'Porta TLS', 'number', {col: 'col-sm-3', help: '0 = desligado (ex: 8883)'})}
+      ${fld('mqtt', 'certfile', 'certfile', 'text', {col: 'col-sm-3', ph: '/etc/mosquitto/certs/server.crt'})}
+      ${fld('mqtt', 'keyfile', 'keyfile', 'text', {col: 'col-sm-3', ph: '/etc/mosquitto/certs/server.key'})}
+      ${fld('mqtt', 'cafile', 'cafile', 'text', {col: 'col-sm-3'})}
+      <div class="col-12"><h6 class="mt-2 mb-0">Avançado</h6></div>
+      ${fld('mqtt', 'conf_dir', 'Pasta do Mosquitto', 'text', {col: 'col-sm-4'})}
+      ${fld('mqtt', 'service', 'Serviço systemd', 'text', {col: 'col-sm-4'})}
+      ${fld('mqtt', 'extra', 'Opções extra (linhas do mosquitto.conf)', 'area', {ph: 'max_inflight_messages 20\nmessage_size_limit 1048576'})}
+    </div>${saveBar()}`;
+  }
+  function paneWebrtc() {
+    const w = D.server.webrtc;
+    return `<div class="row g-2">
+      ${fld('webrtc', 'enabled', 'Gerir o MediaMTX (WebRTC) neste servidor', 'bool')}
+      <div class="col-12"><h6 class="mt-2 mb-0">WebRTC</h6></div>
+      ${fld('webrtc', 'http_port', 'Porta HTTP WebRTC', 'number', {col: 'col-sm-3', help: 'Páginas/WHEP: http://servidor:porta/caminho'})}
+      ${fld('webrtc', 'udp_port', 'Porta UDP (ICE)', 'number', {col: 'col-sm-3'})}
+      ${fld('webrtc', 'additional_hosts', 'IPs/hosts públicos anunciados', 'text', {col: 'col-sm-6', ph: '193.136.1.10, broker.exemplo.pt'})}
+      ${fld('webrtc', 'stun', 'Servidores STUN', 'text', {col: 'col-sm-6'})}
+      ${fld('webrtc', 'turn_url', 'Servidor TURN', 'text', {col: 'col-sm-6', ph: 'turn:turn.exemplo.pt:3478'})}
+      ${fld('webrtc', 'turn_user', 'Utilizador TURN', 'text', {col: 'col-sm-3'})}
+      ${fld('webrtc', 'turn_pass', 'Password TURN', 'text', {col: 'col-sm-3'})}
+      <div class="col-12"><h6 class="mt-2 mb-0">Outros protocolos</h6></div>
+      <div class="col-sm-3 d-flex align-items-end">${fld('webrtc', 'rtsp', 'RTSP', 'bool', {col: ''})}</div>
+      ${fld('webrtc', 'rtsp_port', 'Porta RTSP', 'number', {col: 'col-sm-3'})}
+      <div class="col-sm-3 d-flex align-items-end">${fld('webrtc', 'hls', 'HLS', 'bool', {col: ''})}</div>
+      ${fld('webrtc', 'hls_port', 'Porta HLS', 'number', {col: 'col-sm-3'})}
+      ${fld('webrtc', 'record_path', 'Pasta de gravações', 'text', {col: 'col-sm-6', ph: '/var/lib/mediamtx/recordings'})}
+      ${fld('webrtc', 'config_path', 'Ficheiro de configuração', 'text', {col: 'col-sm-3'})}
+      ${fld('webrtc', 'service', 'Serviço systemd', 'text', {col: 'col-sm-3'})}
+      ${fld('webrtc', 'raw_mode', 'Modo avançado: usar o YAML abaixo em vez do gerado', 'bool', {help: 'Os utilizadores e acessos do PK deixam de ser aplicados ao MediaMTX neste modo.'})}
+      ${w.raw_mode ? fld('webrtc', 'raw_yaml', 'mediamtx.yml', 'area', {rows: 14}) : ''}
+    </div>${saveBar()}
+    <hr><div class="d-flex align-items-center justify-content-between"><h6 class="mb-0">Caminhos (streams)</h6><button class="btn btn-sm btn-outline-primary" data-act="path-new"><i class="bi bi-plus"></i> Caminho</button></div>
+    <table class="table table-sm bk-table mt-2"><thead><tr><th>Caminho</th><th>Fonte</th><th></th><th>Notas</th><th></th></tr></thead><tbody>
+      ${D.paths.map(p => `<tr><td class="bk-topic">${esc(p.name)}</td><td class="bk-topic small">${esc(p.source)}</td>
+        <td>${+p.on_demand ? '<span class="badge bg-light text-dark border">on demand</span>' : ''} ${+p.record ? '<span class="badge bg-danger">REC</span>' : ''}</td>
+        <td class="bk-meta">${esc(p.notes || '')}</td>
+        <td class="text-end text-nowrap"><button class="btn btn-sm btn-outline-secondary" data-act="path-edit" data-id="${p.id}"><i class="bi bi-pencil"></i></button> <button class="btn btn-sm btn-outline-danger" data-act="path-del" data-id="${p.id}"><i class="bi bi-trash"></i></button></td></tr>`).join('') || '<tr><td colspan="5" class="bk-meta">Sem caminhos definidos — qualquer caminho é aceite (all_others), sujeito aos acessos.</td></tr>'}
+    </tbody></table>
+    <div class="bk-meta">Fonte <code>publisher</code> = alguém publica (WHIP/RTSP/OBS); ou um URL (ex: <code>rtsp://user:pass@camera:554/stream</code>).</div>`;
+  }
+  async function saveCfg() {
+    const s = D.server, mqtt = Object.assign({}, s.mqtt), webrtc = Object.assign({}, s.webrtc);
+    document.querySelectorAll('#bkPane [data-sec]').forEach(el => {
+      const tgt = el.dataset.sec === 'mqtt' ? mqtt : webrtc;
+      tgt[el.dataset.k] = el.type === 'checkbox' ? el.checked : el.type === 'number' ? +el.value : el.value;
+    });
+    try { await api('save_server', {id: s.id, mqtt, webrtc}); await openServer(s.id, true); flash('Guardado. Falta aplicar no servidor.'); } catch (e) { toastErr(e); }
+  }
+  function flash(t) {
+    const d = document.createElement('div');
+    d.className = 'alert alert-success py-1 px-2 small position-fixed'; d.style.cssText = 'right:16px;bottom:16px;z-index:2000';
+    d.textContent = t; document.body.appendChild(d); setTimeout(() => d.remove(), 2500);
+  }
+
+  // Utilizadores e grupos
+  const gname = id => (D.groups.find(g => +g.id === +id) || {}).name || '?';
+  const uname = id => (D.users.find(u => +u.id === +id) || {}).username || '?';
+  function paneUsers() {
+    return `<div class="d-flex align-items-center justify-content-between"><h6 class="mb-0">Utilizadores <span class="bk-meta">(servem para MQTT e WebRTC)</span></h6>
+        <button class="btn btn-sm btn-outline-primary" data-act="user-new"><i class="bi bi-person-plus"></i> Utilizador</button></div>
+      <table class="table table-sm bk-table mt-2"><thead><tr><th>Utilizador</th><th>Descrição</th><th>Grupos</th><th>Password</th><th></th></tr></thead><tbody>
+      ${D.users.map(u => `<tr class="${+u.enabled ? '' : 'text-muted'}"><td><strong>${esc(u.username)}</strong> ${+u.is_admin ? '<span class="badge bg-danger">admin</span>' : ''} ${+u.enabled ? '' : '<span class="badge bg-secondary">desactivado</span>'}</td>
+        <td class="bk-meta">${esc(u.description || '')}</td><td>${u.groups.map(g => `<span class="badge bg-light text-dark border">${esc(gname(g))}</span>`).join(' ')}</td>
+        <td class="bk-meta">${u.pass_set_at ? 'definida ' + esc(u.pass_set_at.slice(0, 10)) : '<span class="text-danger">sem password</span>'}</td>
+        <td class="text-end text-nowrap"><button class="btn btn-sm btn-outline-secondary" data-act="user-edit" data-id="${u.id}"><i class="bi bi-pencil"></i></button> <button class="btn btn-sm btn-outline-danger" data-act="user-del" data-id="${u.id}"><i class="bi bi-trash"></i></button></td></tr>`).join('') || '<tr><td colspan="5" class="bk-meta">Sem utilizadores.</td></tr>'}
+      </tbody></table>
+      <div class="d-flex align-items-center justify-content-between mt-4"><h6 class="mb-0">Grupos <span class="bk-meta">(para dar os mesmos acessos a vários utilizadores)</span></h6>
+        <button class="btn btn-sm btn-outline-primary" data-act="group-new"><i class="bi bi-plus"></i> Grupo</button></div>
+      <table class="table table-sm bk-table mt-2"><thead><tr><th>Grupo</th><th>Descrição</th><th>Membros</th><th></th></tr></thead><tbody>
+      ${D.groups.map(g => `<tr><td><strong>${esc(g.name)}</strong></td><td class="bk-meta">${esc(g.description || '')}</td>
+        <td>${D.users.filter(u => u.groups.includes(+g.id)).map(u => esc(u.username)).join(', ') || '<span class="bk-meta">—</span>'}</td>
+        <td class="text-end text-nowrap"><button class="btn btn-sm btn-outline-secondary" data-act="group-edit" data-id="${g.id}"><i class="bi bi-pencil"></i></button> <button class="btn btn-sm btn-outline-danger" data-act="group-del" data-id="${g.id}"><i class="bi bi-trash"></i></button></td></tr>`).join('') || '<tr><td colspan="4" class="bk-meta">Sem grupos.</td></tr>'}
+      </tbody></table>`;
+  }
+  function genPass() {
+    const a = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789', b = new Uint32Array(20);
+    crypto.getRandomValues(b); return Array.from(b, x => a[x % a.length]).join('');
+  }
+  function userForm(u) {
+    u = u || {enabled: 1, groups: []};
+    modal(u.id ? 'Editar utilizador' : 'Novo utilizador', `
+      <div class="row g-2">
+        <div class="col-sm-5"><label class="form-label">Utilizador *</label><input class="form-control" name="username" value="${esc(u.username || '')}" required pattern="[A-Za-z0-9_.@-]+" autocapitalize="off" spellcheck="false"></div>
+        <div class="col-sm-7"><label class="form-label">Descrição</label><input class="form-control" name="description" value="${esc(u.description || '')}" placeholder="ex: robot AgRob, dashboard, câmara 1"></div>
+        <div class="col-12"><label class="form-label">${u.id ? 'Nova password (vazio = mantém)' : 'Password *'}</label>
+          <div class="input-group"><input class="form-control font-monospace" name="password" minlength="8" ${u.id ? '' : 'required'} autocomplete="new-password">
+          <button type="button" class="btn btn-outline-secondary" data-gen>Gerar</button><button type="button" class="btn btn-outline-secondary" data-copypw title="Copiar"><i class="bi bi-clipboard"></i></button></div>
+          <div class="form-text">O PK guarda só o hash: copia a password agora, depois não é possível vê-la.</div></div>
+        <div class="col-12"><label class="form-label">Grupos</label><div>${D.groups.map(g => `<label class="me-3 small"><input type="checkbox" name="groups" value="${g.id}" ${u.groups.includes(+g.id) ? 'checked' : ''}> ${esc(g.name)}</label>`).join('') || '<span class="bk-meta">Sem grupos (cria em Utilizadores → Grupos).</span>'}</div></div>
+        <div class="col-sm-6"><div class="form-check form-switch"><input class="form-check-input" type="checkbox" name="enabled" id="uEn" ${+u.enabled ? 'checked' : ''}><label class="form-check-label small" for="uEn">Activo</label></div></div>
+        <div class="col-sm-6"><div class="form-check form-switch"><input class="form-check-input" type="checkbox" name="is_admin" id="uAd" ${+u.is_admin ? 'checked' : ''}><label class="form-check-label small" for="uAd">Administrador (acesso a tudo)</label></div></div>
+      </div>`, async f => {
+        await api('user_save', {server_id: D.server.id, id: u.id || 0, username: f.username.value, description: f.description.value, password: f.password.value,
+          enabled: f.enabled.checked, is_admin: f.is_admin.checked, groups: [...f.querySelectorAll('[name=groups]:checked')].map(x => +x.value)});
+      });
+    const f = $('#bkModalForm');
+    f.querySelector('[data-gen]').onclick = () => { f.password.value = genPass(); f.password.type = 'text'; };
+    f.querySelector('[data-copypw]').onclick = () => navigator.clipboard?.writeText(f.password.value);
+  }
+  function groupForm(g) {
+    g = g || {};
+    modal(g.id ? 'Editar grupo' : 'Novo grupo', `
+      <div class="row g-2">
+        <div class="col-sm-5"><label class="form-label">Nome *</label><input class="form-control" name="name" value="${esc(g.name || '')}" required pattern="[A-Za-z0-9_.@-]+"></div>
+        <div class="col-sm-7"><label class="form-label">Descrição</label><input class="form-control" name="description" value="${esc(g.description || '')}"></div>
+        <div class="col-12"><label class="form-label">Membros</label><div>${D.users.map(u => `<label class="me-3 small"><input type="checkbox" name="members" value="${u.id}" ${u.groups.includes(+g.id) ? 'checked' : ''}> ${esc(u.username)}</label>`).join('') || '<span class="bk-meta">Sem utilizadores.</span>'}</div></div>
+      </div>`, async f => {
+        await api('group_save', {server_id: D.server.id, id: g.id || 0, name: f.name.value, description: f.description.value,
+          members: [...f.querySelectorAll('[name=members]:checked')].map(x => +x.value)});
+      });
+  }
+
+  // Tópicos (árvore)
+  function paneTopics() {
+    const tree = {};
+    D.topics.forEach(t => { let n = tree; t.path.split('/').forEach(p => { n[p] = n[p] || {_: {}}; n = n[p]._; }); });
+    const byPath = Object.fromEntries(D.topics.map(t => [t.path, t]));
+    const aclCount = p => D.acls.filter(a => a.service === 'mqtt' && (a.target === p || (+a.subtree && (p + '/').startsWith(a.target.replace(/\/?#$/, '') + '/')))).length;
+    const walk = (node, prefix) => '<ul>' + Object.keys(node).sort().map(k => {
+      const p = prefix ? prefix + '/' + k : k, t = byPath[p];
+      return `<li><div class="bk-node"><span class="bk-topic">${esc(k)}</span>${t ? `<span class="bk-meta">${esc(t.description || '')}</span>` : '<span class="bk-meta fst-italic">(nível)</span>'}
+        ${aclCount(p) ? `<span class="badge bg-light text-dark border" title="regras de acesso que cobrem este tópico">${aclCount(p)} acesso(s)</span>` : ''}
+        <span class="bk-node-act">
+          <button class="btn btn-sm btn-link p-0" data-act="topic-new" data-parent="${esc(p)}" title="Subtópico"><i class="bi bi-plus-circle"></i></button>
+          <button class="btn btn-sm btn-link p-0" data-act="acl-new" data-target="${esc(p)}" title="Dar acesso"><i class="bi bi-shield-plus"></i></button>
+          ${t ? `<button class="btn btn-sm btn-link p-0" data-act="topic-edit" data-id="${t.id}"><i class="bi bi-pencil"></i></button><button class="btn btn-sm btn-link p-0 text-danger" data-act="topic-del" data-id="${t.id}"><i class="bi bi-trash"></i></button>` : ''}
+        </span></div>${walk(node[k]._, p)}</li>`;
+    }).join('') + '</ul>';
+    return `<div class="d-flex align-items-center justify-content-between"><div><h6 class="mb-0">Árvore de tópicos</h6>
+        <div class="bk-meta">Documenta os tópicos e subtópicos usados neste broker. Os acessos dão-se em <a href="#" data-tab="acls">Acessos</a> (com <code>+</code> e <code>#</code>).</div></div>
+        <button class="btn btn-sm btn-outline-primary" data-act="topic-new"><i class="bi bi-plus"></i> Tópico</button></div>
+      <div class="bk-tree mt-2">${D.topics.length ? walk(tree, '') : '<div class="bk-meta">Ainda sem tópicos. Ex: <code>robots/agrob/telemetria</code>.</div>'}</div>`;
+  }
+  function topicForm(t, parent) {
+    t = t || {path: parent ? parent + '/' : ''};
+    modal(t.id ? 'Editar tópico' : 'Novo tópico', `
+      <label class="form-label">Tópico *</label><input class="form-control font-monospace" name="path" value="${esc(t.path)}" required placeholder="robots/agrob/telemetria">
+      <div class="form-text">Os níveis intermédios aparecem automaticamente na árvore.</div>
+      <label class="form-label mt-2">Descrição</label><input class="form-control" name="description" value="${esc(t.description || '')}" placeholder="formato da mensagem, frequência, quem publica…">`,
+      async f => { await api('topic_save', {server_id: D.server.id, id: t.id || 0, path: f.path.value, description: f.description.value}); });
+  }
+
+  // Acessos
+  function subjLabel(a) {
+    return a.subject_type === 'all' ? '<i class="bi bi-people-fill"></i> Todos os utilizadores'
+      : a.subject_type === 'anon' ? '<i class="bi bi-incognito"></i> Anónimos'
+      : a.subject_type === 'group' ? '<i class="bi bi-collection"></i> ' + esc(gname(a.subject_id))
+      : '<i class="bi bi-person"></i> ' + esc(uname(a.subject_id));
+  }
+  const ACC = {mqtt: {read: 'Ler (subscrever)', write: 'Escrever (publicar)', readwrite: 'Ler e escrever', deny: 'Negar'}, webrtc: {read: 'Ver', publish: 'Publicar', readpublish: 'Ver e publicar'}};
+  function aclTarget(a) {
+    if (a.service === 'mqtt') return esc(a.target) + (+a.subtree && a.target !== '#' && !a.target.endsWith('/#') ? '<span class="text-primary">/#</span>' : '');
+    return a.target === '*' ? '<em>todos os caminhos</em>' : esc(a.target) + (+a.subtree ? '<span class="text-primary">/…</span>' : '');
+  }
+  function paneAcls() {
+    const tbl = svc => {
+      const rows = D.acls.filter(a => a.service === svc);
+      return `<table class="table table-sm bk-table"><thead><tr><th>Quem</th><th>${svc === 'mqtt' ? 'Tópico' : 'Caminho'}</th><th>Acesso</th><th></th></tr></thead><tbody>
+        ${rows.map(a => `<tr><td>${subjLabel(a)}</td><td class="bk-topic">${aclTarget(a)}</td>
+          <td><span class="badge ${a.access === 'deny' ? 'bg-danger' : a.access.includes('write') || a.access.includes('publish') ? 'bg-primary' : 'bg-success'}">${esc(ACC[svc][a.access] || a.access)}</span></td>
+          <td class="text-end text-nowrap"><button class="btn btn-sm btn-outline-secondary" data-act="acl-edit" data-id="${a.id}"><i class="bi bi-pencil"></i></button> <button class="btn btn-sm btn-outline-danger" data-act="acl-del" data-id="${a.id}"><i class="bi bi-trash"></i></button></td></tr>`).join('') || `<tr><td colspan="4" class="bk-meta">Sem regras.</td></tr>`}
+        </tbody></table>`;
+    };
+    return `<div class="alert alert-light border small mb-3">Sem regra, um utilizador não tem acesso (excepto os marcados como <strong>admin</strong>).
+        Nos tópicos MQTT: <code>+</code> = um nível, <code>#</code> = tudo abaixo; "incluir subtópicos" acrescenta <code>/#</code>.
+        <code>%u</code> = nome do utilizador (ex: <code>robots/%u/#</code> dá a cada robot só o seu ramo); <code>%c</code> = client id, só em regras para "Todos".</div>
+      <div class="d-flex align-items-center justify-content-between"><h6 class="mb-0"><i class="bi bi-diagram-3"></i> MQTT</h6><button class="btn btn-sm btn-outline-primary" data-act="acl-new" data-svc="mqtt"><i class="bi bi-plus"></i> Regra MQTT</button></div>
+      ${tbl('mqtt')}
+      <div class="d-flex align-items-center justify-content-between mt-3"><h6 class="mb-0"><i class="bi bi-camera-video"></i> WebRTC / streams</h6><button class="btn btn-sm btn-outline-primary" data-act="acl-new" data-svc="webrtc"><i class="bi bi-plus"></i> Regra WebRTC</button></div>
+      ${tbl('webrtc')}
+      <button class="btn btn-sm btn-outline-secondary mt-2" data-act="preview"><i class="bi bi-file-earmark-code"></i> Ver ficheiros que vão ser gerados</button>
+      <div id="bkPreview" class="mt-2"></div>`;
+  }
+  function aclForm(a, svc, target) {
+    a = a || {service: svc || 'mqtt', subject_type: 'user', subtree: 1, access: svc === 'webrtc' ? 'read' : 'read', target: target || ''};
+    const opts = (svcName) => Object.entries(ACC[svcName]).map(([k, l]) => `<option value="${k}" ${a.access === k ? 'selected' : ''}>${l}</option>`).join('');
+    modal(a.id ? 'Editar acesso' : 'Novo acesso', `
+      <div class="row g-2">
+        <div class="col-sm-4"><label class="form-label">Serviço</label><select class="form-select" name="service"><option value="mqtt" ${a.service === 'mqtt' ? 'selected' : ''}>MQTT</option><option value="webrtc" ${a.service === 'webrtc' ? 'selected' : ''}>WebRTC</option></select></div>
+        <div class="col-sm-8"><label class="form-label">Quem</label><select class="form-select" name="subject">
+          <optgroup label="Utilizadores">${D.users.map(u => `<option value="user:${u.id}" ${a.subject_type === 'user' && +a.subject_id === +u.id ? 'selected' : ''}>${esc(u.username)}</option>`).join('')}</optgroup>
+          <optgroup label="Grupos">${D.groups.map(g => `<option value="group:${g.id}" ${a.subject_type === 'group' && +a.subject_id === +g.id ? 'selected' : ''}>${esc(g.name)}</option>`).join('')}</optgroup>
+          <optgroup label="Especiais"><option value="all:" ${a.subject_type === 'all' ? 'selected' : ''}>Todos os utilizadores</option><option value="anon:" ${a.subject_type === 'anon' ? 'selected' : ''}>Anónimos (sem autenticação)</option></optgroup>
+        </select></div>
+        <div class="col-sm-8"><label class="form-label" id="aTgtL">Tópico</label><input class="form-control font-monospace" name="target" value="${esc(a.target === '*' ? '' : a.target)}" list="bkTargets" required>
+          <datalist id="bkTargets"></datalist></div>
+        <div class="col-sm-4"><label class="form-label">Acesso</label><select class="form-select" name="access"></select></div>
+        <div class="col-12"><div class="form-check"><input class="form-check-input" type="checkbox" name="subtree" id="aSub" ${+a.subtree ? 'checked' : ''}><label class="form-check-label small" for="aSub">Incluir subtópicos / sub-caminhos</label></div></div>
+      </div>`, async f => {
+        const [st, sid] = f.subject.value.split(':');
+        await api('acl_save', {server_id: D.server.id, id: a.id || 0, service: f.service.value, subject_type: st, subject_id: sid ? +sid : null,
+          target: f.target.value, subtree: f.subtree.checked, access: f.access.value});
+      });
+    const f = $('#bkModalForm');
+    const sync = () => {
+      const s = f.service.value;
+      f.access.innerHTML = opts(s);
+      $('#aTgtL').textContent = s === 'mqtt' ? 'Tópico (ex: robots/+/estado, sensores/#)' : 'Caminho (vazio = todos)';
+      f.target.required = s === 'mqtt';
+      $('#bkTargets').innerHTML = (s === 'mqtt' ? D.topics.map(t => t.path) : D.paths.map(p => p.name)).map(x => `<option value="${esc(x)}">`).join('');
+    };
+    f.service.onchange = sync; sync();
+    if (!a.id && !D.users.length && !D.groups.length) f.subject.value = 'all:';
+  }
+
+  // Caminhos WebRTC
+  function pathForm(p) {
+    p = p || {source: 'publisher'};
+    modal(p.id ? 'Editar caminho' : 'Novo caminho', `
+      <div class="row g-2">
+        <div class="col-sm-5"><label class="form-label">Caminho *</label><input class="form-control font-monospace" name="name" value="${esc(p.name || '')}" required placeholder="robots/agrob/cam1"></div>
+        <div class="col-sm-7"><label class="form-label">Fonte</label><input class="form-control font-monospace" name="source" value="${esc(p.source)}" placeholder="publisher ou rtsp://…"></div>
+        <div class="col-sm-6"><div class="form-check"><input class="form-check-input" type="checkbox" name="on_demand" id="pOd" ${+p.on_demand ? 'checked' : ''}><label class="form-check-label small" for="pOd">Ligar à fonte só quando alguém está a ver</label></div></div>
+        <div class="col-sm-6"><div class="form-check"><input class="form-check-input" type="checkbox" name="record" id="pRec" ${+p.record ? 'checked' : ''}><label class="form-check-label small" for="pRec">Gravar (usa a pasta de gravações)</label></div></div>
+        <div class="col-12"><label class="form-label">Notas</label><input class="form-control" name="notes" value="${esc(p.notes || '')}"></div>
+      </div>`, async f => {
+        await api('path_save', {server_id: D.server.id, id: p.id || 0, name: f.name.value, source: f.source.value, on_demand: f.on_demand.checked, record: f.record.checked, notes: f.notes.value});
+      });
+  }
+
+  // Instalação e notas
+  function cmdBlock(label, cmd) { return `<div class="small fw-semibold mt-2">${label}</div><div class="bk-cmd"><code>${esc(cmd)}</code><button class="btn btn-sm btn-outline-secondary" data-copy="${esc(cmd)}"><i class="bi bi-clipboard"></i></button></div>`; }
+  function paneInstall() {
+    const s = D.server;
+    return `<div class="row g-3"><div class="col-lg-7">
+      ${s.installer_url ? `<div class="border rounded p-3 bg-light mb-3">
+        <h6><i class="bi bi-link-45deg"></i> Emparelhar o servidor</h6>
+        <ol class="small mb-1">
+          <li>Instalador Python (código de uso único, válido até <strong>${esc(s.pair_expires)}</strong>):
+            <a class="btn btn-sm btn-primary ms-1" href="${esc(s.installer_url)}" download="pk_broker_agent.py"><i class="bi bi-download"></i> pk_broker_agent.py</a></li>
+          <li>No servidor (Linux com systemd, precisa de <code>sudo</code>):
+            ${cmdBlock('Mosquitto e MediaMTX já instalados', s.cmd_install)}
+            ${cmdBlock('Instalar também mosquitto (apt) e MediaMTX (GitHub)', s.cmd_install_deps)}</li>
+          <li>Quando ficar <span class="bk-dot on"></span> Online, define utilizadores e acessos e carrega em <strong>Aplicar configuração</strong>.</li>
+        </ol>
+        <div class="bk-meta">O agente corre como serviço <code>pk-broker-agent</code> e arranca com a máquina. Só escreve nas pastas e só reinicia os serviços listados em <code>/etc/pk-broker/agent.json</code> (definido no servidor, não no PK).</div>
+      </div>` : ''}
+      <form id="bkInfoForm">
+        <label class="form-label small mb-0">Nome</label><input class="form-control mb-2" name="name" value="${esc(s.name)}" maxlength="120">
+        <label class="form-label small mb-0">Notas</label><textarea class="form-control mb-2" name="notes" rows="7" placeholder="Onde está, IP/DNS, portas abertas na firewall, quem usa…">${esc(s.notes)}</textarea>
+        <label class="form-label small mb-0">Outros serviços a gerir (reiniciar / logs)</label><input class="form-control mb-1 font-monospace" name="extra_services" value="${esc(s.extra_services)}" placeholder="coturn nginx">
+        <div class="form-text">Também têm de estar em <code>allowed_services</code> no servidor.</div>
+        <button class="btn btn-primary btn-sm mt-2">Guardar</button>
+      </form>
+    </div><div class="col-lg-5">
+      <h6>Agente</h6>
+      <div class="small">${s.paired ? `Emparelhado em ${esc(s.paired_at)} · v${esc(s.agent_version || '?')}` : 'Não emparelhado'}</div>
+      <div class="d-flex flex-wrap gap-2 mt-2">
+        ${s.paired ? (s.update_requested ? '<span class="small">⏳ Actualização pedida</span>' : `<button class="btn btn-sm ${s.outdated ? 'btn-warning' : 'btn-outline-secondary'}" data-act="update"><i class="bi bi-arrow-up-circle"></i> Atualizar agente (v${esc(LATEST)})</button>`) : ''}
+        ${s.can_manage ? `<button class="btn btn-sm btn-outline-primary" data-act="repair"><i class="bi bi-arrow-repeat"></i> ${s.paired ? 'Re-emparelhar' : 'Novo código'}</button>` : ''}
+        ${s.can_manage && s.paired ? '<button class="btn btn-sm btn-outline-warning" data-act="revoke"><i class="bi bi-slash-circle"></i> Revogar</button>' : ''}
+        ${s.can_manage ? '<button class="btn btn-sm btn-outline-danger" data-act="delete"><i class="bi bi-trash"></i> Apagar servidor</button>' : ''}
+      </div>
+      ${s.update_msg ? `<div class="bk-meta mt-1">${esc(s.update_msg)}</div>` : ''}
+      <div class="bk-meta mt-3">Dono: ${esc(s.owner)}</div>
+    </div></div>`;
+  }
+
+  // ── Modal genérico ────────────────────────────────────────────
+  let modalSubmit = null;
+  function modal(title, html, onSubmit) {
+    $('#bkModalTitle').textContent = title;
+    $('#bkModalBody').innerHTML = html;
+    modalSubmit = onSubmit;
+    bootstrap.Modal.getOrCreateInstance($('#bkModal')).show();
+  }
+  $('#bkModalForm').addEventListener('submit', async ev => {
+    ev.preventDefault();
+    const btn = $('#bkModalOk'); btn.disabled = true;
+    try { await modalSubmit(ev.target); bootstrap.Modal.getInstance($('#bkModal')).hide(); await openServer(D.server.id, true); }
+    catch (e) { toastErr(e); } finally { btn.disabled = false; }
+  });
+
+  // ── Eventos ───────────────────────────────────────────────────
+  app.addEventListener('submit', async ev => {
+    if (ev.target.id !== 'bkInfoForm') return;
+    ev.preventDefault();
+    const f = ev.target;
+    try { await api('save_server', {id: D.server.id, name: f.name.value, notes: f.notes.value, extra_services: f.extra_services.value}); await openServer(D.server.id, true); flash('Guardado.'); } catch (e) { toastErr(e); }
+  });
+  document.addEventListener('click', async ev => {
+    const cp = ev.target.closest('[data-copy]');
+    if (cp) { navigator.clipboard?.writeText(cp.dataset.copy); cp.innerHTML = '<i class="bi bi-check2"></i>'; setTimeout(() => cp.innerHTML = '<i class="bi bi-clipboard"></i>', 1500); return; }
+    if (!ev.target.closest('#bkApp')) return;
+    const tab = ev.target.closest('[data-tab]');
+    if (tab) { ev.preventDefault(); TAB = tab.dataset.tab; render(); return; }
+    const card = ev.target.closest('[data-open]');
+    if (card && !ev.target.closest('[data-act]')) return openServer(+card.dataset.open);
+    const b = ev.target.closest('[data-act]');
+    if (!b) return;
+    const s = D && D.server, id = +b.dataset.id;
+    const find = (arr) => arr.find(x => +x.id === id);
+    try {
+      switch (b.dataset.act) {
+        case 'new':
+          modal('Novo servidor MQTT / WebRTC', `<label class="form-label">Nome *</label><input class="form-control" name="name" required placeholder="ex: Broker laboratório">
+            <label class="form-label mt-2">Notas</label><textarea class="form-control" name="notes" rows="3" placeholder="Onde está, IP/DNS, para que serve…"></textarea>`,
+            async f => { const r = await api('create', {name: f.name.value, notes: f.notes.value}); D = {server: {id: r.id}}; TAB = 'instalacao'; });
+          break;
+        case 'back': history.replaceState(null, '', location.pathname + location.search); showList(); break;
+        case 'apply':
+          await api('apply', {id: s.id}); await openServer(s.id, true); flash('Configuração enviada — o agente aplica em segundos.'); break;
+        case 'restart':
+          if (!confirm(`Reiniciar ${b.dataset.svc}? Os clientes ligados vão perder a ligação momentaneamente.`)) return;
+          runCommand('restart', b.dataset.svc); break;
+        case 'logs': runCommand('logs', b.dataset.svc); break;
+        case 'reapply': runCommand('reapply', ''); break;
+        case 'update': case 'update-cancel':
+          await api('update_agent', {id: s.id, cancel: b.dataset.act === 'update-cancel'}); await openServer(s.id, true); break;
+        case 'save-cfg': saveCfg(); break;
+        case 'user-new': userForm(); break;
+        case 'user-edit': userForm(find(D.users)); break;
+        case 'user-del': if (confirm('Apagar o utilizador e os seus acessos?')) { await api('user_delete', {server_id: s.id, id}); await openServer(s.id, true); } break;
+        case 'group-new': groupForm(); break;
+        case 'group-edit': groupForm(find(D.groups)); break;
+        case 'group-del': if (confirm('Apagar o grupo e os acessos dados ao grupo?')) { await api('group_delete', {server_id: s.id, id}); await openServer(s.id, true); } break;
+        case 'topic-new': topicForm(null, b.dataset.parent); break;
+        case 'topic-edit': topicForm(find(D.topics)); break;
+        case 'topic-del': if (confirm('Remover o tópico da árvore? (os acessos mantêm-se)')) { await api('topic_delete', {server_id: s.id, id}); await openServer(s.id, true); } break;
+        case 'acl-new': aclForm(null, b.dataset.svc || 'mqtt', b.dataset.target); break;
+        case 'acl-edit': aclForm(find(D.acls)); break;
+        case 'acl-del': if (confirm('Apagar esta regra?')) { await api('acl_delete', {server_id: s.id, id}); await openServer(s.id, true); } break;
+        case 'path-new': pathForm(); break;
+        case 'path-edit': pathForm(find(D.paths)); break;
+        case 'path-del': if (confirm('Apagar este caminho?')) { await api('path_delete', {server_id: s.id, id}); await openServer(s.id, true); } break;
+        case 'preview': {
+          const p = await api('preview', null, {id: s.id});
+          const files = Object.assign({}, p.mosquitto ? p.mosquitto.files : {}, p.mediamtx ? p.mediamtx.files : {});
+          $('#bkPreview').innerHTML = Object.entries(files).map(([n, t]) => `<div class="small fw-semibold mt-2">${esc(n)}</div><pre class="bk-code">${esc(t)}</pre>`).join('');
+          break;
+        }
+        case 'repair':
+          if (!confirm('Gerar um novo instalador? O agente actual deixa de conseguir ligar até ser emparelhado de novo.')) return;
+          await api('repair', {id: s.id}); TAB = 'instalacao'; await openServer(s.id, true); break;
+        case 'revoke':
+          if (!confirm('Revogar o acesso deste servidor ao PK? O agente pára.')) return;
+          await api('revoke', {id: s.id}); await openServer(s.id, true); break;
+        case 'delete':
+          if (!confirm('Apagar este servidor do PK (utilizadores, acessos, tópicos)? A configuração já escrita no servidor mantém-se.')) return;
+          await api('delete', {id: s.id}); showList(); break;
+      }
+    } catch (e) { toastErr(e); }
+  });
+  const m = location.hash.match(/server=(\d+)/);
+  if (m) openServer(+m[1]); else showList();
+})();
+</script>

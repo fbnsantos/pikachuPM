@@ -1,0 +1,665 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+PK Broker Agent — gere o Mosquitto (MQTT) e o MediaMTX (WebRTC) deste servidor a partir do PK.
+
+Instala-se como serviço systemd (root) e arranca com a máquina. Faz pedidos HTTPS ao PK
+(long-poll; não abre portas), aplica a configuração definida no PK (utilizadores, passwords,
+acessos a tópicos/caminhos, listeners, WebRTC), reinicia serviços quando pedido e envia o estado.
+
+Uso (como root):
+  sudo python3 pk_broker_agent.py --install                 emparelha e instala o serviço
+  sudo python3 pk_broker_agent.py --install --install-deps  idem + instala mosquitto (apt) e MediaMTX
+  sudo python3 pk_broker_agent.py --status                  estado e teste de ligação
+  sudo python3 pk_broker_agent.py --uninstall               remove o agente (mantém mosquitto/mediamtx)
+
+Segurança (definida localmente em /etc/pk-broker/agent.json, o PK não a pode alterar):
+  allowed_dirs      pastas onde o agente pode escrever configuração
+  allowed_services  serviços que o PK pode reiniciar / ver logs
+  allow_run_hooks   false → recusa configurações MediaMTX com runOn* (execução de comandos)
+  allow_mosquitto_plugins false → recusa linhas plugin/auth_plugin nas opções extra do mosquitto
+
+Só usa a biblioteca padrão do Python (3.6+).
+"""
+
+import argparse
+import hashlib
+import json
+import os
+import platform
+import re
+import shutil
+import socket
+import ssl
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+import urllib.error
+import urllib.request
+
+API_URL = "__PK_API_URL__"
+PAIR_CODE = "__PK_PAIR_CODE__"
+SERVER_NAME = "__PK_SERVER__"
+
+VERSION = "1.0"
+EXIT_REVOKED = 3
+SERVICE = "pk-broker-agent"
+
+# Para testes sem root: PK_BROKER_ROOT prefixa todos os caminhos geridos; PK_BROKER_FAKE_SYSTEMD simula o systemctl.
+ROOT = os.environ.get("PK_BROKER_ROOT", "").rstrip("/")
+FAKE_SYSTEMD = bool(os.environ.get("PK_BROKER_FAKE_SYSTEMD"))
+CONFIG_DIR = os.environ.get("PK_BROKER_CONFIG_DIR") or (ROOT + "/etc/pk-broker")
+CONFIG_FILE = os.path.join(CONFIG_DIR, "agent.json")
+INSTALL_DIR = ROOT + "/opt/pk-broker"
+BACKUP_DIR = ROOT + "/var/lib/pk-broker/backup"
+UNIT_FILE = ROOT + "/etc/systemd/system/%s.service" % SERVICE
+
+DEFAULT_LOCAL = {
+    "allowed_dirs": ["/etc/mosquitto", "/usr/local/etc", "/etc/mediamtx"],
+    "allowed_services": ["mosquitto", "mediamtx"],
+    "allow_run_hooks": False,
+    "allow_mosquitto_plugins": False,
+}
+
+
+def log(*a):
+    print(time.strftime("%Y-%m-%d %H:%M:%S"), *a, flush=True)
+
+
+def need_root():
+    if os.geteuid() != 0 and not ROOT:
+        sys.exit("Corre como root:  sudo %s %s %s" % (sys.executable, os.path.abspath(__file__), " ".join(sys.argv[1:])))
+
+
+# ── Configuração local ───────────────────────────────────────────────────
+def load_config():
+    try:
+        with open(CONFIG_FILE) as f:
+            cfg = json.load(f)
+    except (OSError, ValueError):
+        return None
+    for k, v in DEFAULT_LOCAL.items():
+        cfg.setdefault(k, v)
+    return cfg
+
+
+def save_config(cfg):
+    os.makedirs(CONFIG_DIR, mode=0o700, exist_ok=True)
+    os.chmod(CONFIG_DIR, 0o700)
+    tmp = CONFIG_FILE + ".tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        json.dump(cfg, f, indent=2)
+    os.replace(tmp, CONFIG_FILE)
+
+
+def host_info():
+    osname = platform.platform()
+    try:
+        with open("/etc/os-release") as f:
+            for line in f:
+                if line.startswith("PRETTY_NAME="):
+                    osname = line.split("=", 1)[1].strip().strip('"')
+    except OSError:
+        pass
+    return {"hostname": socket.gethostname(), "os": osname, "version": VERSION}
+
+
+# ── HTTP ─────────────────────────────────────────────────────────────────
+class Revoked(Exception):
+    pass
+
+
+class Api:
+    def __init__(self, url, token=None):
+        self.url, self.token = url, token
+        self.ctx = ssl.create_default_context()
+
+    def post(self, action, body, timeout=30, raw=False):
+        req = urllib.request.Request(self.url + "?action=" + action, data=json.dumps(body).encode(), method="POST")
+        req.add_header("Content-Type", "application/json")
+        req.add_header("User-Agent", "pk-broker-agent/" + VERSION)
+        if self.token:
+            req.add_header("Authorization", "Bearer " + self.token)
+            req.add_header("X-PK-Agent-Token", self.token)
+        try:
+            with urllib.request.urlopen(req, timeout=timeout, context=self.ctx) as r:
+                data = r.read()
+                return data if raw else json.loads(data.decode() or "{}")
+        except urllib.error.HTTPError as e:
+            try:
+                msg = json.loads(e.read().decode()).get("error", "")
+            except Exception:
+                msg = ""
+            if e.code == 401 and self.token:
+                raise Revoked(msg or "token inválido")
+            raise RuntimeError("HTTP %s %s" % (e.code, msg))
+
+
+def pair():
+    if "__PK_" in API_URL or not PAIR_CODE or "__PK_" in PAIR_CODE:
+        sys.exit("Este ficheiro não tem código de emparelhamento. Descarrega o instalador no PK (Infraestrutura → MQTT & WebRTC).")
+    if API_URL.startswith("http://"):
+        log("AVISO: o PK está a ser acedido por HTTP sem TLS.")
+    log("A emparelhar com o PK (%s)…" % SERVER_NAME)
+    try:
+        r = Api(API_URL).post("pair", dict(code=PAIR_CODE, **host_info()))
+    except RuntimeError as e:
+        sys.exit("Falhou o emparelhamento: %s" % e)
+    cfg = load_config() or {}
+    for k, v in DEFAULT_LOCAL.items():
+        cfg.setdefault(k, v)
+    cfg.update(api_url=API_URL, token=r["token"], server_id=r["server_id"], name=r.get("name", SERVER_NAME),
+               pair_code_used=PAIR_CODE, applied_rev=0)
+    save_config(cfg)
+    log("Emparelhado como \"%s\". Configuração em %s" % (cfg["name"], CONFIG_FILE))
+    return cfg
+
+
+def ensure_paired():
+    cfg = load_config()
+    if cfg and cfg.get("token") and (not PAIR_CODE or "__PK_" in PAIR_CODE or cfg.get("pair_code_used") == PAIR_CODE):
+        return cfg
+    return pair()
+
+
+# ── systemd ──────────────────────────────────────────────────────────────
+def run(cmd, timeout=60):
+    try:
+        r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True, timeout=timeout)
+        return r.returncode, r.stdout
+    except FileNotFoundError:
+        return 127, "%s: comando não encontrado" % cmd[0]
+    except subprocess.TimeoutExpired:
+        return 124, "timeout: %s" % " ".join(cmd)
+
+
+def systemctl(*args):
+    if FAKE_SYSTEMD:
+        svc = args[-1]
+        failed = os.path.exists(ROOT + "/fail_" + svc)
+        if args[0] == "is-active":
+            return (3, "failed\n") if failed else (0, "active\n")
+        if args[0] == "show":
+            return 0, "ActiveState=%s\nSubState=%s\nActiveEnterTimestamp=Thu 2026-12-10 10:00:00 WET\nLoadState=loaded\n" % (
+                ("failed", "failed") if failed else ("active", "running"))
+        if args[0] in ("restart", "reload", "start"):
+            return (1, "Job for %s.service failed.\n" % svc) if failed else (0, "")
+        return 0, ""
+    return run(["systemctl"] + list(args))
+
+
+def journal(svc, lines=80):
+    if FAKE_SYSTEMD:
+        return "(simulado) últimas linhas de %s\n" % svc
+    return run(["journalctl", "-u", svc, "-n", str(lines), "--no-pager", "-o", "short-iso"])[1]
+
+
+def svc_state(svc):
+    rc, out = systemctl("show", "-p", "ActiveState,SubState,ActiveEnterTimestamp,LoadState", svc)
+    d = dict(l.split("=", 1) for l in out.splitlines() if "=" in l)
+    return {"active": d.get("ActiveState", "unknown"), "sub": d.get("SubState", ""),
+            "since": d.get("ActiveEnterTimestamp", ""), "loaded": d.get("LoadState", "") != "not-found"}
+
+
+_versions = {}
+
+
+def tool_versions():
+    if not _versions:
+        rc, out = run(["mosquitto", "-h"], timeout=5)
+        m = re.search(r"mosquitto version (\S+)", out)
+        _versions["mosquitto"] = m.group(1) if m else None
+        rc, out = run(["mediamtx", "--version"], timeout=5)
+        if rc != 0 and os.path.exists("/usr/local/bin/mediamtx"):
+            rc, out = run(["/usr/local/bin/mediamtx", "--version"], timeout=5)
+        _versions["mediamtx"] = out.strip().splitlines()[0] if rc == 0 and out.strip() else None
+    return dict(_versions)
+
+
+# ── Aplicar configuração ─────────────────────────────────────────────────
+class ApplyError(Exception):
+    pass
+
+
+def check_path(cfg, path):
+    real = os.path.normpath(path)
+    if not real.startswith("/") or ".." in path.split("/"):
+        raise ApplyError("caminho inválido: %s" % path)
+    if not any(real == d or real.startswith(d.rstrip("/") + "/") for d in cfg["allowed_dirs"]):
+        raise ApplyError("o PK pediu para escrever em %s, fora de allowed_dirs (%s). Acrescenta a pasta em %s se for intencional."
+                         % (real, ", ".join(cfg["allowed_dirs"]), CONFIG_FILE))
+    return real
+
+
+def check_content(cfg, path, text):
+    if path.endswith((".yml", ".yaml")) and not cfg.get("allow_run_hooks"):
+        if re.search(r"^\s*runOn\w*\s*:\s*\S", text, re.M):
+            raise ApplyError("configuração MediaMTX com runOn* (executa comandos) recusada; activa allow_run_hooks em %s" % CONFIG_FILE)
+    if path.endswith(".conf") and not cfg.get("allow_mosquitto_plugins"):
+        if re.search(r"^\s*(auth_)?plugin\b", text, re.M):
+            raise ApplyError("opção plugin do mosquitto recusada; activa allow_mosquitto_plugins em %s" % CONFIG_FILE)
+
+
+def group_exists(name):
+    try:
+        import grp
+        return grp.getgrnam(name).gr_gid
+    except (ImportError, KeyError):
+        return None
+
+
+def write_file(real, text, secret, group=None):
+    target = ROOT + real
+    os.makedirs(os.path.dirname(target), exist_ok=True)
+    tmp = target + ".pk-tmp"
+    mode = 0o640 if secret else 0o644
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+    with os.fdopen(fd, "w") as f:
+        f.write(text)
+    os.chmod(tmp, mode)
+    # ficheiros com segredos ficam do utilizador do serviço (mosquitto/mediamtx), 0640
+    gid = group_exists(group) if group else None
+    if gid is not None and os.geteuid() == 0:
+        try:
+            import pwd
+            uid = pwd.getpwnam(group).pw_uid if secret else 0
+        except (ImportError, KeyError):
+            uid = 0
+        os.chown(tmp, uid, gid)
+    os.replace(tmp, target)
+
+
+def read_file(real):
+    try:
+        with open(ROOT + real) as f:
+            return f.read()
+    except OSError:
+        return None
+
+
+def apply_bundle(cfg, b):
+    """Escreve os ficheiros alterados, reinicia os serviços afectados e faz rollback se algum falhar."""
+    rev = b.get("rev", 0)
+    plan = []  # (componente, serviço, caminho, conteúdo, secreto, grupo)
+    if b.get("mosquitto"):
+        mo = b["mosquitto"]
+        for p, t in mo["files"].items():
+            plan.append(("mosquitto", mo["service"], p, t, not p.endswith(".conf"), "mosquitto"))
+    if b.get("mediamtx"):
+        mm = b["mediamtx"]
+        for p, t in mm["files"].items():
+            plan.append(("mediamtx", mm["service"], p, t, True, "mediamtx"))
+    for comp, svc, p, t, _, _ in plan:
+        check_path(cfg, p)
+        check_content(cfg, p, t)
+        if svc not in cfg["allowed_services"]:
+            raise ApplyError("serviço %s não está em allowed_services (%s)" % (svc, CONFIG_FILE))
+
+    notes, changed = [], {}
+    # mosquitto.conf tem de incluir conf.d
+    if b.get("mosquitto"):
+        main = b["mosquitto"]["dir"].rstrip("/") + "/mosquitto.conf"
+        txt = read_file(main)
+        if txt is not None and not re.search(r"^\s*include_dir\s+\S*conf\.d", txt, re.M):
+            plan.append(("mosquitto", b["mosquitto"]["service"], main, txt.rstrip("\n") + "\ninclude_dir %s/conf.d\n" % b["mosquitto"]["dir"].rstrip("/"), False, None))
+            notes.append("acrescentado include_dir a %s" % main)
+
+    bdir = os.path.join(BACKUP_DIR, "rev%d-%d" % (rev, int(time.time())))
+    backups = []
+    for comp, svc, p, t, secret, grp_ in plan:
+        old = read_file(p)
+        if old == t:
+            continue
+        if old is not None:
+            os.makedirs(bdir, mode=0o700, exist_ok=True)
+            bk = os.path.join(bdir, p.strip("/").replace("/", "__"))
+            with open(bk, "w") as f:
+                f.write(old)
+        backups.append((p, old, secret, grp_))
+        write_file(p, t, secret, grp_)
+        only_auth = p.endswith(("pk_passwd", "pk_acl"))
+        prev = changed.get(svc)
+        changed[svc] = "reload" if only_auth and prev in (None, "reload") else "restart"
+
+    if not changed:
+        return True, "Sem alterações nos ficheiros (rev %d)." % rev + ("; " + "; ".join(notes) if notes else "")
+
+    failed = []
+    for svc, how in changed.items():
+        if not svc_state(svc)["loaded"]:
+            failed.append("%s: serviço não instalado (usa --install-deps)" % svc)
+            continue
+        if how == "reload":
+            rc, out = systemctl("reload", svc)
+            if rc != 0:
+                rc, out = systemctl("restart", svc)
+        else:
+            rc, out = systemctl("restart", svc)
+        time.sleep(0 if FAKE_SYSTEMD else 3)
+        if rc != 0 or systemctl("is-active", svc)[0] != 0:
+            failed.append("%s não arrancou:\n%s" % (svc, journal(svc, 25)))
+
+    if failed:
+        for p, old, secret, grp_ in backups:
+            if old is None:
+                try:
+                    os.remove(ROOT + p)
+                except OSError:
+                    pass
+            else:
+                write_file(p, old, secret, grp_)
+        for svc in changed:
+            systemctl("restart", svc)
+        return False, "Configuração rev %d recusada — repostos os ficheiros anteriores.\n\n%s" % (rev, "\n\n".join(failed))
+    msg = "Aplicada rev %d: %s." % (rev, ", ".join("%s %s" % (s, "recarregado" if h == "reload" else "reiniciado") for s, h in changed.items()))
+    if notes:
+        msg += " " + "; ".join(notes)
+    return True, msg
+
+
+# ── Agente ───────────────────────────────────────────────────────────────
+class Agent:
+    def __init__(self, cfg):
+        self.cfg = cfg
+        self.api = Api(cfg["api_url"], cfg["token"])
+        self.services = list(cfg["allowed_services"])
+
+    def status(self):
+        st = {"services": {}, "tools": tool_versions(), "agent": VERSION, "uptime": self.uptime(),
+              "allowed_services": self.cfg["allowed_services"], "allowed_dirs": self.cfg["allowed_dirs"]}
+        for s in self.services:
+            st["services"][s] = svc_state(s)
+        return st
+
+    @staticmethod
+    def uptime():
+        try:
+            with open("/proc/uptime") as f:
+                return int(float(f.read().split()[0]))
+        except OSError:
+            return None
+
+    def command(self, c):
+        t, arg = c.get("type"), c.get("arg") or ""
+        if t in ("restart", "logs") and arg not in self.cfg["allowed_services"]:
+            return False, "Serviço %s não está em allowed_services (%s)." % (arg, CONFIG_FILE)
+        if t == "restart":
+            rc, out = systemctl("restart", arg)
+            time.sleep(0 if FAKE_SYSTEMD else 2)
+            ok = rc == 0 and systemctl("is-active", arg)[0] == 0
+            return ok, (out.strip() or ("%s reiniciado." % arg if ok else "%s falhou:\n%s" % (arg, journal(arg, 30))))
+        if t == "logs":
+            return True, journal(arg, 150)
+        if t == "status":
+            return True, json.dumps(self.status(), indent=2, ensure_ascii=False)
+        if t == "reapply":
+            self.cfg["applied_rev"] = -1
+            return True, "A configuração vai ser aplicada de novo."
+        return False, "Comando desconhecido: %s" % t
+
+    def self_update(self, info):
+        path = os.path.realpath(sys.argv[0] if sys.argv and sys.argv[0].endswith(".py") else __file__)
+        log("O PK pediu actualização para v%s (actual v%s)…" % (info.get("version"), VERSION))
+        code = self.api.post("agent_update", {}, timeout=60, raw=True)
+        if hashlib.sha256(code).hexdigest() != info.get("sha256"):
+            raise RuntimeError("sha256 não confere")
+        compile(code, path, "exec")
+        tmp = path + ".new"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o700)
+        with os.fdopen(fd, "wb") as f:
+            f.write(code)
+        try:
+            shutil.copy2(path, path + ".bak")
+        except OSError:
+            pass
+        os.replace(tmp, path)
+        log("Agente actualizado para v%s — a reiniciar…" % info.get("version"))
+        os.execv(sys.executable, [sys.executable, path, "--run"])
+
+    def run(self):
+        log("Agente v%s ligado a %s" % (VERSION, self.api.url))
+        first, backoff = True, 2
+        results, config_result, update_error = [], None, None
+        while True:
+            body = {"applied_rev": self.cfg.get("applied_rev", 0), "status": self.status()}
+            if first:
+                body.update(host_info())
+            if results:
+                body["results"] = results
+            if config_result:
+                body["config_result"] = config_result
+            if update_error:
+                body["update_error"] = update_error
+            try:
+                r = self.api.post("agent_poll", body, timeout=60)
+            except Revoked as e:
+                log("Acesso revogado pelo PK (%s). Emparelha de novo para voltar a ligar." % e)
+                sys.exit(EXIT_REVOKED)
+            except Exception as e:
+                log("Sem ligação ao PK (%s). Nova tentativa em %ss…" % (e, backoff))
+                time.sleep(backoff)
+                backoff = min(backoff * 2, 60)
+                continue
+            first, backoff = False, 2
+            results, config_result, update_error = [], None, None
+
+            if r.get("update"):
+                try:
+                    self.self_update(r["update"])
+                except Exception as e:
+                    update_error = str(e)[:200]
+                    log("Actualização falhou: %s" % update_error)
+                continue
+
+            if r.get("services"):
+                self.services = [s for s in r["services"] if s in self.cfg["allowed_services"]] or list(self.cfg["allowed_services"])
+
+            for c in r.get("commands", []):
+                try:
+                    ok, out = self.command(c)
+                except Exception as e:
+                    ok, out = False, "Erro: %s" % e
+                log("Comando %s %s → %s" % (c.get("type"), c.get("arg") or "", "ok" if ok else "erro"))
+                results.append({"id": c["id"], "ok": ok, "output": out[-150000:]})
+
+            want = r.get("config_rev", 0)
+            if want > self.cfg.get("applied_rev", 0) or self.cfg.get("applied_rev") == -1:
+                try:
+                    bundle = self.api.post("agent_config", {}, timeout=60)
+                    ok, msg = apply_bundle(self.cfg, bundle)
+                except ApplyError as e:
+                    ok, msg = False, "Configuração recusada pelo agente: %s" % e
+                except Exception as e:
+                    ok, msg = False, "Erro a aplicar: %s" % e
+                log(msg.splitlines()[0])
+                self.cfg["applied_rev"] = want
+                save_config(self.cfg)
+                config_result = {"rev": want, "ok": ok, "msg": msg}
+
+
+# ── Instalação ───────────────────────────────────────────────────────────
+def arch_asset():
+    m = platform.machine().lower()
+    return {"x86_64": "linux_amd64", "amd64": "linux_amd64", "aarch64": "linux_arm64", "arm64": "linux_arm64",
+            "armv7l": "linux_armv7", "armv6l": "linux_armv6"}.get(m)
+
+
+def install_deps():
+    if shutil.which("apt-get"):
+        if not shutil.which("mosquitto"):
+            log("A instalar mosquitto (apt)…")
+            rc, out = run(["apt-get", "install", "-y", "mosquitto", "mosquitto-clients"], timeout=900)
+            if rc != 0:
+                run(["apt-get", "update"], timeout=900)
+                rc, out = run(["apt-get", "install", "-y", "mosquitto", "mosquitto-clients"], timeout=900)
+            print(out[-2000:])
+        run(["systemctl", "enable", "mosquitto"])
+    else:
+        print("apt-get não encontrado: instala o mosquitto com o gestor de pacotes desta distribuição.")
+
+    if not shutil.which("mediamtx") and not os.path.exists("/usr/local/bin/mediamtx"):
+        suffix = arch_asset()
+        if not suffix:
+            print("Arquitectura %s sem binário MediaMTX conhecido; instala à mão." % platform.machine())
+            return
+        log("A procurar a última versão do MediaMTX (GitHub)…")
+        req = urllib.request.Request("https://api.github.com/repos/bluenviron/mediamtx/releases/latest",
+                                     headers={"User-Agent": "pk-broker-agent", "Accept": "application/vnd.github+json"})
+        rel = json.loads(urllib.request.urlopen(req, timeout=30).read().decode())
+        asset = next((a for a in rel.get("assets", []) if a["name"].endswith(suffix + ".tar.gz")), None)
+        if not asset:
+            print("Não encontrei o binário %s na versão %s." % (suffix, rel.get("tag_name")))
+            return
+        log("A descarregar %s…" % asset["name"])
+        with tempfile.TemporaryDirectory() as td:
+            tgz = os.path.join(td, "m.tgz")
+            with urllib.request.urlopen(asset["browser_download_url"], timeout=300) as r, open(tgz, "wb") as f:
+                shutil.copyfileobj(r, f)
+            with tarfile.open(tgz) as t:
+                member = t.getmember("mediamtx")
+                t.extract(member, td)
+            shutil.copy2(os.path.join(td, "mediamtx"), "/usr/local/bin/mediamtx")
+            os.chmod("/usr/local/bin/mediamtx", 0o755)
+        if not group_exists("mediamtx"):
+            run(["useradd", "--system", "--no-create-home", "--shell", "/usr/sbin/nologin", "mediamtx"])
+        os.makedirs("/usr/local/etc", exist_ok=True)
+        if not os.path.exists("/usr/local/etc/mediamtx.yml"):
+            with open("/usr/local/etc/mediamtx.yml", "w") as f:
+                f.write("# será substituído pelo PK\nwebrtc: true\n")
+        with open("/etc/systemd/system/mediamtx.service", "w") as f:
+            f.write("""[Unit]
+Description=MediaMTX (RTSP/WebRTC)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=mediamtx
+Group=mediamtx
+ExecStart=/usr/local/bin/mediamtx /usr/local/etc/mediamtx.yml
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+""")
+        run(["systemctl", "daemon-reload"])
+        run(["systemctl", "enable", "--now", "mediamtx"])
+        log("MediaMTX %s instalado em /usr/local/bin/mediamtx (serviço mediamtx, utilizador mediamtx)." % rel.get("tag_name"))
+
+
+def install(deps):
+    need_root()
+    cfg = ensure_paired()
+    if deps:
+        install_deps()
+    os.makedirs(INSTALL_DIR, mode=0o700, exist_ok=True)
+    target = os.path.join(INSTALL_DIR, "pk_broker_agent.py")
+    if os.path.realpath(__file__) != os.path.realpath(target):
+        shutil.copy2(os.path.realpath(__file__), target)
+    os.chmod(target, 0o700)
+    if not shutil.which("systemctl") and not FAKE_SYSTEMD:
+        print("systemd não encontrado. Acrescenta ao crontab do root:  @reboot %s %s --run" % (sys.executable, target))
+        return
+    os.makedirs(os.path.dirname(UNIT_FILE), exist_ok=True)
+    with open(UNIT_FILE, "w") as f:
+        f.write("""[Unit]
+Description=PK broker agent (MQTT/WebRTC)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=%s %s --run
+Restart=always
+RestartSec=10
+RestartPreventExitStatus=%d
+
+[Install]
+WantedBy=multi-user.target
+""" % (sys.executable, target, EXIT_REVOKED))
+    systemctl("daemon-reload")
+    systemctl("enable", SERVICE)
+    systemctl("restart", SERVICE)
+    print("\n✔ Agente instalado (%s) e serviço '%s' activo." % (target, SERVICE))
+    print("Regras locais de segurança: %s (allowed_dirs / allowed_services)" % CONFIG_FILE)
+    print("Logs: sudo journalctl -u %s -f" % SERVICE)
+    print("Remover: sudo %s %s --uninstall" % (sys.executable, target))
+    if not shutil.which("mosquitto") or not (shutil.which("mediamtx") or os.path.exists("/usr/local/bin/mediamtx")):
+        print("\nNota: mosquitto e/ou MediaMTX não encontrados. Para os instalar: sudo %s %s --install-deps" % (sys.executable, target))
+
+
+def uninstall():
+    need_root()
+    if os.path.exists(UNIT_FILE):
+        systemctl("disable", "--now", SERVICE)
+        os.remove(UNIT_FILE)
+        systemctl("daemon-reload")
+        print("Serviço removido.")
+    for p in (CONFIG_FILE,):
+        if os.path.exists(p):
+            os.remove(p)
+    shutil.rmtree(INSTALL_DIR, ignore_errors=True)
+    print("Agente removido. O mosquitto, o MediaMTX e os ficheiros de configuração gerados ficam como estão.")
+    print("Cópias de segurança das configurações anteriores: %s" % BACKUP_DIR)
+
+
+def status():
+    cfg = load_config()
+    if not cfg:
+        print("Não emparelhado (sem %s)." % CONFIG_FILE)
+        return
+    print("Agente:      v%s" % VERSION)
+    print("PK:          %s" % cfg.get("api_url"))
+    print("Servidor:    %s (id %s)" % (cfg.get("name"), cfg.get("server_id")))
+    print("Config. rev: %s" % cfg.get("applied_rev"))
+    print("Pastas:      %s" % ", ".join(cfg["allowed_dirs"]))
+    for s in cfg["allowed_services"] + [SERVICE]:
+        st = svc_state(s)
+        print("  %-18s %s %s" % (s, st["active"], "" if st["loaded"] else "(não instalado)"))
+    try:
+        Api(cfg["api_url"], cfg["token"]).post("agent_poll", dict(nowait=1, applied_rev=cfg.get("applied_rev", 0), **host_info()), timeout=20)
+        print("Ligação:     OK")
+    except Revoked as e:
+        print("Ligação:     token revogado (%s)" % e)
+    except Exception as e:
+        print("Ligação:     falhou (%s)" % e)
+
+
+def main():
+    if os.name != "posix":
+        sys.exit("O agente só funciona em Linux.")
+    ap = argparse.ArgumentParser(description="PK Broker Agent v" + VERSION)
+    g = ap.add_mutually_exclusive_group()
+    g.add_argument("--install", action="store_true", help="emparelhar e instalar como serviço systemd")
+    g.add_argument("--uninstall", action="store_true", help="remover o agente")
+    g.add_argument("--status", action="store_true", help="mostrar estado")
+    g.add_argument("--run", action="store_true", help="correr (usado pelo serviço)")
+    ap.add_argument("--install-deps", action="store_true", help="instalar mosquitto (apt) e MediaMTX (GitHub)")
+    ap.add_argument("--version", action="version", version="pk-broker-agent " + VERSION)
+    a = ap.parse_args()
+    if a.install:
+        return install(a.install_deps)
+    if a.uninstall:
+        return uninstall()
+    if a.status:
+        return status()
+    if a.install_deps:
+        need_root()
+        return install_deps()
+    need_root()
+    if a.run:
+        cfg = load_config()
+        if not cfg or not cfg.get("token"):
+            sys.exit("Sem configuração em %s — corre o instalador do PK primeiro." % CONFIG_FILE)
+    else:
+        cfg = ensure_paired()
+    try:
+        Agent(cfg).run()
+    except KeyboardInterrupt:
+        log("Agente terminado.")
+
+
+if __name__ == "__main__":
+    main()

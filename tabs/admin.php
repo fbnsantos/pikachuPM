@@ -892,6 +892,7 @@ if ($has_local_auth) {
         'publication_venues'         => 'Onde Publicar',
         'equipment'                  => 'Infraestrutura',
         'remote_shell'               => 'Shell remota',
+        'broker'                     => 'MQTT & WebRTC',
         'prototypes/prototypesv2'    => 'Prototypes',
         'projectos'                  => 'Projects',
         'sprints'                    => 'Sprints',

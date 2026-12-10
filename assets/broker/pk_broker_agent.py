@@ -43,7 +43,7 @@ API_URL = "__PK_API_URL__"
 PAIR_CODE = "__PK_PAIR_CODE__"
 SERVER_NAME = "__PK_SERVER__"
 
-VERSION = "1.1"
+VERSION = "1.2"
 EXIT_REVOKED = 3
 SERVICE = "pk-broker-agent"
 
@@ -203,6 +203,129 @@ def mosq_logfiles(conf_dir="/etc/mosquitto"):
             if m.group(1) not in files:
                 files.append(m.group(1))
     return files
+
+
+def mosq_conf_values(key, conf_dir="/etc/mosquitto"):
+    """Valores de uma opção (ex: certfile) no mosquitto.conf e conf.d/*.conf."""
+    vals, confs = [], [conf_dir + "/mosquitto.conf"]
+    try:
+        confs += sorted(os.path.join(conf_dir, "conf.d", f) for f in os.listdir(ROOT + conf_dir + "/conf.d") if f.endswith(".conf"))
+    except OSError:
+        pass
+    for c in confs:
+        for m in re.finditer(r"^\s*%s\s+(\S+)" % re.escape(key), read_file(c) or "", re.M):
+            if m.group(1) not in vals:
+                vals.append(m.group(1))
+    return vals
+
+
+# ── Espaço em disco ──────────────────────────────────────────────────────
+DISK_PATHS = ["/", "/var", "/var/log", "/var/lib/mosquitto", "/etc", "/tmp", "/home"]
+
+
+def mount_of(path):
+    p = os.path.realpath(ROOT + path)
+    while not os.path.ismount(p) and p not in ("/", ""):
+        p = os.path.dirname(p)
+    return (p[len(ROOT):] if ROOT and p.startswith(ROOT) else p) or "/"
+
+
+def disk_usage(extra=()):
+    """Uma entrada por sistema de ficheiros (st_dev) que contém as pastas relevantes."""
+    out, seen = [], {}
+    for path in DISK_PATHS + [p for p in extra if p]:
+        try:
+            dev = os.stat(ROOT + path).st_dev
+            if dev in seen:
+                if path not in seen[dev]["paths"]:
+                    seen[dev]["paths"].append(path)
+                continue
+            v = os.statvfs(ROOT + path)
+        except OSError:
+            continue
+        d = {"mount": mount_of(path), "paths": [path], "total": v.f_blocks * v.f_frsize,
+             "free": v.f_bavail * v.f_frsize, "used": (v.f_blocks - v.f_bfree) * v.f_frsize,
+             "inodes": v.f_files, "inodes_free": v.f_favail}
+        seen[dev] = d
+        out.append(d)
+    return out
+
+
+def big_files():
+    """Tamanho dos ficheiros que costumam encher o disco num broker (logs e base de persistência do mosquitto)."""
+    files = list(mosq_logfiles())
+    locs = mosq_conf_values("persistence_location") or ["/var/lib/mosquitto/"]
+    names = mosq_conf_values("persistence_file") or ["mosquitto.db"]
+    files += [os.path.join(locs[0], names[0])]
+    out = []
+    for f in files:
+        try:
+            out.append({"path": f, "size": os.path.getsize(ROOT + f)})
+        except OSError:
+            pass
+    if not FAKE_SYSTEMD:
+        rc, txt = run(["journalctl", "--disk-usage"], timeout=10)
+        m = re.search(r"take up ([\d.]+\s*[KMGT]?)", txt or "")
+        if rc == 0 and m:
+            out.append({"path": "journal (systemd)", "human": m.group(1).replace(" ", "")})
+    return out
+
+
+def disk_warning():
+    """Texto de aviso se algum disco estiver (quase) cheio — usado nas mensagens de erro."""
+    w = []
+    for d in disk_usage():
+        if d["total"] and (d["free"] < 50 * 1024 * 1024 or d["free"] * 100 < d["total"] * 2):
+            w.append("%s com só %.1f MB livres" % (d["mount"], d["free"] / 1048576.0))
+        if d["inodes"] and d["inodes_free"] * 100 < d["inodes"]:
+            w.append("%s sem inodes livres (%d)" % (d["mount"], d["inodes_free"]))
+    return ("\n\n⚠ DISCO CHEIO: %s — o mosquitto não consegue gravar a base de dados nem os logs. Liberta espaço primeiro."
+            % "; ".join(w)) if w else ""
+
+
+# ── Certificados ─────────────────────────────────────────────────────────
+_cert_cache = {}
+
+
+def cert_info(path):
+    r = {"path": path, "exists": False}
+    try:
+        st = os.stat(ROOT + path)
+    except OSError:
+        return r
+    key = (path, st.st_mtime, st.st_size)
+    if key in _cert_cache:
+        return dict(_cert_cache[key])
+    r["exists"] = True
+    try:
+        with open(ROOT + path, "rb") as f:
+            r["sha256"] = hashlib.sha256(f.read()).hexdigest()
+    except OSError as e:
+        r["error"] = e.strerror
+        return r
+    rc, out = run(["openssl", "x509", "-noout", "-subject", "-issuer", "-enddate", "-in", ROOT + path], timeout=10)
+    if rc == 0:
+        for line in out.splitlines():
+            k, _, v = line.partition("=")
+            if k == "subject":
+                r["subject"] = v.strip()
+            elif k == "issuer":
+                r["issuer"] = v.strip()
+            elif k == "notAfter":
+                try:
+                    r["not_after"] = int(ssl.cert_time_to_seconds(v.strip()))
+                except ValueError:
+                    pass
+    else:
+        try:
+            d = ssl._ssl._test_decode_cert(ROOT + path)
+            fmt = lambda t: ", ".join("%s=%s" % x for rdn in t for x in rdn)
+            r.update(subject=fmt(d.get("subject", ())), issuer=fmt(d.get("issuer", ())),
+                     not_after=int(ssl.cert_time_to_seconds(d["notAfter"])))
+        except Exception as e:
+            r["error"] = "não consegui ler o certificado (%s)" % e
+    _cert_cache[key] = dict(r)
+    return r
 
 
 def tail_file(path, lines):
@@ -396,7 +519,7 @@ def apply_bundle(cfg, b):
                      " (ex: base de dados de persistência, permissões, porta ocupada). Vê o erro abaixo." % ", ".join(down))
         else:
             head += " Os serviços voltaram a arrancar com a configuração anterior."
-        return False, head + "\n\n" + "\n\n".join(failed)
+        return False, head + disk_warning() + "\n\n" + "\n\n".join(failed)
     msg = "Aplicada rev %d: %s." % (rev, ", ".join("%s %s" % (s, "recarregado" if h == "reload" else "reiniciado") for s, h in changed.items()))
     if notes:
         msg += " " + "; ".join(notes)
@@ -415,6 +538,12 @@ class Agent:
               "allowed_services": self.cfg["allowed_services"], "allowed_dirs": self.cfg["allowed_dirs"]}
         for s in self.services:
             st["services"][s] = svc_state(s)
+        for k, fn in (("disk", disk_usage), ("big_files", big_files),
+                      ("certs", lambda: [cert_info(p) for p in mosq_conf_values("certfile")])):
+            try:
+                st[k] = fn()
+            except Exception as e:
+                st[k + "_error"] = str(e)[:200]
         return st
 
     @staticmethod
@@ -433,7 +562,7 @@ class Agent:
             rc, out = systemctl("restart", arg)
             time.sleep(0 if FAKE_SYSTEMD else 2)
             ok = rc == 0 and systemctl("is-active", arg)[0] == 0
-            return ok, (out.strip() or ("%s reiniciado." % arg if ok else "%s falhou:\n%s" % (arg, journal(arg, 30))))
+            return ok, (out.strip() or ("%s reiniciado." % arg if ok else "%s falhou:%s\n%s" % (arg, disk_warning(), journal(arg, 30))))
         if t == "logs":
             return True, journal(arg, 150)
         if t == "status":

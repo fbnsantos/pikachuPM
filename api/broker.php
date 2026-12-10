@@ -79,9 +79,16 @@ $pdo->exec("CREATE TABLE IF NOT EXISTS broker_users (
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
     UNIQUE KEY uk_user (server_id, username)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci");
-$st = $pdo->prepare("SELECT 1 FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='broker_users' AND COLUMN_NAME='pass_enc'");
-$st->execute();
-if (!$st->fetchColumn()) $pdo->exec("ALTER TABLE broker_users ADD COLUMN pass_enc VARCHAR(400) NULL AFTER mtx_hash");
+function bk_add_col(PDO $pdo, string $table, string $col, string $def): void {
+    $st = $pdo->prepare("SELECT 1 FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=? AND COLUMN_NAME=?");
+    $st->execute([$table, $col]);
+    if (!$st->fetchColumn()) $pdo->exec("ALTER TABLE $table ADD COLUMN $col $def");
+}
+bk_add_col($pdo, 'broker_users', 'pass_enc', 'VARCHAR(400) NULL AFTER mtx_hash');
+bk_add_col($pdo, 'broker_users', 'services', "VARCHAR(20) NOT NULL DEFAULT 'mqtt,webrtc' AFTER is_admin");
+bk_add_col($pdo, 'broker_servers', 'cert_pem', 'MEDIUMTEXT NULL');
+bk_add_col($pdo, 'broker_servers', 'cert_key_enc', 'TEXT NULL');
+bk_add_col($pdo, 'broker_servers', 'cert_set_at', 'DATETIME NULL');
 $pdo->exec("CREATE TABLE IF NOT EXISTS broker_groups (
     id INT AUTO_INCREMENT PRIMARY KEY,
     server_id INT NOT NULL,
@@ -294,6 +301,9 @@ function bk_public(array $s, int $uid, bool $isAdmin, array $names): array {
         'apply_ok' => $s['apply_ok'] === null ? null : (bool)$s['apply_ok'], 'apply_msg' => $s['apply_msg'], 'applied_at' => $s['applied_at'],
         'status' => json_decode((string)$s['status_json'], true) ?: null,
         'services' => bk_services($s),
+        'cert' => !empty($s['cert_pem']) ? (bk_cert_info($s['cert_pem']) ?? ['invalid' => true]) + [
+            'set_at' => $s['cert_set_at'], 'has_key' => !empty($s['cert_key_enc']),
+            'paths' => bk_cert_paths(bk_cfg($s['mqtt_json'], bk_mqtt_defaults()))] : null,
     ];
     if ($s['pair_code']) {
         $url = bk_base_url() . '?action=installer&code=' . rawurlencode($s['pair_code']);
@@ -412,6 +422,27 @@ switch ($action) {
         bk_json(['ok' => true]);
     }
 
+    // ── Certificado TLS do Mosquitto ─────────────────────────────
+    case 'cert_save': {
+        $s = bk_server($pdo, (int)($in['id'] ?? 0), $uid, $isAdmin);
+        [$cert, $key, $info] = bk_cert_validate((string)($in['cert'] ?? ''), (string)($in['key'] ?? ''), bk_decrypt($s['cert_key_enc'] ?? null));
+        $enc = bk_encrypt($key);
+        if ($enc === null) bk_err(500, 'Não foi possível cifrar a chave');
+        // caminhos e portas por omissão
+        $m = bk_cfg($s['mqtt_json'], bk_mqtt_defaults());
+        [$m['certfile'], $m['keyfile']] = bk_cert_paths($m);
+        $note = '';
+        if (!$m['tls_port'] && !$m['wss_port']) { $m['tls_port'] = 8883; $note = ' Activada a porta MQTT/TLS 8883.'; }
+        $pdo->prepare("UPDATE broker_servers SET cert_pem=?, cert_key_enc=?, cert_set_at=NOW(), mqtt_json=?, dirty=1 WHERE id=?")
+            ->execute([$cert, $enc, json_encode($m), $s['id']]);
+        bk_json(['ok' => true, 'msg' => 'Certificado guardado (' . ($info['cn'] ?? '') . ', válido até ' . date('Y-m-d', $info['valid_to'] ?? 0) . ').' . $note]);
+    }
+    case 'cert_delete': {
+        $s = bk_server($pdo, (int)($in['id'] ?? 0), $uid, $isAdmin);
+        $pdo->prepare("UPDATE broker_servers SET cert_pem=NULL, cert_key_enc=NULL, cert_set_at=NULL WHERE id=?")->execute([$s['id']]);
+        bk_json(['ok' => true]);
+    }
+
     // ── Utilizadores ─────────────────────────────────────────────
     case 'user_save': {
         $s = bk_server($pdo, (int)($in['server_id'] ?? 0), $uid, $isAdmin);
@@ -422,15 +453,17 @@ switch ($action) {
         if (preg_match('/[\r\n:]/', $pass)) bk_err(400, 'A password não pode ter ":" nem quebras de linha');
         if (strlen($pass) > 128) bk_err(400, 'A password tem no máximo 128 caracteres');
         $id = (int)($in['id'] ?? 0);
+        $svcs = isset($in['services']) && is_array($in['services']) ? implode(',', array_intersect(['mqtt', 'webrtc'], $in['services'])) : 'mqtt,webrtc';
+        if ($svcs === '') bk_err(400, 'Escolhe pelo menos um serviço (MQTT e/ou WebRTC)');
         try {
             if ($id) {
                 bk_owned($pdo, 'broker_users', $id, $sid);
-                $pdo->prepare("UPDATE broker_users SET username=?, description=?, enabled=?, is_admin=? WHERE id=?")
-                    ->execute([$username, mb_substr((string)($in['description'] ?? ''), 0, 255), !empty($in['enabled']) ? 1 : 0, !empty($in['is_admin']) ? 1 : 0, $id]);
+                $pdo->prepare("UPDATE broker_users SET username=?, description=?, enabled=?, is_admin=?, services=? WHERE id=?")
+                    ->execute([$username, mb_substr((string)($in['description'] ?? ''), 0, 255), !empty($in['enabled']) ? 1 : 0, !empty($in['is_admin']) ? 1 : 0, $svcs, $id]);
             } else {
                 if ($pass === '') bk_err(400, 'Define uma password para o utilizador novo');
-                $pdo->prepare("INSERT INTO broker_users (server_id, username, description, enabled, is_admin) VALUES (?,?,?,?,?)")
-                    ->execute([$sid, $username, mb_substr((string)($in['description'] ?? ''), 0, 255), !empty($in['enabled']) ? 1 : 0, !empty($in['is_admin']) ? 1 : 0]);
+                $pdo->prepare("INSERT INTO broker_users (server_id, username, description, enabled, is_admin, services) VALUES (?,?,?,?,?,?)")
+                    ->execute([$sid, $username, mb_substr((string)($in['description'] ?? ''), 0, 255), !empty($in['enabled']) ? 1 : 0, !empty($in['is_admin']) ? 1 : 0, $svcs]);
                 $id = (int)$pdo->lastInsertId();
             }
         } catch (PDOException $e) {
@@ -444,6 +477,14 @@ switch ($action) {
             $pdo->prepare("DELETE FROM broker_user_groups WHERE user_id=?")->execute([$id]);
             $ins = $pdo->prepare("INSERT IGNORE INTO broker_user_groups (user_id, group_id) SELECT ?, id FROM broker_groups WHERE id=? AND server_id=?");
             foreach ($in['groups'] as $g) $ins->execute([$id, (int)$g, $sid]);
+        }
+        // acesso WebRTC rápido (formulário de utilizador WebRTC)
+        $quick = (string)($in['webrtc_access'] ?? '');
+        if (in_array($quick, ['read', 'publish', 'readpublish'], true)) {
+            $tgt = trim((string)($in['webrtc_path'] ?? ''));
+            $tgt = $tgt === '' ? '*' : bk_valid_path($tgt);
+            $pdo->prepare("INSERT INTO broker_acls (server_id, service, subject_type, subject_id, target, subtree, access) VALUES (?, 'webrtc', 'user', ?, ?, 1, ?)")
+                ->execute([$sid, $id, $tgt, $quick]);
         }
         bk_touch($pdo, $sid);
         bk_json(['id' => $id]);

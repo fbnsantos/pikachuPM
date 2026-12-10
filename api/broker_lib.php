@@ -25,7 +25,7 @@ function bk_rand(int $bytes): string { return rtrim(strtr(base64_encode(random_b
 // ── Defaults e helpers de configuração ──────────────────────────
 function bk_mqtt_defaults(): array {
     return ['enabled' => true, 'port' => 1883, 'bind' => '', 'ws_enabled' => true, 'ws_port' => 9001,
-            'allow_anonymous' => false, 'tls_port' => 0, 'certfile' => '', 'keyfile' => '', 'cafile' => '',
+            'allow_anonymous' => false, 'tls_port' => 0, 'wss_port' => 0, 'certfile' => '', 'keyfile' => '', 'cafile' => '',
             'conf_dir' => '/etc/mosquitto', 'service' => 'mosquitto', 'extra' => ''];
 }
 function bk_webrtc_defaults(): array {
@@ -140,9 +140,57 @@ function bk_load_all(PDO $pdo, int $sid): array {
     $paths  = $q("SELECT * FROM broker_paths WHERE server_id=? ORDER BY name");
     $member = [];
     foreach ($ug as $r) $member[(int)$r['user_id']][] = (int)$r['group_id'];
-    foreach ($users as &$u) { $u['groups'] = $member[(int)$u['id']] ?? []; $u['can_view_pass'] = !empty($u['pass_enc']); unset($u['mosq_hash'], $u['mtx_hash_raw'], $u['pass_enc']); }
+    foreach ($users as &$u) { $u['groups'] = $member[(int)$u['id']] ?? []; $u['services'] = bk_user_services($u); $u['can_view_pass'] = !empty($u['pass_enc']); unset($u['mosq_hash'], $u['mtx_hash_raw'], $u['pass_enc']); }
     unset($u);
     return compact('users', 'groups', 'topics', 'acls', 'paths');
+}
+
+// Serviços em que o utilizador existe (coluna services: "mqtt,webrtc"; vazio/antigo = ambos)
+function bk_user_services(array $u): array {
+    $s = array_values(array_intersect(['mqtt', 'webrtc'], explode(',', (string)($u['services'] ?? 'mqtt,webrtc'))));
+    return $s;
+}
+
+// Certificado TLS guardado no PK (PEM) → informação para mostrar; null se não houver/inválido
+function bk_cert_info(?string $pem): ?array {
+    if (!$pem || !function_exists('openssl_x509_parse')) return null;
+    $x = @openssl_x509_parse($pem);
+    if (!$x) return null;
+    $san = [];
+    foreach (explode(',', (string)($x['extensions']['subjectAltName'] ?? '')) as $e) if (trim($e) !== '') $san[] = trim(preg_replace('/^DNS:/', '', trim($e)));
+    $n = fn($a) => is_array($a) ? implode(', ', array_map(fn($k, $v) => "$k=" . (is_array($v) ? implode('/', $v) : $v), array_keys($a), $a)) : '';
+    return ['cn' => $x['subject']['CN'] ?? '', 'subject' => $n($x['subject'] ?? []), 'issuer' => $n($x['issuer'] ?? []),
+            'issuer_cn' => $x['issuer']['CN'] ?? ($x['issuer']['O'] ?? ''), 'san' => $san,
+            'valid_from' => (int)$x['validFrom_time_t'], 'valid_to' => (int)$x['validTo_time_t'],
+            'chain' => substr_count($pem, '-----BEGIN CERTIFICATE-----'),
+            'self_signed' => ($x['subject'] ?? null) == ($x['issuer'] ?? null), 'sha256' => hash('sha256', $pem)];
+}
+// Valida certificado (PEM, pode trazer a cadeia) + chave; $oldKey é usada se a chave vier vazia. Devolve [cert, key, info].
+function bk_cert_validate(string $cert, string $key, ?string $oldKey): array {
+    if (!function_exists('openssl_x509_read')) bk_err(500, 'A extensão openssl do PHP não está disponível');
+    if (strlen($cert) > 65536 || strlen($key) > 16384) bk_err(400, 'Ficheiro demasiado grande');
+    $cert = str_replace("\r", '', $cert);
+    if (!preg_match_all('/-----BEGIN CERTIFICATE-----.+?-----END CERTIFICATE-----/s', $cert, $mm)) bk_err(400, 'O certificado tem de estar em formato PEM (-----BEGIN CERTIFICATE-----)');
+    $cert = implode("\n", $mm[0]) . "\n";   // só os blocos de certificado (descarta texto à volta)
+    $x = @openssl_x509_read($cert);
+    if (!$x) bk_err(400, 'Certificado inválido');
+    $key = trim(str_replace("\r", '', $key));
+    if ($key === '') {
+        if ($oldKey === null) bk_err(400, 'Falta a chave privada (.key)');
+        $key = $oldKey;
+    }
+    if (str_contains($key, 'ENCRYPTED')) bk_err(400, 'A chave privada está protegida por password — o mosquitto não a consegue usar. Remove a password (openssl pkey -in server.key -out server.key).');
+    if (!preg_match('/-----BEGIN (RSA |EC )?PRIVATE KEY-----.+?-----END (RSA |EC )?PRIVATE KEY-----/s', $key, $km)) bk_err(400, 'A chave privada tem de estar em formato PEM (-----BEGIN PRIVATE KEY-----)');
+    $key = $km[0] . "\n";
+    if (!@openssl_pkey_get_private($key)) bk_err(400, 'Chave privada inválida');
+    if (!openssl_x509_check_private_key($x, $key)) bk_err(400, 'A chave privada não corresponde ao certificado');
+    $info = bk_cert_info($cert);
+    if ($info && $info['valid_to'] < time()) bk_err(400, 'Este certificado já expirou em ' . date('Y-m-d', $info['valid_to']));
+    return [$cert, $key, $info];
+}
+function bk_cert_paths(array $m): array {
+    $dir = rtrim($m['conf_dir'], '/');
+    return [$m['certfile'] !== '' ? $m['certfile'] : "$dir/certs/server.crt", $m['keyfile'] !== '' ? $m['keyfile'] : "$dir/certs/server.key"];
 }
 
 function bk_rules_for(array $acls, string $service, array $user): array {
@@ -169,6 +217,8 @@ function bk_bundle(PDO $pdo, array $srv): array {
     $st = $pdo->prepare("SELECT * FROM broker_users WHERE server_id=? AND enabled=1 ORDER BY username");
     $st->execute([$sid]);
     $users = $st->fetchAll();
+    foreach ($users as &$u) $u['services'] = bk_user_services($u);
+    unset($u);
     $st = $pdo->prepare("SELECT ug.* FROM broker_user_groups ug JOIN broker_users u ON u.id=ug.user_id WHERE u.server_id=?");
     $st->execute([$sid]);
     foreach ($st->fetchAll() as $r) foreach ($users as &$u) if ((int)$u['id'] === (int)$r['user_id']) $u['groups'][] = (int)$r['group_id'];
@@ -191,15 +241,19 @@ function bk_bundle(PDO $pdo, array $srv): array {
         $c .= "password_file $dir/pk_passwd\nacl_file $dir/pk_acl\n\n";
         $c .= "listener {$m['port']}" . ($m['bind'] !== '' ? " {$m['bind']}" : '') . "\nprotocol mqtt\n\n";
         if ($m['ws_enabled']) $c .= "listener {$m['ws_port']}" . ($m['bind'] !== '' ? " {$m['bind']}" : '') . "\nprotocol websockets\n\n";
-        if ($m['tls_port'] && $m['certfile'] && $m['keyfile']) {
-            $c .= "listener {$m['tls_port']}\nprotocol mqtt\ncertfile {$m['certfile']}\nkeyfile {$m['keyfile']}\n";
-            if ($m['cafile']) $c .= "cafile {$m['cafile']}\n";
-            $c .= "\n";
+        // TLS: com certificado carregado no PK os caminhos por omissão são <pasta>/certs/server.crt|key
+        $hasCert = !empty($srv['cert_pem']) && !empty($srv['cert_key_enc']);
+        [$certfile, $keyfile] = $hasCert ? bk_cert_paths($m) : [$m['certfile'], $m['keyfile']];
+        if ($certfile && $keyfile) {
+            $tls = "certfile $certfile\nkeyfile $keyfile\n" . ($m['cafile'] ? "cafile {$m['cafile']}\n" : '');
+            if ($m['tls_port']) $c .= "listener {$m['tls_port']}" . ($m['bind'] !== '' ? " {$m['bind']}" : '') . "\nprotocol mqtt\n$tls\n";
+            if ($m['wss_port']) $c .= "listener {$m['wss_port']}" . ($m['bind'] !== '' ? " {$m['bind']}" : '') . "\nprotocol websockets\n$tls\n";
         }
         if (trim($m['extra']) !== '') $c .= "# --- extra (PK) ---\n" . trim($m['extra']) . "\n";
 
         $pw = $stamp;
-        foreach ($users as $u) if ($u['mosq_hash']) $pw .= $u['username'] . ':' . $u['mosq_hash'] . "\n";
+        $mqUsers = array_values(array_filter($users, fn($u) => in_array('mqtt', $u['services'], true)));
+        foreach ($mqUsers as $u) if ($u['mosq_hash']) $pw .= $u['username'] . ':' . $u['mosq_hash'] . "\n";
 
         $acl = $stamp;
         $anon = array_filter($acls, fn($a) => $a['service'] === 'mqtt' && $a['subject_type'] === 'anon');
@@ -215,7 +269,7 @@ function bk_bundle(PDO $pdo, array $srv): array {
             foreach ($patterns as $a) $acl .= "pattern {$a['access']} " . bk_mqtt_topic($a) . "\n";
             $acl .= "\n";
         }
-        foreach ($users as $u) {
+        foreach ($mqUsers as $u) {
             if (!$u['mosq_hash']) continue;
             $acl .= "user {$u['username']}\n";
             if ($u['is_admin']) $acl .= "topic readwrite #\ntopic read \$SYS/#\n";
@@ -230,8 +284,12 @@ function bk_bundle(PDO $pdo, array $srv): array {
             }
             $acl .= "\n";
         }
-        $out['mosquitto'] = ['dir' => $dir, 'service' => $m['service'],
-            'files' => ["$dir/conf.d/pk.conf" => $c, "$dir/pk_passwd" => $pw, "$dir/pk_acl" => $acl]];
+        $files = ["$dir/conf.d/pk.conf" => $c, "$dir/pk_passwd" => $pw, "$dir/pk_acl" => $acl];
+        if ($hasCert) {
+            $key = bk_decrypt($srv['cert_key_enc']);
+            if ($key !== null) { $files[$certfile] = $srv['cert_pem']; $files[$keyfile] = $key; }
+        }
+        $out['mosquitto'] = ['dir' => $dir, 'service' => $m['service'], 'files' => $files];
     }
 
     // MediaMTX
@@ -268,7 +326,7 @@ function bk_bundle(PDO $pdo, array $srv): array {
             $anon = array_values(array_filter($acls, fn($a) => $a['service'] === 'webrtc' && $a['subject_type'] === 'anon'));
             if ($anon) $y .= "  - user: any\n    pass:\n    permissions:\n" . $perm($anon);
             foreach ($users as $u) {
-                if (!$u['mtx_hash']) continue;
+                if (!$u['mtx_hash'] || !in_array('webrtc', $u['services'], true)) continue;
                 $p = $u['is_admin'] ? "      - action: publish\n      - action: read\n      - action: playback\n      - action: api\n" : $perm(bk_rules_for($acls, 'webrtc', $u));
                 if ($p === '') continue;
                 $y .= "  - user: " . bk_y($u['username']) . "\n    pass: " . bk_y($u['mtx_hash']) . "\n    permissions:\n" . $p;

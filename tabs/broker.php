@@ -25,6 +25,9 @@
 .bk-tree .bk-node:hover .bk-node-act { visibility:visible; } .bk-node-act { visibility:hidden; }
 .bk-form .form-label { font-size:.82em; margin-bottom:0; }
 .bk-badge-dirty { background:#fff3cd; color:#664d03; border:1px solid #ffe69c; }
+.bk-bar { height:8px; border-radius:4px; background:#e9ecef; overflow:hidden; min-width:120px; }
+.bk-bar > div { height:100%; background:#198754; } .bk-bar > div.warn { background:#ffc107; } .bk-bar > div.bad { background:#dc3545; }
+.bk-certbox { border:1px solid #dee2e6; border-radius:8px; padding:10px 12px; background:#f8f9fa; }
 </style>
 
 <div class="bk-wrap" id="bkApp"><div class="bk-meta">A carregar…</div></div>
@@ -85,6 +88,24 @@
     return '';
   }
 
+  const fmtB = n => n == null ? '—' : n >= 1099511627776 ? (n / 1099511627776).toFixed(1) + ' TB' : n >= 1073741824 ? (n / 1073741824).toFixed(1) + ' GB' : n >= 1048576 ? (n / 1048576).toFixed(0) + ' MB' : (n / 1024).toFixed(0) + ' KB';
+  const diskPct = d => d.used + d.free ? Math.round(d.used * 100 / (d.used + d.free)) : 0;
+  const diskCls = d => (d.free < 500 * 1048576 || diskPct(d) >= 95) ? 'bad' : diskPct(d) >= 85 ? 'warn' : '';
+  const daysLeft = t => Math.floor((t * 1000 - Date.now()) / 86400000);
+  const dateOf = t => t ? new Date(t * 1000).toISOString().slice(0, 10) : '—';
+  function diskBadge(s) {
+    const worst = ((s.status || {}).disk || []).filter(diskCls).sort((a, b) => diskPct(b) - diskPct(a))[0];
+    return worst ? `<span class="badge ${diskCls(worst) === 'bad' ? 'bg-danger' : 'bg-warning text-dark'}" title="${esc(worst.mount)}: ${fmtB(worst.free)} livres"><i class="bi bi-hdd"></i> ${esc(worst.mount)} ${diskPct(worst)}%</span>` : '';
+  }
+  function certBadge(s) {
+    const cs = ((s.status || {}).certs || []).filter(c => c.not_after);
+    const t = cs.length ? Math.min(...cs.map(c => c.not_after)) : s.cert ? s.cert.valid_to : 0;  // o instalado conta mais que o guardado
+    if (!t) return '';
+    const d = daysLeft(t);
+    return d < 0 ? '<span class="badge bg-danger"><i class="bi bi-shield-x"></i> Certificado expirado</span>'
+      : d < 21 ? `<span class="badge bg-warning text-dark"><i class="bi bi-shield-exclamation"></i> Certificado expira em ${d} dias</span>` : '';
+  }
+
   // ── Lista ─────────────────────────────────────────────────────
   async function showList() {
     D = null; clearTimeout(pollT);
@@ -105,7 +126,7 @@
           <div class="bk-meta">${esc(t)}${s.hostname ? ' · ' + esc(s.hostname) : ''}</div>
           <div>${svcBadges(s)}</div>
           <div class="bk-meta"><i class="bi bi-people"></i> ${s.u} utilizadores · <i class="bi bi-camera-video"></i> ${s.p} caminhos WebRTC</div>
-          <div>${applyBadge(s)} ${s.outdated ? '<span class="badge bg-warning text-dark">Agente v' + esc(s.agent_version) + ' → v' + esc(LATEST) + '</span>' : ''}</div>
+          <div>${applyBadge(s)} ${diskBadge(s)} ${certBadge(s)} ${s.outdated ? '<span class="badge bg-warning text-dark">Agente v' + esc(s.agent_version) + ' → v' + esc(LATEST) + '</span>' : ''}</div>
           ${s.notes ? `<div class="bk-meta text-truncate">${esc(s.notes)}</div>` : ''}
         </div>`;
       }).join('') + '</div>' : '<div class="bk-empty">Ainda não há servidores.<br><button class="btn btn-outline-primary btn-sm mt-2" data-act="new">Adicionar o primeiro</button></div>'}`;
@@ -176,6 +197,7 @@
         <h6 class="mt-3">Última aplicação de configuração</h6>
         ${s.applied_at ? `<div class="bk-meta mb-1">rev ${s.applied_rev} · ${esc(s.applied_at)} ${s.apply_ok ? '<span class="text-success">✔</span>' : '<span class="text-danger">✘</span>'}</div>
           <pre class="bk-code">${esc(s.apply_msg || '')}</pre>` : '<div class="bk-meta">Ainda não foi aplicada nenhuma configuração.</div>'}
+        ${diskHtml(st)}
       </div>
       <div class="col-lg-5">
         <h6>Servidor</h6>
@@ -188,6 +210,7 @@
           <tr><td class="bk-meta">Pastas permitidas</td><td class="bk-topic">${esc((st.allowed_dirs || []).join(', '))}</td></tr>
           <tr><td class="bk-meta">Serviços permitidos</td><td class="bk-topic">${esc((st.allowed_services || []).join(', '))}</td></tr>
         </tbody></table>
+        ${installedCertsHtml(s)}
         <div class="d-flex flex-wrap gap-2 align-items-center">
           ${s.update_requested ? `<span class="small">⏳ Actualização pedida</span> <button class="btn btn-sm btn-link p-0" data-act="update-cancel">cancelar</button>`
             : `<button class="btn btn-sm ${s.outdated ? 'btn-warning' : 'btn-outline-secondary'}" data-act="update"><i class="bi bi-arrow-up-circle"></i> ${s.outdated ? 'Atualizar agente para v' + esc(LATEST) : 'Reinstalar agente v' + esc(LATEST)}</button>`}
@@ -197,6 +220,32 @@
         <h6 class="mt-3">Comandos recentes</h6>
         <div class="small">${D.commands.length ? D.commands.map(c => `<div class="d-flex gap-2"><span class="bk-meta">${esc(c.created_at)}</span><span>${esc(c.type)} ${esc(c.arg || '')}</span><span class="bk-meta">${esc(c.user)}</span><span class="${c.status === 'error' ? 'text-danger' : c.status === 'done' ? 'text-success' : 'text-muted'}">${esc(c.status)}</span></div>`).join('') : '<span class="bk-meta">Nenhum.</span>'}</div>
       </div></div>`;
+  }
+
+  function diskHtml(st) {
+    if (!st.disk) return `<h6 class="mt-3">Espaço em disco</h6><div class="bk-meta">${st.disk_error ? esc(st.disk_error) : 'O agente v' + esc(st.agent || '?') + ' não envia esta informação — atualiza o agente (botão à direita).'}</div>`;
+    return `<h6 class="mt-3">Espaço em disco</h6>
+      <table class="table table-sm bk-table"><thead><tr><th>Sistema de ficheiros</th><th>Ocupado</th><th class="text-end">Livre</th><th class="text-end">Total</th></tr></thead><tbody>
+      ${st.disk.map(d => `<tr><td><strong class="bk-topic">${esc(d.mount)}</strong><div class="bk-meta">${esc(d.paths.filter(p => p !== d.mount).join(', '))}</div></td>
+        <td><div class="d-flex align-items-center gap-2"><div class="bk-bar flex-grow-1"><div class="${diskCls(d)}" style="width:${diskPct(d)}%"></div></div><span class="small">${diskPct(d)}%</span></div>
+          ${d.inodes && d.inodes_free * 100 < d.inodes * 5 ? `<div class="small text-danger">inodes: só ${d.inodes_free} livres</div>` : ''}</td>
+        <td class="text-end ${diskCls(d) === 'bad' ? 'text-danger fw-semibold' : ''}">${fmtB(d.free)}</td><td class="text-end bk-meta">${fmtB(d.total)}</td></tr>`).join('')}
+      </tbody></table>
+      ${(st.big_files || []).length ? `<div class="bk-meta">Ficheiros do broker: ${st.big_files.map(f => `<span class="bk-topic">${esc(f.path)}</span> ${f.human ? esc(f.human) : fmtB(f.size)}`).join(' · ')}</div>` : ''}
+      ${st.disk.some(d => diskCls(d) === 'bad') ? `<div class="alert alert-danger small mt-2 mb-0">Disco quase cheio: o mosquitto pode falhar ao gravar a base de dados (<code>Couldn't open database</code>). No servidor:
+        <code>sudo truncate -s 0 /var/log/mosquitto/mosquitto.log; sudo journalctl --vacuum-size=200M; sudo du -xh / --max-depth=2 | sort -h | tail</code></div>` : ''}`;
+  }
+  function installedCertsHtml(s) {
+    const certs = (s.status || {}).certs;
+    if (!certs || !certs.length) return '';
+    return `<h6>Certificados TLS no servidor</h6>` + certs.map(c => {
+      if (!c.exists) return `<div class="small text-danger mb-2"><span class="bk-topic">${esc(c.path)}</span>: ficheiro não existe</div>`;
+      const d = c.not_after ? daysLeft(c.not_after) : null;
+      const same = s.cert && c.sha256 === s.cert.sha256;
+      return `<div class="small mb-2"><span class="bk-topic">${esc(c.path)}</span> ${s.cert ? (same ? '<span class="badge bg-light text-success border">= PK</span>' : '<span class="badge bg-warning text-dark" title="Aplica a configuração para instalar o certificado guardado no PK">≠ PK</span>') : ''}
+        <div class="bk-meta">${esc(c.subject || c.error || '')}${c.issuer ? ' · emitido por ' + esc(c.issuer) : ''}</div>
+        ${d !== null ? `<div class="${d < 0 ? 'text-danger fw-semibold' : d < 21 ? 'text-warning-emphasis fw-semibold' : 'bk-meta'}">${d < 0 ? 'Expirou' : 'Válido até'} ${dateOf(c.not_after)}${d >= 0 ? ' (' + d + ' dias)' : ''}</div>` : ''}</div>`;
+    }).join('');
   }
 
   async function runCommand(type, arg) {
@@ -235,19 +284,63 @@
       <div class="col-sm-3 d-flex align-items-end">${fld('mqtt', 'ws_enabled', 'WebSockets activo', 'bool', {col: ''})}</div>
       ${fld('mqtt', 'allow_anonymous', 'Permitir clientes anónimos (sem utilizador)', 'bool', {help: 'Os anónimos só acedem aos tópicos com regra "Anónimos" em Acessos.'})}
       <div class="col-12"><h6 class="mt-2 mb-0">TLS (opcional)</h6></div>
-      ${fld('mqtt', 'tls_port', 'Porta TLS', 'number', {col: 'col-sm-3', help: '0 = desligado (ex: 8883)'})}
-      ${fld('mqtt', 'certfile', 'certfile', 'text', {col: 'col-sm-3', ph: '/etc/mosquitto/certs/server.crt'})}
-      ${fld('mqtt', 'keyfile', 'keyfile', 'text', {col: 'col-sm-3', ph: '/etc/mosquitto/certs/server.key'})}
-      ${fld('mqtt', 'cafile', 'cafile', 'text', {col: 'col-sm-3'})}
+      <div class="col-12">${certBox()}</div>
+      ${fld('mqtt', 'tls_port', 'Porta MQTT/TLS (mqtts)', 'number', {col: 'col-sm-3', help: '0 = desligado (ex: 8883)'})}
+      ${fld('mqtt', 'wss_port', 'Porta WebSockets/TLS (wss)', 'number', {col: 'col-sm-3', help: '0 = desligado (ex: 8084). Necessária para browsers em páginas https (ex: ShellMQ).'})}
+      ${fld('mqtt', 'cafile', 'cafile', 'text', {col: 'col-sm-6', help: 'Só para exigir certificados de cliente; normalmente vazio.'})}
+      ${fld('mqtt', 'certfile', 'certfile', 'text', {col: 'col-sm-6', ph: D.server.mqtt.conf_dir + '/certs/server.crt'})}
+      ${fld('mqtt', 'keyfile', 'keyfile', 'text', {col: 'col-sm-6', ph: D.server.mqtt.conf_dir + '/certs/server.key'})}
       <div class="col-12"><h6 class="mt-2 mb-0">Avançado</h6></div>
       ${fld('mqtt', 'conf_dir', 'Pasta do Mosquitto', 'text', {col: 'col-sm-4'})}
       ${fld('mqtt', 'service', 'Serviço systemd', 'text', {col: 'col-sm-4'})}
       ${fld('mqtt', 'extra', 'Opções extra (linhas do mosquitto.conf)', 'area', {ph: 'max_inflight_messages 20\nmessage_size_limit 1048576'})}
     </div>${saveBar()}`;
   }
+  function certBox() {
+    const c = D.server.cert, m = D.server.mqtt;
+    if (!c) return `<div class="bk-certbox d-flex flex-wrap align-items-center gap-2">
+        <div class="flex-grow-1 small">${m.certfile && m.keyfile ? `O mosquitto usa <span class="bk-topic">${esc(m.certfile)}</span>, que não é gerido pelo PK (ex: certbot).` : 'Sem certificado.'}
+          <div class="bk-meta">Carrega aqui o certificado (.crt/.pem, de preferência a cadeia completa) e a chave (.key): o PK guarda-os (chave cifrada) e o agente instala-os em <span class="bk-topic">${esc((m.certfile || m.conf_dir + '/certs/server.crt'))}</span> / <span class="bk-topic">${esc((m.keyfile || m.conf_dir + '/certs/server.key'))}</span> ao aplicar.</div></div>
+        <button type="button" class="btn btn-sm btn-outline-primary" data-act="cert-upload"><i class="bi bi-upload"></i> Carregar certificado</button></div>`;
+    if (c.invalid) return `<div class="bk-certbox text-danger small">Certificado guardado inválido. <button type="button" class="btn btn-sm btn-outline-primary ms-2" data-act="cert-upload">Substituir</button></div>`;
+    const d = daysLeft(c.valid_to);
+    const inst = ((D.server.status || {}).certs || []).find(x => x.path === c.paths[0]);
+    return `<div class="bk-certbox"><div class="d-flex flex-wrap align-items-start gap-2">
+        <div class="flex-grow-1 small">
+          <div><i class="bi bi-shield-lock"></i> <strong>${esc(c.cn || c.subject)}</strong> ${c.self_signed ? '<span class="badge bg-secondary">auto-assinado</span>' : ''} ${c.chain > 1 ? `<span class="badge bg-light text-dark border">cadeia de ${c.chain}</span>` : ''}</div>
+          ${c.san.length ? `<div class="bk-meta">Nomes: ${c.san.map(esc).join(', ')}</div>` : ''}
+          <div class="bk-meta">Emitido por ${esc(c.issuer_cn || c.issuer)} · ${dateOf(c.valid_from)} → <span class="${d < 0 ? 'text-danger fw-semibold' : d < 21 ? 'text-warning-emphasis fw-semibold' : ''}">${dateOf(c.valid_to)} (${d < 0 ? 'expirado' : d + ' dias'})</span></div>
+          <div class="bk-meta">Instalado em <span class="bk-topic">${esc(c.paths[0])}</span> e <span class="bk-topic">${esc(c.paths[1])}</span> ·
+            ${!inst ? 'ainda não reportado pelo servidor' : inst.sha256 === c.sha256 ? '<span class="text-success">instalado ✔</span>' : '<span class="text-warning-emphasis">por instalar — aplica a configuração</span>'} · carregado ${esc((c.set_at || '').slice(0, 16))}</div>
+        </div>
+        <button type="button" class="btn btn-sm btn-outline-primary" data-act="cert-upload"><i class="bi bi-arrow-repeat"></i> Actualizar</button>
+        <button type="button" class="btn btn-sm btn-outline-secondary" data-act="cert-del" title="O PK deixa de gerir o certificado (os ficheiros ficam no servidor)"><i class="bi bi-x-lg"></i></button>
+      </div>
+      ${!m.tls_port && !m.wss_port ? '<div class="small text-warning-emphasis mt-1">Nenhuma porta TLS activa — define a porta mqtts e/ou wss abaixo.</div>' : ''}</div>`;
+  }
+  function certForm() {
+    const c = D.server.cert;
+    modal(c ? 'Actualizar certificado TLS' : 'Carregar certificado TLS', `
+      <div class="small mb-2">Formato PEM. No certificado põe a <strong>cadeia completa</strong> (ex: <code>fullchain.pem</code> do Let's Encrypt: certificado do servidor seguido dos intermédios).</div>
+      <label class="form-label">Certificado (server.crt / fullchain.pem) *</label>
+      <input type="file" class="form-control form-control-sm mb-1" data-load="cert" accept=".crt,.pem,.cer,.txt">
+      <textarea class="form-control font-monospace small" name="cert" rows="6" required placeholder="-----BEGIN CERTIFICATE-----"></textarea>
+      <label class="form-label mt-2">Chave privada (server.key / privkey.pem) ${c && c.has_key ? '<span class="bk-meta">— vazio = mantém a actual</span>' : '*'}</label>
+      <input type="file" class="form-control form-control-sm mb-1" data-load="key" accept=".key,.pem,.txt">
+      <textarea class="form-control font-monospace small" name="key" rows="5" ${c && c.has_key ? '' : 'required'} placeholder="-----BEGIN PRIVATE KEY-----" spellcheck="false"></textarea>
+      <div class="form-text">A chave fica cifrada no PK e só é enviada ao agente. Antes de guardar verifica-se que a chave corresponde ao certificado e que este não expirou.
+        Depois carrega em <strong>Aplicar configuração</strong> — se o mosquitto não arrancar com o certificado novo, o agente repõe o anterior.</div>`,
+      async f => { const r = await api('cert_save', {id: D.server.id, cert: f.cert.value, key: f.key.value}); flash(r.msg); });
+    const f = $('#bkModalForm');
+    f.querySelectorAll('[data-load]').forEach(inp => inp.onchange = () => {
+      const file = inp.files[0]; if (!file) return;
+      if (file.size > 65536) { alert('Ficheiro demasiado grande'); return; }
+      file.text().then(t => { f[inp.dataset.load].value = t; });
+    });
+  }
   function paneWebrtc() {
     const w = D.server.webrtc;
-    return `<div class="row g-2">
+    return `${webrtcUsers()}<hr><div class="row g-2">
       ${fld('webrtc', 'enabled', 'Gerir o MediaMTX (WebRTC) neste servidor', 'bool')}
       <div class="col-12"><h6 class="mt-2 mb-0">WebRTC</h6></div>
       ${fld('webrtc', 'http_port', 'Porta HTTP WebRTC', 'number', {col: 'col-sm-3', help: 'Páginas/WHEP: http://servidor:porta/caminho'})}
@@ -277,6 +370,25 @@
     </tbody></table>
     <div class="bk-meta">Fonte <code>publisher</code> = alguém publica (WHIP/RTSP/OBS); ou um URL (ex: <code>rtsp://user:pass@camera:554/stream</code>).</div>`;
   }
+  function webrtcUsers() {
+    const users = D.users.filter(u => u.services.includes('webrtc'));
+    const rulesOf = u => D.acls.filter(a => a.service === 'webrtc' && (a.subject_type === 'all' || (a.subject_type === 'user' && +a.subject_id === +u.id) || (a.subject_type === 'group' && u.groups.includes(+a.subject_id))));
+    const anon = D.acls.filter(a => a.service === 'webrtc' && a.subject_type === 'anon');
+    return `<div class="d-flex align-items-center justify-content-between"><div><h6 class="mb-0">Utilizadores WebRTC</h6>
+        <div class="bk-meta">Quem pode ver (WHEP / RTSP / HLS) ou publicar (WHIP / RTSP / OBS) streams neste MediaMTX. A password é a do utilizador.</div></div>
+        <button class="btn btn-sm btn-outline-primary" data-act="wuser-new"><i class="bi bi-person-plus"></i> Utilizador WebRTC</button></div>
+      <table class="table table-sm bk-table mt-2"><thead><tr><th>Utilizador</th><th>Acessos</th><th>Password</th><th></th></tr></thead><tbody>
+      ${users.map(u => { const r = rulesOf(u);
+        return `<tr class="${+u.enabled ? '' : 'text-muted'}"><td><strong>${esc(u.username)}</strong> ${+u.is_admin ? '<span class="badge bg-danger">admin</span>' : ''} ${+u.enabled ? '' : '<span class="badge bg-secondary">desactivado</span>'}<div class="bk-meta">${esc(u.description || '')}</div></td>
+        <td>${+u.is_admin ? '<span class="bk-meta">tudo (admin)</span>' : r.length ? r.map(a => `<span class="badge ${a.access === 'read' ? 'bg-success' : 'bg-primary'} me-1" title="${a.subject_type === 'user' ? 'regra do utilizador' : a.subject_type === 'group' ? 'via grupo ' + esc(gname(a.subject_id)) : 'regra para todos'}">${esc(ACC.webrtc[a.access] || a.access)}: ${a.target === '*' ? 'todos' : esc(a.target) + (+a.subtree ? '/…' : '')}</span>`).join('')
+          : '<span class="text-warning-emphasis small">sem acessos — não entra no MediaMTX</span>'}</td>
+        <td>${u.can_view_pass ? `<span class="bk-pw" data-uid="${u.id}">••••••••</span><button class="btn btn-sm btn-link p-0 ms-1" data-act="pw-show" data-id="${u.id}"><i class="bi bi-eye"></i></button><button class="btn btn-sm btn-link p-0 ms-1" data-act="pw-copy" data-id="${u.id}"><i class="bi bi-clipboard"></i></button>` : u.pass_set_at ? '🔒' : '<span class="text-danger small">sem password</span>'}</td>
+        <td class="text-end text-nowrap"><button class="btn btn-sm btn-outline-primary" data-act="acl-new" data-svc="webrtc" data-subject="user:${u.id}" title="Dar acesso"><i class="bi bi-shield-plus"></i></button>
+          <button class="btn btn-sm btn-outline-secondary" data-act="user-edit" data-id="${u.id}"><i class="bi bi-pencil"></i></button></td></tr>`; }).join('') || '<tr><td colspan="4" class="bk-meta">Nenhum utilizador com WebRTC.</td></tr>'}
+      ${anon.length ? `<tr><td><i class="bi bi-incognito"></i> <em>Anónimos</em></td><td colspan="3">${anon.map(a => `<span class="badge bg-success me-1">${esc(ACC.webrtc[a.access])}: ${a.target === '*' ? 'todos' : esc(a.target)}</span>`).join('')}</td></tr>` : ''}
+      </tbody></table>
+      ${D.server.webrtc.raw_mode ? '<div class="small text-warning-emphasis">Modo avançado activo: estes utilizadores não são aplicados (usa o YAML).</div>' : ''}`;
+  }
   async function saveCfg() {
     const s = D.server, mqtt = Object.assign({}, s.mqtt), webrtc = Object.assign({}, s.webrtc);
     document.querySelectorAll('#bkPane [data-sec]').forEach(el => {
@@ -295,10 +407,10 @@
   const gname = id => (D.groups.find(g => +g.id === +id) || {}).name || '?';
   const uname = id => (D.users.find(u => +u.id === +id) || {}).username || '?';
   function paneUsers() {
-    return `<div class="d-flex align-items-center justify-content-between"><h6 class="mb-0">Utilizadores <span class="bk-meta">(servem para MQTT e WebRTC)</span></h6>
+    return `<div class="d-flex align-items-center justify-content-between"><h6 class="mb-0">Utilizadores <span class="bk-meta">(cada um pode existir no MQTT, no WebRTC ou nos dois)</span></h6>
         <button class="btn btn-sm btn-outline-primary" data-act="user-new"><i class="bi bi-person-plus"></i> Utilizador</button></div>
       <table class="table table-sm bk-table mt-2"><thead><tr><th>Utilizador</th><th>Descrição</th><th>Grupos</th><th>Password</th><th></th></tr></thead><tbody>
-      ${D.users.map(u => `<tr class="${+u.enabled ? '' : 'text-muted'}"><td><strong>${esc(u.username)}</strong> ${+u.is_admin ? '<span class="badge bg-danger">admin</span>' : ''} ${+u.enabled ? '' : '<span class="badge bg-secondary">desactivado</span>'}</td>
+      ${D.users.map(u => `<tr class="${+u.enabled ? '' : 'text-muted'}"><td><strong>${esc(u.username)}</strong> ${svcBadge(u)} ${+u.is_admin ? '<span class="badge bg-danger">admin</span>' : ''} ${+u.enabled ? '' : '<span class="badge bg-secondary">desactivado</span>'}</td>
         <td class="bk-meta">${esc(u.description || '')}</td><td>${u.groups.map(g => `<span class="badge bg-light text-dark border">${esc(gname(g))}</span>`).join(' ')}</td>
         <td class="bk-meta">${u.pass_set_at ? `<span class="bk-pw" data-uid="${u.id}">${u.can_view_pass ? '••••••••' : 'definida ' + esc(u.pass_set_at.slice(0, 10))}</span>
           ${u.can_view_pass ? `<button class="btn btn-sm btn-link p-0 ms-1" data-act="pw-show" data-id="${u.id}" title="Ver password"><i class="bi bi-eye"></i></button><button class="btn btn-sm btn-link p-0 ms-1" data-act="pw-copy" data-id="${u.id}" title="Copiar password"><i class="bi bi-clipboard"></i></button>` : '<span class="ms-1" title="Definida antes de o PK guardar passwords — define uma nova para a poderes ver">🔒</span>'}` : '<span class="text-danger">sem password</span>'}</td>
@@ -312,12 +424,13 @@
         <td class="text-end text-nowrap"><button class="btn btn-sm btn-outline-secondary" data-act="group-edit" data-id="${g.id}"><i class="bi bi-pencil"></i></button> <button class="btn btn-sm btn-outline-danger" data-act="group-del" data-id="${g.id}"><i class="bi bi-trash"></i></button></td></tr>`).join('') || '<tr><td colspan="4" class="bk-meta">Sem grupos.</td></tr>'}
       </tbody></table>`;
   }
+  const svcBadge = u => u.services.map(x => x === 'mqtt' ? '<span class="badge bg-light text-dark border" title="MQTT"><i class="bi bi-diagram-3"></i> MQTT</span>' : '<span class="badge bg-light text-dark border" title="WebRTC"><i class="bi bi-camera-video"></i> WebRTC</span>').join(' ');
   function genPass() {
     const a = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789', b = new Uint32Array(20);
     crypto.getRandomValues(b); return Array.from(b, x => a[x % a.length]).join('');
   }
-  function userForm(u) {
-    u = u || {enabled: 1, groups: []};
+  function userForm(u, preset) {
+    u = u || Object.assign({enabled: 1, groups: [], services: ['mqtt', 'webrtc']}, preset || {});
     modal(u.id ? 'Editar utilizador' : 'Novo utilizador', `
       <div class="row g-2">
         <div class="col-sm-5"><label class="form-label">Utilizador *</label><input class="form-control" name="username" value="${esc(u.username || '')}" required pattern="[A-Za-z0-9_.@-]+" autocapitalize="off" spellcheck="false"></div>
@@ -326,14 +439,26 @@
           <div class="input-group"><input class="form-control font-monospace" name="password" minlength="8" ${u.id ? '' : 'required'} autocomplete="new-password">
           <button type="button" class="btn btn-outline-secondary" data-gen>Gerar</button><button type="button" class="btn btn-outline-secondary" data-copypw title="Copiar"><i class="bi bi-clipboard"></i></button></div>
           <div class="form-text">${u.can_view_pass ? '<a href="#" data-pwform>Ver a password actual</a> · ' : ''}Fica guardada cifrada no PK e pode ser vista depois na lista de utilizadores.</div></div>
+        <div class="col-12"><label class="form-label">Serviços</label><div>
+          <label class="me-3 small"><input type="checkbox" name="svc" value="mqtt" ${u.services.includes('mqtt') ? 'checked' : ''}> <i class="bi bi-diagram-3"></i> MQTT (mosquitto)</label>
+          <label class="me-3 small"><input type="checkbox" name="svc" value="webrtc" ${u.services.includes('webrtc') ? 'checked' : ''}> <i class="bi bi-camera-video"></i> WebRTC (MediaMTX)</label></div></div>
+        ${u.id ? '' : `<div class="col-12" id="uQuick"><label class="form-label">Acesso WebRTC inicial <span class="bk-meta">(opcional — mais regras em Acessos)</span></label>
+          <div class="input-group input-group-sm"><select class="form-select" name="webrtc_access" style="max-width:200px"><option value="">— nenhum —</option>
+            <option value="read" ${u.quick === 'read' ? 'selected' : ''}>Ver</option><option value="publish" ${u.quick === 'publish' ? 'selected' : ''}>Publicar</option><option value="readpublish" ${u.quick === 'readpublish' ? 'selected' : ''}>Ver e publicar</option></select>
+            <input class="form-control font-monospace" name="webrtc_path" list="bkPathsU" placeholder="caminho (vazio = todos), ex: robots/agrob">
+            <datalist id="bkPathsU">${D.paths.map(p => `<option value="${esc(p.name)}">`).join('')}</datalist></div></div>`}
         <div class="col-12"><label class="form-label">Grupos</label><div>${D.groups.map(g => `<label class="me-3 small"><input type="checkbox" name="groups" value="${g.id}" ${u.groups.includes(+g.id) ? 'checked' : ''}> ${esc(g.name)}</label>`).join('') || '<span class="bk-meta">Sem grupos (cria em Utilizadores → Grupos).</span>'}</div></div>
         <div class="col-sm-6"><div class="form-check form-switch"><input class="form-check-input" type="checkbox" name="enabled" id="uEn" ${+u.enabled ? 'checked' : ''}><label class="form-check-label small" for="uEn">Activo</label></div></div>
         <div class="col-sm-6"><div class="form-check form-switch"><input class="form-check-input" type="checkbox" name="is_admin" id="uAd" ${+u.is_admin ? 'checked' : ''}><label class="form-check-label small" for="uAd">Administrador (acesso a tudo)</label></div></div>
       </div>`, async f => {
         await api('user_save', {server_id: D.server.id, id: u.id || 0, username: f.username.value, description: f.description.value, password: f.password.value,
-          enabled: f.enabled.checked, is_admin: f.is_admin.checked, groups: [...f.querySelectorAll('[name=groups]:checked')].map(x => +x.value)});
+          enabled: f.enabled.checked, is_admin: f.is_admin.checked, groups: [...f.querySelectorAll('[name=groups]:checked')].map(x => +x.value),
+          services: [...f.querySelectorAll('[name=svc]:checked')].map(x => x.value),
+          webrtc_access: f.webrtc_access && f.querySelector('[name=svc][value=webrtc]').checked ? f.webrtc_access.value : '', webrtc_path: f.webrtc_path ? f.webrtc_path.value : ''});
       });
     const f = $('#bkModalForm');
+    const q = f.querySelector('#uQuick'), wb = f.querySelector('[name=svc][value=webrtc]');
+    if (q) { const t = () => q.style.display = wb.checked ? '' : 'none'; wb.onchange = t; t(); }
     f.querySelector('[data-gen]').onclick = () => { f.password.value = genPass(); f.password.type = 'text'; };
     f.querySelector('[data-copypw]').onclick = () => navigator.clipboard?.writeText(f.password.value);
     const pf = f.querySelector('[data-pwform]');
@@ -414,8 +539,9 @@
       <button class="btn btn-sm btn-outline-secondary mt-2" data-act="preview"><i class="bi bi-file-earmark-code"></i> Ver ficheiros que vão ser gerados</button>
       <div id="bkPreview" class="mt-2"></div>`;
   }
-  function aclForm(a, svc, target) {
-    a = a || {service: svc || 'mqtt', subject_type: 'user', subtree: 1, access: svc === 'webrtc' ? 'read' : 'read', target: target || ''};
+  function aclForm(a, svc, target, subject) {
+    const [pst, psid] = (subject || 'user:').split(':');
+    a = a || {service: svc || 'mqtt', subject_type: pst, subject_id: psid ? +psid : null, subtree: 1, access: 'read', target: target || ''};
     const opts = (svcName) => Object.entries(ACC[svcName]).map(([k, l]) => `<option value="${k}" ${a.access === k ? 'selected' : ''}>${l}</option>`).join('');
     modal(a.id ? 'Editar acesso' : 'Novo acesso', `
       <div class="row g-2">
@@ -551,6 +677,10 @@
         case 'update': case 'update-cancel':
           await api('update_agent', {id: s.id, cancel: b.dataset.act === 'update-cancel'}); await openServer(s.id, true); break;
         case 'save-cfg': saveCfg(); break;
+        case 'cert-upload': certForm(); break;
+        case 'cert-del':
+          if (!confirm('Deixar de gerir o certificado no PK? Os ficheiros já instalados no servidor ficam como estão.')) return;
+          await api('cert_delete', {id: s.id}); await openServer(s.id, true); break;
         case 'user-new': userForm(); break;
         case 'user-edit': userForm(find(D.users)); break;
         case 'pw-show': {
@@ -568,7 +698,8 @@
         case 'topic-new': topicForm(null, b.dataset.parent); break;
         case 'topic-edit': topicForm(find(D.topics)); break;
         case 'topic-del': if (confirm('Remover o tópico da árvore? (os acessos mantêm-se)')) { await api('topic_delete', {server_id: s.id, id}); await openServer(s.id, true); } break;
-        case 'acl-new': aclForm(null, b.dataset.svc || 'mqtt', b.dataset.target); break;
+        case 'acl-new': aclForm(null, b.dataset.svc || 'mqtt', b.dataset.target, b.dataset.subject); break;
+        case 'wuser-new': userForm(null, {services: ['webrtc'], quick: 'read'}); break;
         case 'acl-edit': aclForm(find(D.acls)); break;
         case 'acl-del': if (confirm('Apagar esta regra?')) { await api('acl_delete', {server_id: s.id, id}); await openServer(s.id, true); } break;
         case 'path-new': pathForm(); break;

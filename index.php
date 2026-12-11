@@ -136,6 +136,7 @@ $tabs = [
             'remote_shell' => 'Shell remota',
             'broker'       => 'MQTT & WebRTC',
             'shellmq'      => 'ShellMQ',
+            's3'           => 'Object Storage (S3)',
         ]
     ],
     'prototypes/prototypesv2' => 'Prototypes',

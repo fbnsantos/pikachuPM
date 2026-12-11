@@ -82,6 +82,8 @@ function s3_presign(array $c, string $method, string $bucket, string $key, int $
  * Devolve ['status'=>int, 'headers'=>[lower=>v], 'body'=>string, 'error'=>string|null]
  */
 function s3_request(array $c, string $method, string $bucket, string $key = '', array $query = [], array $opt = []): array {
+    // política do PK: nunca apagar objectos (também bloqueia multi-delete POST ?delete)
+    if ($method === 'DELETE' || array_key_exists('delete', $query)) return ['status' => 0, 'headers' => [], 'body' => '', 'error' => 'apagar ficheiros está desactivado no PK'];
     if (!function_exists('curl_init')) return ['status' => 0, 'headers' => [], 'body' => '', 'error' => 'A extensão curl do PHP não está disponível'];
     [$url, $host, $path] = s3_target($c, $bucket, $key);
     $hdr = $opt['headers'] ?? [];

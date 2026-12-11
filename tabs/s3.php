@@ -36,7 +36,7 @@
   const $ = (s, r = document) => r.querySelector(s);
   const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
   const app = $('#s3App');
-  let CONNS = [], MAXUP = 0, C = null, BUCKETS = [], BUCKET = '', PREFIX = '', LIST = null, FILTER = '', SEL = new Set(), QUEUE = [];
+  let CONNS = [], MAXUP = 0, C = null, BUCKETS = [], BUCKET = '', PREFIX = '', LIST = null, FILTER = '', QUEUE = [];
 
   async function api(action, body, params) {
     const q = new URLSearchParams(Object.assign({action}, params || {}));
@@ -70,7 +70,7 @@
     await choose(CONNS.find(c => c.id === id) || CONNS[0], state);
   }
   async function choose(c, state) {
-    C = c; BUCKETS = []; BUCKET = ''; PREFIX = ''; LIST = null; SEL.clear(); FILTER = '';
+    C = c; BUCKETS = []; BUCKET = ''; PREFIX = ''; LIST = null; FILTER = '';
     localStorage.setItem('s3.conn', c.id);
     render();
     try {
@@ -83,7 +83,6 @@
     } catch (e) { LIST = {error: e.message}; render(); }
   }
   async function ls(more) {
-    SEL.clear();
     if (!more) { LIST = null; render(); }
     try {
       const j = await api('ls', null, Object.assign({id: C.id, bucket: BUCKET, prefix: PREFIX}, more ? {token: LIST.next} : {}));
@@ -139,33 +138,30 @@
           ${ro ? '<span class="badge bg-secondary align-self-center">só leitura</span>' : `
           <button class="btn btn-sm btn-outline-secondary" data-act="mkdir"><i class="bi bi-folder-plus"></i> Pasta</button>
           <label class="btn btn-sm btn-outline-primary mb-0"><i class="bi bi-upload"></i> Ficheiros<input type="file" multiple hidden id="s3Up"></label>
-          <label class="btn btn-sm btn-outline-primary mb-0"><i class="bi bi-folder-symlink"></i> Pasta inteira<input type="file" webkitdirectory hidden id="s3UpDir"></label>
-          <button class="btn btn-sm btn-outline-danger" data-act="del-sel" ${SEL.size ? '' : 'disabled'}><i class="bi bi-trash"></i> Apagar (${SEL.size})</button>`}
+          <label class="btn btn-sm btn-outline-primary mb-0"><i class="bi bi-folder-symlink"></i> Pasta inteira<input type="file" webkitdirectory hidden id="s3UpDir"></label>`}
         </div></div>
       ${QUEUE.length ? queueHtml() : ''}
       <div class="s3-drop" id="s3Drop">
       ${!LIST ? '<div class="s3-meta p-3">A listar…</div>' : `<table class="table table-sm table-hover s3-table"><thead><tr>
-          ${ro ? '' : '<th style="width:28px"><input type="checkbox" class="form-check-input" id="s3All"></th>'}<th>Nome</th><th class="text-end">Tamanho</th><th>Modificado</th><th></th></tr></thead>
+          <th>Nome</th><th class="text-end">Tamanho</th><th>Modificado</th><th></th></tr></thead>
         <tbody id="s3Rows">${rows()}</tbody></table>
         ${LIST.truncated ? '<button class="btn btn-sm btn-outline-secondary" data-act="more">Carregar mais…</button>' : ''}
-        <div class="s3-meta">${LIST.folders.length} pasta(s) · ${LIST.files.length} ficheiro(s) · ${fmtB(LIST.files.reduce((a, f) => a + f.size, 0))}${ro ? '' : ' · arrasta ficheiros para aqui para carregar' + (MAXUP && MAXUP < 1e15 ? ' (máx. ' + fmtB(MAXUP) + ' por ficheiro)' : '')}</div>`}
+        <div class="s3-meta">${LIST.folders.length} pasta(s) · ${LIST.files.length} ficheiro(s) · ${fmtB(LIST.files.reduce((a, f) => a + f.size, 0))}${ro ? '' : ' · arrasta ficheiros para aqui para carregar (nunca substitui nem apaga ficheiros)' + (MAXUP && MAXUP < 1e15 ? ' (máx. ' + fmtB(MAXUP) + ' por ficheiro)' : '')}</div>`}
       </div>`;
   }
   function rows() {
-    const ro = C.readonly, f = FILTER.toLowerCase(), m = k => !f || baseName(k).toLowerCase().includes(f);
+    const f = FILTER.toLowerCase(), m = k => !f || baseName(k).toLowerCase().includes(f);
     const root = (LIST.root || '');
-    const up = PREFIX !== root ? `<tr class="s3-dir">${ro ? '' : '<td></td>'}<td class="s3-name" colspan="4"><a href="#" data-go="${esc(PREFIX.replace(/[^/]+\/$/, ''))}"><i class="bi bi-arrow-90deg-up"></i> ..</a></td></tr>` : '';
-    const dirs = LIST.folders.filter(m).map(p => `<tr class="s3-dir">${ro ? '' : `<td><input type="checkbox" class="form-check-input" data-sel="${esc(p)}" ${SEL.has(p) ? 'checked' : ''}></td>`}
-      <td class="s3-name"><a href="#" data-go="${esc(p)}"><i class="bi bi-folder-fill text-warning"></i> ${esc(baseName(p))}</a></td><td></td><td></td>
-      <td class="text-end">${ro ? '' : `<button class="btn btn-sm btn-link text-danger p-0" data-act="del" data-key="${esc(p)}" title="Apagar pasta"><i class="bi bi-trash"></i></button>`}</td></tr>`).join('');
-    const files = LIST.files.filter(x => m(x.key)).map(x => `<tr>${ro ? '' : `<td><input type="checkbox" class="form-check-input" data-sel="${esc(x.key)}" ${SEL.has(x.key) ? 'checked' : ''}></td>`}
+    const up = PREFIX !== root ? `<tr class="s3-dir"><td class="s3-name" colspan="4"><a href="#" data-go="${esc(PREFIX.replace(/[^/]+\/$/, ''))}"><i class="bi bi-arrow-90deg-up"></i> ..</a></td></tr>` : '';
+    const dirs = LIST.folders.filter(m).map(p => `<tr class="s3-dir">
+      <td class="s3-name"><a href="#" data-go="${esc(p)}"><i class="bi bi-folder-fill text-warning"></i> ${esc(baseName(p))}</a></td><td></td><td></td><td></td></tr>`).join('');
+    const files = LIST.files.filter(x => m(x.key)).map(x => `<tr>
       <td class="s3-name"><a href="${esc(dlUrl(x.key, PREVIEW.test(x.key)))}" target="_blank" rel="noopener"><i class="bi bi-${icon(x.key)}"></i> ${esc(baseName(x.key))}</a></td>
       <td class="text-end text-nowrap">${fmtB(x.size)}</td><td class="s3-meta text-nowrap">${fmtD(x.modified)}</td>
       <td class="text-end text-nowrap">
         <a class="btn btn-sm btn-link p-0" href="${esc(dlUrl(x.key))}" title="Descarregar"><i class="bi bi-download"></i></a>
-        <button class="btn btn-sm btn-link p-0 ms-2" data-act="link" data-key="${esc(x.key)}" title="Link temporário (pré-assinado)"><i class="bi bi-link-45deg"></i></button>
-        ${ro ? '' : `<button class="btn btn-sm btn-link text-danger p-0 ms-2" data-act="del" data-key="${esc(x.key)}" title="Apagar"><i class="bi bi-trash"></i></button>`}</td></tr>`).join('');
-    return up + dirs + files || `<tr><td colspan="5" class="s3-meta">${FILTER ? 'Nada corresponde ao filtro.' : 'Pasta vazia.'}</td></tr>`;
+        <button class="btn btn-sm btn-link p-0 ms-2" data-act="link" data-key="${esc(x.key)}" title="Link temporário (pré-assinado)"><i class="bi bi-link-45deg"></i></button></td></tr>`).join('');
+    return up + dirs + files || `<tr><td colspan="4" class="s3-meta">${FILTER ? 'Nada corresponde ao filtro.' : 'Pasta vazia.'}</td></tr>`;
   }
   function queueHtml() {
     return `<div class="border rounded p-2 mb-2 s3-q small">${QUEUE.map(q => `<div class="d-flex gap-2 align-items-center mb-1">
@@ -181,7 +177,7 @@
     const big = items.filter(i => MAXUP && i.file.size > MAXUP);
     if (big.length) alert(`${big.length} ficheiro(s) acima do limite de upload do PK (${fmtB(MAXUP)}) ficam de fora:\n` + big.map(i => i.rel).slice(0, 10).join('\n'));
     const prefix = PREFIX;
-    items.filter(i => !big.includes(i)).forEach(i => QUEUE.push(Object.assign(i, {prefix, pct: 0, state: 'em espera', overwrite: false})));
+    items.filter(i => !big.includes(i)).forEach(i => QUEUE.push(Object.assign(i, {prefix, pct: 0, state: 'em espera'})));
     render(); pump();
   }
   let busy = false;
@@ -191,10 +187,6 @@
     for (let q; (q = QUEUE.find(x => x.state === 'em espera'));) {
       q.state = 'a enviar'; render();
       await send(q);
-      if (q.state === 'existe') {
-        if (confirm(`"${q.rel}" já existe. Substituir?`)) { q.overwrite = true; q.state = 'a enviar'; q.pct = 0; await send(q); }
-        else { q.state = 'erro'; q.msg = 'já existe (ignorado)'; }
-      }
       render();
     }
     busy = false;
@@ -204,7 +196,6 @@
     return new Promise(res => {
       const fd = new FormData();
       fd.append('id', C.id); fd.append('bucket', BUCKET); fd.append('prefix', q.prefix); fd.append('relpath', q.rel);
-      if (q.overwrite) fd.append('overwrite', '1');
       fd.append('file', q.file);
       const x = new XMLHttpRequest();
       x.open('POST', API + '?action=upload'); x.setRequestHeader('X-PK-S3', '1');
@@ -212,8 +203,7 @@
       x.upload.onprogress = e => { if (e.lengthComputable) { q.pct = Math.round(e.loaded * 100 / e.total); if (Date.now() - last > 300) { last = Date.now(); render(); } } };
       x.onload = () => {
         let j = {}; try { j = JSON.parse(x.responseText); } catch (e) {}
-        if (x.status === 409 && !q.overwrite) q.state = 'existe';
-        else if (x.status >= 200 && x.status < 300) { q.state = 'ok'; q.pct = 100; }
+        if (x.status >= 200 && x.status < 300) { q.state = 'ok'; q.pct = 100; }
         else { q.state = 'erro'; q.msg = j.error || 'HTTP ' + x.status; }
         res();
       };
@@ -263,7 +253,7 @@
         <div class="form-text">Ligado na maioria dos sistemas on-premises (Ceph, MinIO, StorageGRID). Desligado = <code>bucket.endpoint</code>.</div></div>
       <div class="col-sm-6"><div class="form-check form-switch"><input class="form-check-input" type="checkbox" name="verify_tls" id="s3Tls" ${c.verify_tls ? 'checked' : ''}><label class="form-check-label" for="s3Tls">Verificar o certificado TLS</label></div>
         <div class="form-text">Só desligar se o endpoint usar um certificado interno que o servidor do PK não reconhece.</div></div>
-      <div class="col-sm-6"><div class="form-check form-switch"><input class="form-check-input" type="checkbox" name="readonly" id="s3Ro" ${c.readonly ? 'checked' : ''}><label class="form-check-label" for="s3Ro">Só leitura no PK (sem upload/apagar)</label></div></div>
+      <div class="col-sm-6"><div class="form-check form-switch"><input class="form-check-input" type="checkbox" name="readonly" id="s3Ro" ${c.readonly ? 'checked' : ''}><label class="form-check-label" for="s3Ro">Só leitura no PK (sem upload nem criar pastas)</label></div></div>
       <div class="col-sm-6"><div class="form-check form-switch"><input class="form-check-input" type="checkbox" name="shared" id="s3Sh" ${c.shared ? 'checked' : ''}><label class="form-check-label" for="s3Sh">Partilhada com os utilizadores deste menu</label></div></div>
       <div class="col-12"><label class="form-label mb-0">Notas</label><textarea class="form-control" name="notes" rows="2">${esc(c.notes || '')}</textarea></div>
       ${c.id ? '<div class="col-12"><button type="button" class="btn btn-sm btn-outline-danger" data-act="conn-del">Apagar ligação</button> <span class="s3-meta">Os ficheiros no bucket não são tocados.</span></div>' : ''}
@@ -285,23 +275,11 @@
   });
 
   // ── Eventos ───────────────────────────────────────────────────
-  async function del(keys) {
-    const dirs = keys.filter(k => k.endsWith('/')).length;
-    if (!confirm(`Apagar ${keys.length === 1 ? '"' + baseName(keys[0]) + '"' : keys.length + ' itens'}${dirs ? ' (as pastas são apagadas com tudo o que têm dentro)' : ''}? Não há caixote do lixo.`)) return;
-    try {
-      const r = await api('delete_obj', {id: C.id, bucket: BUCKET, keys});
-      if (r.errors.length) alert(`Apagados ${r.deleted}; erros:\n` + r.errors.join('\n'));
-    } catch (e) { err(e); }
-    ls();
-  }
   app.addEventListener('change', e => {
     if (e.target.id === 's3Conn') { const c = CONNS.find(x => x.id === +e.target.value); if (c) choose(c); }
     else if (e.target.id === 's3Bucket') { BUCKET = e.target.value; PREFIX = ''; if (BUCKET) ls(); else { setHash(); render(); } }
     else if (e.target.id === 's3Up' || e.target.id === 's3UpDir') enqueue([...e.target.files].map(f => ({file: f, rel: f.webkitRelativePath || f.name})));
-    else if (e.target.id === 's3All') { document.querySelectorAll('[data-sel]').forEach(x => { x.checked = e.target.checked; x.checked ? SEL.add(x.dataset.sel) : SEL.delete(x.dataset.sel); }); updSel(); }
-    else if (e.target.dataset.sel !== undefined) { e.target.checked ? SEL.add(e.target.dataset.sel) : SEL.delete(e.target.dataset.sel); updSel(); }
   });
-  function updSel() { const b = $('[data-act="del-sel"]'); if (b) { b.disabled = !SEL.size; b.innerHTML = `<i class="bi bi-trash"></i> Apagar (${SEL.size})`; } }
   document.addEventListener('click', async e => {
     const go = e.target.closest('[data-go]');
     if (go && app.contains(go)) { e.preventDefault(); PREFIX = go.dataset.go; FILTER = ''; return ls(); }
@@ -323,8 +301,6 @@
           if (!n) return;
           await api('mkdir', {id: C.id, bucket: BUCKET, prefix: PREFIX, name: n.trim()}); ls(); break;
         }
-        case 'del': del([b.dataset.key]); break;
-        case 'del-sel': del([...SEL]); break;
         case 'link': {
           const h = prompt('Validade do link (horas, máx. 168):', '24');
           if (!h) return;

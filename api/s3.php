@@ -7,7 +7,8 @@
 //
 // Autenticação: sessão PHP; POST exige header X-PK-S3: 1 (upload multipart incluído).
 // Permissões: ligação partilhada (default) → todos os utilizadores do tab a usam; privada → só o dono.
-// "Só leitura" bloqueia upload/criar pasta/apagar para todos. Editar/apagar a ligação = dono ou admin.
+// Ficheiros: o PK NUNCA apaga nem substitui objectos (sem DELETE; upload recusa chaves existentes).
+// "Só leitura" bloqueia também upload/criar pasta. Editar/apagar a ligação (só o registo no PK) = dono ou admin.
 
 header('X-Content-Type-Options: nosniff');
 header('Cache-Control: no-store');
@@ -220,10 +221,10 @@ switch ($action) {
         $rel = trim(str_replace('\\', '/', (string)($_POST['relpath'] ?? '')), '/') ?: $f['name'];
         $key = s3_scoped($c, s3_valid_key($prefix . $rel));
         $type = preg_match('~^[\w.+-]+/[\w.+-]+$~', (string)$f['type']) ? $f['type'] : 'application/octet-stream';
-        if (empty($_POST['overwrite'])) {
-            $h = s3_request($c, 'HEAD', $bucket, $key);
-            if ($h['status'] === 200) bk_err(409, 'Já existe "' . $rel . '" — escolhe substituir');
-        }
+        // nunca substituir (substituir = perder o ficheiro anterior): só escreve se a chave não existir
+        $h = s3_request($c, 'HEAD', $bucket, $key);
+        if ($h['status'] === 200) bk_err(409, 'Já existe "' . $rel . '" — o PK não substitui ficheiros; muda o nome.');
+        if ($h['status'] !== 404) s3_fail($h);
         @set_time_limit(0);
         $r = s3_request($c, 'PUT', $bucket, $key, [], ['upload' => $f['tmp_name'], 'headers' => ['content-type' => $type], 'timeout' => 0]);
         if ($r['status'] !== 200) s3_fail($r);
@@ -237,43 +238,11 @@ switch ($action) {
         $name = trim((string)($in['name'] ?? ''), '/');
         if ($name === '' || str_contains($name, '/')) bk_err(400, 'Nome de pasta inválido');
         $key = s3_scoped($c, s3_valid_key((string)($in['prefix'] ?? '') . $name . '/'));
+        $h = s3_request($c, 'HEAD', $bucket, $key);
+        if ($h['status'] === 200) bk_err(409, 'Essa pasta já existe');
         $r = s3_request($c, 'PUT', $bucket, $key, [], ['body' => '', 'headers' => ['content-type' => 'application/x-directory']]);
         if ($r['status'] !== 200) s3_fail($r);
         bk_json(['ok' => true, 'key' => $key]);
-    }
-    case 'delete_obj': {   // {id, bucket, keys:[...]} — chave a terminar em "/" apaga a pasta inteira
-        if ($method !== 'POST') bk_err(405, 'POST');
-        $c = s3_conn($pdo, (int)($in['id'] ?? 0), $uid, $isAdmin);
-        s3_writable($c);
-        $bucket = s3_bucket_of($c, $in['bucket'] ?? '');
-        $keys = array_slice(array_values((array)($in['keys'] ?? [])), 0, 1000);
-        @set_time_limit(0);
-        $done = 0; $errors = [];
-        foreach ($keys as $k) {
-            $k = s3_scoped($c, s3_valid_key((string)$k));
-            if ($k === $c['root_prefix']) bk_err(400, 'Não é possível apagar a pasta raiz da ligação');
-            $targets = [$k];
-            if (str_ends_with($k, '/')) {   // pasta: todos os objectos abaixo (até 10 000)
-                $targets = []; $token = null;
-                do {
-                    $q = ['list-type' => '2', 'prefix' => $k, 'max-keys' => '1000', 'encoding-type' => 'url'] + ($token ? ['continuation-token' => $token] : []);
-                    $r = s3_request($c, 'GET', $bucket, '', $q);
-                    if ($r['status'] !== 200) s3_fail($r);
-                    $l = s3_parse_list($r['body']);
-                    foreach ($l['files'] as $f) $targets[] = urldecode($f['key']);
-                    $token = $l['truncated'] ? $l['next'] : null;
-                } while ($token && count($targets) < 10000);
-                if ($token) bk_err(400, 'Pasta com mais de 10 000 ficheiros — apaga por partes');
-                if (!in_array($k, $targets, true)) $targets[] = $k;   // marcador (se existir; 204 mesmo que não)
-            }
-            foreach ($targets as $t) {
-                $r = s3_request($c, 'DELETE', $bucket, $t);
-                if ($r['status'] === 204 || $r['status'] === 200) $done++;
-                else $errors[] = $t . ': ' . s3_error_msg($r);
-                if (count($errors) >= 20) break 2;
-            }
-        }
-        bk_json(['deleted' => $done, 'errors' => $errors]);
     }
     case 'test': {
         $c = s3_conn($pdo, (int)($_GET['id'] ?? 0), $uid, $isAdmin);

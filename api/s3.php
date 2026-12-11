@@ -43,6 +43,30 @@ $pdo->exec("CREATE TABLE IF NOT EXISTS s3_connections (
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci");
 
+// Migrações e cache do espaço ocupado por bucket
+function s3_add_col(PDO $pdo, string $table, string $col, string $def): void {
+    $st = $pdo->prepare("SELECT 1 FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=? AND COLUMN_NAME=?");
+    $st->execute([$table, $col]);
+    if (!$st->fetchColumn()) $pdo->exec("ALTER TABLE $table ADD COLUMN $col $def");
+}
+s3_add_col($pdo, 's3_connections', 'quota_bytes', 'BIGINT NULL');
+$pdo->exec("CREATE TABLE IF NOT EXISTS s3_usage (
+    conn_id INT NOT NULL,
+    bucket VARCHAR(63) NOT NULL,
+    bytes BIGINT NOT NULL DEFAULT 0,
+    objects BIGINT NOT NULL DEFAULT 0,
+    bucket_quota BIGINT NULL,
+    user_quota BIGINT NULL,
+    source VARCHAR(10) NOT NULL DEFAULT 'list',
+    partial TINYINT(1) NOT NULL DEFAULT 0,
+    error VARCHAR(500) NULL,
+    computed_at DATETIME NOT NULL,
+    cont_token TEXT NULL,
+    PRIMARY KEY (conn_id, bucket)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci");
+s3_add_col($pdo, 's3_usage', 'cont_token', 'TEXT NULL');
+const S3_USAGE_TTL = 3600;   // segundos até recalcular sozinho
+
 if (session_status() === PHP_SESSION_NONE) session_start();
 $uid = (int)($_SESSION['user_id'] ?? 0);
 session_write_close();
@@ -72,7 +96,8 @@ function s3_public(array $c, int $uid, bool $isAdmin): array {
     return ['id' => (int)$c['id'], 'name' => $c['name'], 'endpoint' => $c['endpoint'], 'region' => $c['region'], 'bucket' => (string)$c['bucket'],
             'root_prefix' => (string)$c['root_prefix'], 'access_key' => $c['access_key'], 'has_secret' => !empty($c['secret_enc']),
             'path_style' => (bool)$c['path_style'], 'verify_tls' => (bool)$c['verify_tls'], 'readonly' => (bool)$c['readonly'],
-            'shared' => (bool)$c['shared'], 'notes' => (string)$c['notes'], 'mine' => $mine, 'can_manage' => $mine || $isAdmin];
+            'shared' => (bool)$c['shared'], 'notes' => (string)$c['notes'], 'quota_bytes' => $c['quota_bytes'] !== null ? (int)$c['quota_bytes'] : null,
+            'mine' => $mine, 'can_manage' => $mine || $isAdmin];
 }
 // Bucket pedido: o fixo da ligação ou o escolhido (se a ligação não fixar)
 function s3_bucket_of(array $c, $b): string {
@@ -119,13 +144,17 @@ switch ($action) {
         if ($sk === '' && !$old) bk_err(400, 'Falta a secret key');
         $enc = $sk === '' ? $old['secret_enc'] : bk_encrypt($sk);
         if ($enc === null) bk_err(500, 'Não foi possível cifrar a secret key');
+        $quota = s3_parse_size((string)($in['quota'] ?? ''));
         $vals = [mb_substr($name, 0, 120), $ep, $region, $bucket ?: null, $root ?: null, $ak, $enc, !empty($in['path_style']) ? 1 : 0,
-                 !empty($in['verify_tls']) ? 1 : 0, !empty($in['readonly']) ? 1 : 0, !empty($in['shared']) ? 1 : 0, mb_substr((string)($in['notes'] ?? ''), 0, 5000)];
+                 !empty($in['verify_tls']) ? 1 : 0, !empty($in['readonly']) ? 1 : 0, !empty($in['shared']) ? 1 : 0, mb_substr((string)($in['notes'] ?? ''), 0, 5000), $quota];
         if ($old) {
-            $pdo->prepare("UPDATE s3_connections SET name=?, endpoint=?, region=?, bucket=?, root_prefix=?, access_key=?, secret_enc=?, path_style=?, verify_tls=?, readonly=?, shared=?, notes=? WHERE id=?")
+            $pdo->prepare("UPDATE s3_connections SET name=?, endpoint=?, region=?, bucket=?, root_prefix=?, access_key=?, secret_enc=?, path_style=?, verify_tls=?, readonly=?, shared=?, notes=?, quota_bytes=? WHERE id=?")
                 ->execute([...$vals, $id]);
+            // endpoint/bucket/pasta mudaram → espaço calculado deixa de valer
+            if ($old['endpoint'] !== $ep || (string)$old['bucket'] !== $bucket || $old['root_prefix'] !== $root)
+                $pdo->prepare("DELETE FROM s3_usage WHERE conn_id=?")->execute([$id]);
         } else {
-            $pdo->prepare("INSERT INTO s3_connections (name, endpoint, region, bucket, root_prefix, access_key, secret_enc, path_style, verify_tls, readonly, shared, notes, owner_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)")
+            $pdo->prepare("INSERT INTO s3_connections (name, endpoint, region, bucket, root_prefix, access_key, secret_enc, path_style, verify_tls, readonly, shared, notes, quota_bytes, owner_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
                 ->execute([...$vals, $uid]);
             $id = (int)$pdo->lastInsertId();
         }
@@ -135,7 +164,57 @@ switch ($action) {
         if ($method !== 'POST') bk_err(405, 'POST');
         $c = s3_conn($pdo, (int)($in['id'] ?? 0), $uid, $isAdmin, true);
         $pdo->prepare("DELETE FROM s3_connections WHERE id=?")->execute([$c['id']]);
+        $pdo->prepare("DELETE FROM s3_usage WHERE conn_id=?")->execute([$c['id']]);
         bk_json(['ok' => true]);
+    }
+
+    // ── Espaço ocupado / livre ───────────────────────────────────
+    // GET ?id[&refresh=1] — usa a cache (s3_usage, 1 h); recalcula o que faltar/expirou, até ~25 s por pedido
+    case 'usage': {
+        $c = s3_conn($pdo, (int)($_GET['id'] ?? 0), $uid, $isAdmin);
+        if ($c['bucket']) $buckets = [$c['bucket']];
+        else {
+            $r = s3_request($c, 'GET', '');
+            if ($r['status'] !== 200) s3_fail($r);
+            $buckets = array_column(s3_parse_buckets($r['body']), 'name');
+        }
+        $st = $pdo->prepare("SELECT * FROM s3_usage WHERE conn_id=?");
+        $st->execute([$c['id']]);
+        $cache = [];
+        foreach ($st->fetchAll() as $u) $cache[$u['bucket']] = $u;
+        $refresh = !empty($_GET['refresh']);
+        @set_time_limit(90);
+        $deadline = microtime(true) + 25;
+        $save = $pdo->prepare("REPLACE INTO s3_usage (conn_id, bucket, bytes, objects, bucket_quota, user_quota, source, partial, error, cont_token, computed_at) VALUES (?,?,?,?,?,?,?,?,?,?,NOW())");
+        $rows = []; $pending = false; $userQuota = null;
+        foreach ($buckets as $b) {
+            $u = $cache[$b] ?? null;
+            $stale = !$u || $refresh || ($u['partial'] && !$u['error']) || time() - strtotime($u['computed_at']) > S3_USAGE_TTL;
+            if ($stale && microtime(true) < $deadline) {
+                // cálculo parcial anterior → continua de onde ficou (a não ser que se peça recalcular)
+                $resume = $u && $u['partial'] && !$refresh && !empty($u['cont_token']) ? ['bytes' => $u['bytes'], 'objects' => $u['objects'], 'token' => $u['cont_token']] : null;
+                $n = s3_bucket_usage($c, $b, $c['root_prefix'], $deadline, $resume);
+                // cálculo parcial não substitui um valor completo anterior
+                if (!($n['partial'] && $u && !$u['partial'])) {
+                    $save->execute([$c['id'], $b, $n['bytes'], $n['objects'], $n['bucket_quota'], $n['user_quota'], $n['source'], $n['partial'] ? 1 : 0, $n['error'] ? mb_substr($n['error'], 0, 500) : null, $n['token']]);
+                    $u = ['bucket' => $b, 'bytes' => $n['bytes'], 'objects' => $n['objects'], 'bucket_quota' => $n['bucket_quota'], 'user_quota' => $n['user_quota'],
+                          'source' => $n['source'], 'partial' => $n['partial'] ? 1 : 0, 'error' => $n['error'], 'computed_at' => date('Y-m-d H:i:s')];
+                }
+            } elseif ($stale) $pending = true;
+            if (!$u) { $rows[] = ['bucket' => $b, 'pending' => true]; continue; }
+            if ($u['partial']) $pending = true;
+            $rows[] = ['bucket' => $b, 'bytes' => (int)$u['bytes'], 'objects' => (int)$u['objects'],
+                       'bucket_quota' => $u['bucket_quota'] !== null ? (int)$u['bucket_quota'] : null, 'source' => $u['source'],
+                       'partial' => (bool)$u['partial'], 'error' => $u['error'], 'computed_at' => $u['computed_at']];
+            $userQuota = $u['user_quota'] !== null ? (int)$u['user_quota'] : ($userQuota ?? null);
+        }
+        $used = array_sum(array_map(fn($r) => $r['bytes'] ?? 0, $rows));
+        // quota: a definida na ligação manda; senão a da conta no Ceph RGW; senão soma das quotas dos buckets (se todos tiverem)
+        $bq = array_map(fn($r) => $r['bucket_quota'] ?? null, $rows);
+        $quota = $c['quota_bytes'] !== null ? (int)$c['quota_bytes'] : ($userQuota ?? (!in_array(null, $bq, true) && $bq ? array_sum($bq) : null));
+        $qsrc = $c['quota_bytes'] !== null ? 'pk' : (isset($userQuota) ? 'rgw-user' : ($quota !== null ? 'rgw-bucket' : null));
+        bk_json(['buckets' => $rows, 'used' => $used, 'quota' => $quota, 'quota_source' => $qsrc,
+                 'free' => $quota !== null ? max(0, $quota - $used) : null, 'pending' => $pending, 'root' => $c['root_prefix']]);
     }
 
     // ── Explorar ─────────────────────────────────────────────────

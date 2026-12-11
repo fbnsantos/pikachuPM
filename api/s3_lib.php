@@ -181,3 +181,48 @@ function s3_valid_bucket(string $b): string {
     if (!preg_match('/^[a-z0-9][a-z0-9.\-_]{1,62}$/i', $b)) bk_err(400, 'Nome de bucket inválido');
     return $b;
 }
+
+// "2 TB", "500G", "1.5 tb", "123456" → bytes (base 1024); '' → null
+function s3_parse_size(string $s): ?int {
+    $s = trim(str_replace(',', '.', $s));
+    if ($s === '') return null;
+    if (!preg_match('/^(\d+(?:\.\d+)?)\s*([kmgtp]?)i?b?$/i', $s, $m)) bk_err(400, 'Quota inválida (ex: 2 TB, 500 GB)');
+    $n = (float)$m[1] * (1024 ** (int)strpos(' kmgtp', strtolower($m[2] ?: ' ')));
+    return $n > 0 ? (int)min($n, PHP_INT_MAX) : null;
+}
+
+/**
+ * Espaço ocupado num bucket (ou só abaixo de $prefix).
+ *  1) Ceph RGW: HEAD bucket?read-stats=true devolve X-RGW-Bytes-Used / X-RGW-Object-Count e as quotas
+ *     (X-RGW-Quota-Bucket-Size, X-RGW-Quota-User-Size; -1 = sem limite) — instantâneo, só sem $prefix.
+ *  2) Qualquer S3: soma dos tamanhos via ListObjectsV2 (1000 por pedido) até $deadline → partial=true se não acabar.
+ */
+function s3_bucket_usage(array $c, string $bucket, string $prefix, float $deadline, ?array $resume = null): array {
+    // $resume = ['bytes','objects','token'] de um cálculo parcial anterior → continua a listagem a partir daí
+    $out = ['bytes' => 0, 'objects' => 0, 'bucket_quota' => null, 'user_quota' => null, 'source' => 'list', 'partial' => false, 'error' => null, 'token' => null];
+    $h = s3_request($c, 'HEAD', $bucket, '', ['read-stats' => 'true']);
+    if ($h['status'] === 200) {
+        $q = fn($k) => isset($h['headers'][$k]) && (int)$h['headers'][$k] > 0 ? (int)$h['headers'][$k] : null;
+        $out['bucket_quota'] = $q('x-rgw-quota-bucket-size');
+        $out['user_quota'] = $q('x-rgw-quota-user-size');
+        if ($prefix === '' && isset($h['headers']['x-rgw-bytes-used'])) {
+            $out['bytes'] = (int)$h['headers']['x-rgw-bytes-used'];
+            $out['objects'] = (int)($h['headers']['x-rgw-object-count'] ?? 0);
+            $out['source'] = 'rgw';
+            return $out;
+        }
+    }
+    $token = null;
+    if ($resume && !empty($resume['token'])) { $out['bytes'] = (int)$resume['bytes']; $out['objects'] = (int)$resume['objects']; $token = $resume['token']; }
+    do {
+        if (microtime(true) > $deadline) { $out['partial'] = true; $out['token'] = $token; break; }
+        $q = ['list-type' => '2', 'max-keys' => '1000'] + ($prefix !== '' ? ['prefix' => $prefix] : []) + ($token ? ['continuation-token' => $token] : []);
+        $r = s3_request($c, 'GET', $bucket, '', $q, ['timeout' => 30]);
+        if ($r['status'] !== 200) { $out['error'] = s3_error_msg($r); $out['partial'] = true; $out['token'] = $token; break; }
+        $l = s3_parse_list($r['body']);
+        foreach ($l['files'] as $f) { $out['bytes'] += $f['size']; $out['objects']++; }
+        $token = $l['truncated'] ? $l['next'] : null;
+    } while ($token);
+    return $out;
+}
+

@@ -15,6 +15,13 @@
 .s3-drop.over::after { content:'Larga aqui para carregar'; position:absolute; inset:0; display:flex; align-items:center; justify-content:center; font-weight:600; color:#0d6efd; pointer-events:none; }
 .s3-q { max-height:200px; overflow:auto; }
 .s3-q .progress { height:6px; }
+.s3-usage { display:grid; grid-template-columns:repeat(auto-fill, minmax(300px, 1fr)); gap:10px; margin-bottom:14px; }
+.s3-ucard { border:1px solid #dee2e6; border-radius:10px; padding:10px 12px; background:#fff; }
+.s3-ucard.cur { border-color:#86b7fe; box-shadow:0 0 0 2px rgba(13,110,253,.08); }
+.s3-ubar { height:8px; border-radius:4px; background:#e9ecef; overflow:hidden; }
+.s3-ubar > div { height:100%; background:#198754; } .s3-ubar > div.warn { background:#ffc107; } .s3-ubar > div.bad { background:#dc3545; }
+.s3-ub { display:flex; gap:6px; align-items:center; font-size:.82em; padding:1px 0; }
+.s3-ub a { text-decoration:none; font-family: Menlo, Consolas, monospace; }
 .s3-empty { padding:40px; text-align:center; color:#6c757d; border:1px dashed #ced4da; border-radius:10px; }
 </style>
 
@@ -36,7 +43,7 @@
   const $ = (s, r = document) => r.querySelector(s);
   const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
   const app = $('#s3App');
-  let CONNS = [], MAXUP = 0, C = null, BUCKETS = [], BUCKET = '', PREFIX = '', LIST = null, FILTER = '', QUEUE = [];
+  let CONNS = [], MAXUP = 0, C = null, BUCKETS = [], BUCKET = '', PREFIX = '', LIST = null, FILTER = '', QUEUE = [], USAGE = {};
 
   async function api(action, body, params) {
     const q = new URLSearchParams(Object.assign({action}, params || {}));
@@ -66,6 +73,7 @@
     try { const j = await api('list'); CONNS = j.connections; MAXUP = j.max_upload; }
     catch (e) { app.innerHTML = `<div class="alert alert-danger">${esc(e.message)}</div>`; return; }
     if (!CONNS.length) { C = null; return render(); }
+    loadUsage();
     const id = +(state && state.s3) || +(localStorage.getItem('s3.conn') || 0);
     await choose(CONNS.find(c => c.id === id) || CONNS[0], state);
   }
@@ -101,11 +109,51 @@
         <button class="btn btn-outline-primary btn-sm mt-2" data-act="conn-new">Adicionar ligação</button></div>`;
       return;
     }
-    app.innerHTML = head() + body();
+    app.innerHTML = head() + usageHtml() + body();
     const d = $('#s3Drop');
     if (d) bindDrop(d);
     const f = $('#s3Filter');
     if (f) { f.value = FILTER; f.oninput = () => { FILTER = f.value; $('#s3Rows').innerHTML = rows(); }; }
+  }
+  // ── Espaço ocupado / livre ────────────────────────────────────
+  async function loadUsage(only, refresh) {
+    for (const c of CONNS) {
+      if (only && c.id !== only) continue;
+      USAGE[c.id] = Object.assign(USAGE[c.id] || {}, {loading: true}); render();
+      for (let i = 0; i < 12; i++) {   // listagem de buckets grandes: cada pedido avança ~25 s e o seguinte continua
+        try { USAGE[c.id] = await api('usage', null, Object.assign({id: c.id}, refresh && i === 0 ? {refresh: 1} : {})); }
+        catch (e) { USAGE[c.id] = {error: e.message}; }
+        render();
+        if (!USAGE[c.id].pending) break;
+        USAGE[c.id].loading = true;
+      }
+      USAGE[c.id].loading = false; render();
+    }
+  }
+  const pctCls = p => p >= 95 ? 'bad' : p >= 85 ? 'warn' : '';
+  function usageHtml() {
+    if (!CONNS.length) return '';
+    return `<div class="s3-usage">${CONNS.map(c => {
+      const u = USAGE[c.id] || {loading: true};
+      const pct = u.quota ? Math.min(100, Math.round(u.used * 100 / u.quota)) : null;
+      const qsrc = {pk: 'quota definida no PK', 'rgw-user': 'quota da conta (Ceph RGW)', 'rgw-bucket': 'soma das quotas dos buckets'}[u.quota_source] || '';
+      const bks = (u.buckets || []);
+      return `<div class="s3-ucard ${C && C.id === c.id ? 'cur' : ''}">
+        <div class="d-flex align-items-center gap-2"><strong class="small text-truncate">${esc(c.name)}</strong>${u.root ? `<span class="s3-meta small">/${esc(u.root)}</span>` : ''}
+          <span class="ms-auto s3-meta small">${u.loading ? '<span class="spinner-border spinner-border-sm"></span> a calcular…' : ''}</span>
+          <button class="btn btn-sm btn-link p-0" data-act="usage-refresh" data-id="${c.id}" title="Recalcular agora" ${u.loading ? 'disabled' : ''}><i class="bi bi-arrow-clockwise"></i></button></div>
+        ${u.error ? `<div class="small text-danger">${esc(u.error)}</div>` : u.used == null ? '' : `
+          ${u.quota ? `<div class="d-flex align-items-baseline gap-2 mt-1"><span class="fs-5 fw-semibold ${pctCls(pct) === 'bad' ? 'text-danger' : ''}">${fmtB(u.free)}</span><span class="s3-meta small">livres de ${fmtB(u.quota)}</span><span class="ms-auto small">${pct}%</span></div>
+            <div class="s3-ubar my-1" title="${esc(qsrc)}"><div class="${pctCls(pct)}" style="width:${pct}%"></div></div>
+            <div class="s3-meta small">${fmtB(u.used)} ocupados · ${esc(qsrc)}</div>`
+          : `<div class="d-flex align-items-baseline gap-2 mt-1"><span class="fs-5 fw-semibold">${fmtB(u.used)}</span><span class="s3-meta small">ocupados</span></div>
+            <div class="s3-meta small">Espaço livre desconhecido: o S3 não indica a quota${c.can_manage ? ' — <a href="#" data-act="conn-edit" data-id="' + c.id + '">define-a na ligação</a>' : ''}.</div>`}
+          ${bks.length > 1 || (bks[0] && bks[0].bucket_quota) ? `<div class="mt-1">${bks.map(b => { const bp = b.bucket_quota ? Math.min(100, Math.round(b.bytes * 100 / b.bucket_quota)) : null;
+            return `<div class="s3-ub"><a href="#" data-pick="${c.id}" data-bucket="${esc(b.bucket)}">${esc(b.bucket)}</a>
+              ${bp !== null ? `<div class="s3-ubar flex-grow-1" style="height:5px" title="quota do bucket ${fmtB(b.bucket_quota)}"><div class="${pctCls(bp)}" style="width:${bp}%"></div></div>` : '<span class="flex-grow-1"></span>'}
+              <span class="text-nowrap">${b.pending ? '…' : fmtB(b.bytes) + (b.partial ? '+' : '')}</span>${bp !== null ? `<span class="s3-meta text-nowrap">/ ${fmtB(b.bucket_quota)}</span>` : ''}</div>`; }).join('')}</div>` : ''}
+          <div class="s3-meta" style="font-size:.75em">${bks.reduce((a, b) => a + (b.objects || 0), 0).toLocaleString('pt-PT')} objectos${u.pending ? ' · cálculo incompleto (bucket grande)' : ''}${bks[0] && bks[0].computed_at ? ' · calculado ' + esc(bks[0].computed_at.slice(0, 16)) : ''}${bks.some(b => b.source === 'list') ? ' · somado pela listagem' : bks.length ? ' · estatística do servidor' : ''}</div>`}
+      </div>`; }).join('')}</div>`;
   }
   function head() {
     return `<div class="d-flex flex-wrap align-items-center justify-content-between gap-2 mb-3">
@@ -246,6 +294,8 @@
         <div class="form-text">Preenche se as credenciais só dão acesso a um bucket (não podem listar buckets).</div></div>
       <div class="col-sm-4"><label class="form-label mb-0">Pasta raiz (opcional)</label><input class="form-control font-monospace" name="root_prefix" value="${esc((c.root_prefix || '').replace(/\/$/, ''))}" placeholder="ex: projetos/agrob">
         <div class="form-text">Limita esta ligação a uma pasta do bucket.</div></div>
+      <div class="col-sm-4"><label class="form-label mb-0">Quota (opcional)</label><input class="form-control font-monospace" name="quota" value="${c.quota_bytes ? esc(fmtB(c.quota_bytes)) : ''}" placeholder="ex: 2 TB">
+        <div class="form-text">Espaço contratado (para mostrar o livre). Vazio = usar a quota do servidor, se ele a indicar (Ceph RGW).</div></div>
       <div class="col-sm-6"><label class="form-label mb-0">Access key *</label><input class="form-control font-monospace" name="access_key" value="${esc(c.access_key || '')}" required autocapitalize="off" spellcheck="false"></div>
       <div class="col-sm-6"><label class="form-label mb-0">Secret key ${c.id ? '<span class="s3-meta">(vazio = mantém)</span>' : '*'}</label><input class="form-control font-monospace" type="password" name="secret_key" ${c.id ? '' : 'required'} autocomplete="new-password">
         <div class="form-text">Fica cifrada no PK e nunca é enviada ao browser.</div></div>
@@ -261,7 +311,8 @@
     submit = async f => {
       const r = await api('save', {id: c.id || 0, name: f.name.value, endpoint: f.endpoint.value, region: f.region.value, bucket: f.bucket.value, root_prefix: f.root_prefix.value,
         access_key: f.access_key.value, secret_key: f.secret_key.value, path_style: f.path_style.checked, verify_tls: f.verify_tls.checked, readonly: f.readonly.checked,
-        shared: f.shared.checked, notes: f.notes.value});
+        shared: f.shared.checked, notes: f.notes.value, quota: f.quota.value});
+      delete USAGE[r.id];
       localStorage.setItem('s3.conn', r.id);
       await load({s3: r.id});
       try { const t = await api('test', null, {id: r.id}); alert(t.msg); } catch (e) { alert('Guardado, mas o teste falhou: ' + e.message); }
@@ -281,6 +332,8 @@
     else if (e.target.id === 's3Up' || e.target.id === 's3UpDir') enqueue([...e.target.files].map(f => ({file: f, rel: f.webkitRelativePath || f.name})));
   });
   document.addEventListener('click', async e => {
+    const pick = e.target.closest('[data-pick]');
+    if (pick && app.contains(pick)) { e.preventDefault(); const c = CONNS.find(x => x.id === +pick.dataset.pick); if (c) choose(c, {b: pick.dataset.bucket}); return; }
     const go = e.target.closest('[data-go]');
     if (go && app.contains(go)) { e.preventDefault(); PREFIX = go.dataset.go; FILTER = ''; return ls(); }
     const b = e.target.closest('[data-act]');
@@ -288,12 +341,13 @@
     try {
       switch (b.dataset.act) {
         case 'conn-new': connForm(); break;
-        case 'conn-edit': connForm(C); break;
+        case 'conn-edit': e.preventDefault(); connForm(b.dataset.id ? CONNS.find(x => x.id === +b.dataset.id) : C); break;
         case 'conn-test': { const t = await api('test', null, {id: C.id}); alert(t.msg); break; }
         case 'conn-del':
           if (!confirm('Apagar esta ligação do PK? Os ficheiros no Object Storage ficam como estão.')) return;
           await api('delete', {id: C.id}); bootstrap.Modal.getInstance($('#s3Modal')).hide(); localStorage.removeItem('s3.conn'); load(); break;
         case 'refresh': ls(); break;
+        case 'usage-refresh': loadUsage(+b.dataset.id, true); break;
         case 'more': ls(true); break;
         case 'q-clear': QUEUE = []; render(); break;
         case 'mkdir': {

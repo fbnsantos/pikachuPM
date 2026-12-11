@@ -154,7 +154,7 @@
     }, 8000);
   }
   const TABS = [['estado', 'Estado', 'activity'], ['mqtt', 'MQTT', 'diagram-3'], ['users', 'Utilizadores', 'people'], ['topics', 'Tópicos', 'list-nested'],
-                ['acls', 'Acessos', 'shield-lock'], ['webrtc', 'WebRTC', 'camera-video'], ['instalacao', 'Instalação e notas', 'gear']];
+                ['acls', 'Acessos', 'shield-lock'], ['webrtc', 'WebRTC', 'camera-video'], ['turn', 'TURN', 'globe2'], ['instalacao', 'Instalação e notas', 'gear']];
   function headerHtml() {
     const s = D.server, [c, t] = stateOf(s);
     return `<div class="bk-head" id="bkHead">
@@ -172,7 +172,7 @@
     app.innerHTML = headerHtml() + `
       <ul class="nav nav-tabs mb-3">${TABS.map(([k, l, i]) => `<li class="nav-item"><a class="nav-link ${TAB === k ? 'active' : ''}" href="#" data-tab="${k}"><i class="bi bi-${i}"></i> ${l}</a></li>`).join('')}</ul>
       <div id="bkPane"></div>`;
-    $('#bkPane').innerHTML = ({estado: paneEstado, mqtt: paneMqtt, users: paneUsers, topics: paneTopics, acls: paneAcls, webrtc: paneWebrtc, instalacao: paneInstall})[TAB]();
+    $('#bkPane').innerHTML = ({estado: paneEstado, mqtt: paneMqtt, users: paneUsers, topics: paneTopics, acls: paneAcls, webrtc: paneWebrtc, turn: paneTurn, instalacao: paneInstall})[TAB]();
   }
 
   // Estado
@@ -205,6 +205,7 @@
           <tr><td class="bk-meta">Agente</td><td>v${esc(s.agent_version || '?')} ${s.outdated ? `<span class="badge bg-warning text-dark">v${esc(LATEST)} disponível</span>` : ''}</td></tr>
           <tr><td class="bk-meta">Mosquitto</td><td>${esc((st.tools || {}).mosquitto || '—')}</td></tr>
           <tr><td class="bk-meta">MediaMTX</td><td>${esc((st.tools || {}).mediamtx || '—')}</td></tr>
+          ${s.turn.enabled || (st.tools || {}).coturn ? `<tr><td class="bk-meta">coturn</td><td>${esc((st.tools || {}).coturn || '—')}</td></tr>` : ''}
           <tr><td class="bk-meta">IP</td><td>${esc(s.last_ip || '—')}</td></tr>
           <tr><td class="bk-meta">Uptime</td><td>${st.uptime ? Math.floor(st.uptime / 86400) + ' d ' + Math.floor(st.uptime % 86400 / 3600) + ' h' : '—'}</td></tr>
           <tr><td class="bk-meta">Pastas permitidas</td><td class="bk-topic">${esc((st.allowed_dirs || []).join(', '))}</td></tr>
@@ -270,6 +271,7 @@
     const v = D.server[sec][k];
     const id = `f_${sec}_${k}`;
     if (type === 'bool') return `<div class="${opt.col || 'col-12'}"><div class="form-check form-switch"><input class="form-check-input" type="checkbox" id="${id}" data-sec="${sec}" data-k="${k}" ${v ? 'checked' : ''}><label class="form-check-label small" for="${id}">${label}</label></div>${opt.help ? `<div class="form-text">${opt.help}</div>` : ''}</div>`;
+    if (type === 'select') return `<div class="${opt.col || 'col-sm-4'}"><label class="form-label" for="${id}">${label}</label><select class="form-select form-select-sm" id="${id}" data-sec="${sec}" data-k="${k}">${opt.options.map(([ov, ol]) => `<option value="${esc(ov)}" ${String(v) === String(ov) ? 'selected' : ''}>${esc(ol)}</option>`).join('')}</select>${opt.help ? `<div class="form-text">${opt.help}</div>` : ''}</div>`;
     if (type === 'area') return `<div class="${opt.col || 'col-12'}"><label class="form-label" for="${id}">${label}</label><textarea class="form-control font-monospace small" rows="${opt.rows || 4}" id="${id}" data-sec="${sec}" data-k="${k}" placeholder="${esc(opt.ph || '')}">${esc(v)}</textarea>${opt.help ? `<div class="form-text">${opt.help}</div>` : ''}</div>`;
     return `<div class="${opt.col || 'col-sm-4'}"><label class="form-label" for="${id}">${label}</label><input class="form-control form-control-sm" type="${type}" id="${id}" data-sec="${sec}" data-k="${k}" value="${esc(v)}" placeholder="${esc(opt.ph || '')}">${opt.help ? `<div class="form-text">${opt.help}</div>` : ''}</div>`;
   }
@@ -424,6 +426,61 @@
     </tbody></table>
     <div class="bk-meta">Fonte <code>publisher</code> = alguém publica (WHIP/RTSP/OBS); ou um URL (ex: <code>rtsp://user:pass@camera:554/stream</code>).</div>`;
   }
+  function paneTurn() {
+    const t = D.server.turn, st = D.server.status || {}, m = D.server.mqtt;
+    const allowed = (st.allowed_services || []).includes(t.service);
+    const old = st.agent && st.agent.localeCompare('1.4', undefined, {numeric: true}) < 0;
+    const users = D.users.filter(u => u.services.includes('turn'));
+    const pkCert = m.enabled && (m.acme_domains || D.server.cert);
+    const ice = JSON.stringify([{urls: D.server.turn_urls, username: t.auth === 'secret' ? '<gerado>' : '<utilizador>', credential: t.auth === 'secret' ? '<gerado>' : '<password>'}], null, 2);
+    const warn = !D.server.paired ? '' : old ? `<div class="alert alert-warning small">O agente v${esc(st.agent)} não sabe gerir o coturn — atualiza-o para v${esc(LATEST)} (separador Estado).</div>`
+      : st.allowed_services && !allowed ? `<div class="alert alert-warning small">O agente ainda não está autorizado a gerir o <code>${esc(t.service)}</code> (regra local do servidor). Corre uma vez no servidor — instala o coturn se faltar e autoriza o PK:
+          ${cmdBlock('', 'sudo python3 /opt/pk-broker/pk_broker_agent.py --enable-coturn')}</div>` : '';
+    return `${warn}<div class="alert alert-light border small">O <strong>TURN</strong> retransmite o tráfego WebRTC quando os dois lados não se conseguem ligar directamente (NAT simétrico, firewalls de empresas, redes móveis).
+        O coturn também serve de STUN. <strong>Firewall:</strong> abre ${esc(t.port)} udp+tcp${t.tls_port ? ', ' + esc(t.tls_port) + ' tcp' : ''} e o intervalo ${esc(t.min_port)}–${esc(t.max_port)} udp.</div>
+      <div class="row g-2">
+      ${fld('turn', 'enabled', 'Gerir o coturn (TURN/STUN) neste servidor', 'bool')}
+      <div class="col-12"><h6 class="mt-2 mb-0">Rede</h6></div>
+      ${fld('turn', 'realm', 'Domínio público (realm)', 'text', {col: 'col-sm-4', ph: D.server.hostname || 'turn.exemplo.pt', help: 'Nome pelo qual os clientes chegam ao TURN. Vazio = IP externo ou hostname.'})}
+      ${fld('turn', 'external_ip', 'IP externo', 'text', {col: 'col-sm-4', ph: '193.136.1.10 ou 193.136.1.10/10.0.0.5', help: 'Obrigatório atrás de NAT (ex: cloud): <code>público/privado</code>.'})}
+      ${fld('turn', 'listen_ip', 'IP de escuta', 'text', {col: 'col-sm-4', ph: 'vazio = todos'})}
+      ${fld('turn', 'port', 'Porta TURN/STUN', 'number', {col: 'col-sm-3', help: 'udp + tcp (normal: 3478)'})}
+      ${fld('turn', 'min_port', 'Relay: porta mínima', 'number', {col: 'col-sm-3'})}
+      ${fld('turn', 'max_port', 'Relay: porta máxima', 'number', {col: 'col-sm-3', help: 'Cada sessão usa uma porta udp deste intervalo.'})}
+      <div class="col-sm-3 d-flex align-items-end">${fld('turn', 'allow_private', 'Permitir relay para redes privadas', 'bool', {col: '', help: 'Desligado = protege a rede interna (recomendado).'})}</div>
+      <div class="col-12"><h6 class="mt-2 mb-0">Autenticação</h6></div>
+      ${fld('turn', 'auth', 'Modo', 'select', {col: 'col-sm-6', options: [['users', 'Utilizadores do PK (utilizador + password fixos)'], ['secret', 'Segredo partilhado (credenciais temporárias, REST API)']]})}
+      <div class="col-sm-6 d-flex align-items-end">${fld('turn', 'mtx_ice', 'Anunciar este TURN ao MediaMTX (WebRTC deste servidor)', 'bool', {col: ''})}</div>
+      <div class="col-12">${t.auth === 'secret' ? `<div class="bk-certbox small">
+          <div><strong>Segredo partilhado</strong> (<code>static-auth-secret</code>): <code class="user-select-all" id="bkTurnSecret">••••••••</code>
+            <button type="button" class="btn btn-sm btn-link p-0 ms-1" data-act="turn-secret"><i class="bi bi-eye"></i></button>
+            <button type="button" class="btn btn-sm btn-link p-0 ms-1" data-copy="${esc(t.secret)}"><i class="bi bi-clipboard"></i></button>
+            <button type="button" class="btn btn-sm btn-link p-0 ms-2" data-act="turn-regen">gerar novo</button></div>
+          <div class="bk-meta mt-1">A tua aplicação (servidor) gera credenciais válidas por pouco tempo: <code>username = &lt;expira em unix time&gt;:&lt;nome&gt;</code>,
+            <code>credential = base64(HMAC-SHA1(segredo, username))</code>. O segredo nunca vai para o browser. Os utilizadores TURN abaixo não são usados neste modo.</div></div>`
+        : `<div class="d-flex align-items-center justify-content-between"><div><strong class="small">Utilizadores TURN</strong> <span class="bk-meta">— a password é a do utilizador; no coturn fica só a chave derivada (md5 user:realm:pass).</span></div>
+            <button type="button" class="btn btn-sm btn-outline-primary" data-act="tuser-new"><i class="bi bi-person-plus"></i> Utilizador TURN</button></div>
+          <table class="table table-sm bk-table mt-1"><tbody>${users.map(u => `<tr class="${+u.enabled ? '' : 'text-muted'}"><td><strong>${esc(u.username)}</strong> ${+u.enabled ? '' : '<span class="badge bg-secondary">desactivado</span>'} <span class="bk-meta">${esc(u.description || '')}</span></td>
+            <td>${u.can_view_pass ? `<span class="bk-pw" data-uid="${u.id}">••••••••</span><button type="button" class="btn btn-sm btn-link p-0 ms-1" data-act="pw-show" data-id="${u.id}"><i class="bi bi-eye"></i></button><button type="button" class="btn btn-sm btn-link p-0 ms-1" data-act="pw-copy" data-id="${u.id}"><i class="bi bi-clipboard"></i></button>`
+              : '<span class="text-warning-emphasis small">password antiga não guardada no PK — define uma nova para entrar no coturn</span>'}</td>
+            <td class="text-end"><button type="button" class="btn btn-sm btn-outline-secondary" data-act="user-edit" data-id="${u.id}"><i class="bi bi-pencil"></i></button></td></tr>`).join('')
+            || '<tr><td class="bk-meta">Nenhum utilizador com TURN. Marca "TURN" no utilizador ou cria um novo.</td></tr>'}</tbody></table>`}</div>
+      <div class="col-12"><h6 class="mt-2 mb-0">TLS (turns:, opcional)</h6></div>
+      ${fld('turn', 'tls_port', 'Porta TLS', 'number', {col: 'col-sm-3', help: '0 = desligado (normal: 5349)'})}
+      ${fld('turn', 'tls_source', 'Certificado', 'select', {col: 'col-sm-5', options: [['none', '— sem TLS —'], ['mqtt', 'O mesmo do MQTT (gerido pelo PK)'], ['files', 'Ficheiros no servidor (caminhos)']],
+        help: t.tls_source === 'mqtt' && !pkCert ? '<span class="text-warning-emphasis">O MQTT não tem certificado gerido pelo PK (Let\'s Encrypt ou carregado).</span>' : t.tls_source === 'mqtt' ? 'Copiado para /etc/coturn/certs/ (e em cada renovação Let\'s Encrypt).' : ''})}
+      <div class="col-sm-4"></div>
+      ${t.tls_source === 'files' ? fld('turn', 'cert', 'cert', 'text', {col: 'col-sm-6', ph: '/etc/letsencrypt/live/…/fullchain.pem'}) + fld('turn', 'pkey', 'pkey', 'text', {col: 'col-sm-6', ph: '/etc/letsencrypt/live/…/privkey.pem'}) : ''}
+      <div class="col-12"><h6 class="mt-2 mb-0">Avançado</h6></div>
+      ${fld('turn', 'config_path', 'Ficheiro de configuração', 'text', {col: 'col-sm-4'})}
+      ${fld('turn', 'service', 'Serviço systemd', 'text', {col: 'col-sm-4'})}
+      ${fld('turn', 'extra', 'Opções extra (linhas do turnserver.conf)', 'area', {ph: 'total-quota=100\nuser-quota=12\nno-tcp-relay'})}
+    </div>${saveBar()}
+    ${t.enabled ? `<hr><h6>Usar nos clientes</h6>
+      <div class="bk-meta mb-1">${t.mtx_ice && D.server.webrtc.enabled ? (D.server.webrtc.turn_url ? 'O MediaMTX usa o TURN definido manualmente no separador WebRTC (limpa-o para usar este).' : 'O MediaMTX deste servidor anuncia este TURN aos browsers automaticamente.') : ''} Para outras aplicações (RTCPeerConnection):</div>
+      <pre class="bk-code">${esc('new RTCPeerConnection({ iceServers: ' + ice + ' })')}</pre>
+      <div class="bk-meta">Teste: <a href="https://webrtc.github.io/samples/src/content/peerconnection/trickle-ice/" target="_blank" rel="noopener">Trickle ICE</a> — tem de aparecer um candidato <code>relay</code>.</div>` : ''}`;
+  }
   function webrtcUsers() {
     const users = D.users.filter(u => u.services.includes('webrtc'));
     const rulesOf = u => D.acls.filter(a => a.service === 'webrtc' && (a.subject_type === 'all' || (a.subject_type === 'user' && +a.subject_id === +u.id) || (a.subject_type === 'group' && u.groups.includes(+a.subject_id))));
@@ -444,12 +501,11 @@
       ${D.server.webrtc.raw_mode ? '<div class="small text-warning-emphasis">Modo avançado activo: estes utilizadores não são aplicados (usa o YAML).</div>' : ''}`;
   }
   async function saveCfg() {
-    const s = D.server, mqtt = Object.assign({}, s.mqtt), webrtc = Object.assign({}, s.webrtc);
+    const s = D.server, cfg = {mqtt: Object.assign({}, s.mqtt), webrtc: Object.assign({}, s.webrtc), turn: Object.assign({}, s.turn)};
     document.querySelectorAll('#bkPane [data-sec]').forEach(el => {
-      const tgt = el.dataset.sec === 'mqtt' ? mqtt : webrtc;
-      tgt[el.dataset.k] = el.type === 'checkbox' ? el.checked : el.type === 'number' ? +el.value : el.value;
+      cfg[el.dataset.sec][el.dataset.k] = el.type === 'checkbox' ? el.checked : el.type === 'number' ? +el.value : el.value;
     });
-    try { await api('save_server', {id: s.id, mqtt, webrtc}); await openServer(s.id, true); flash('Guardado. Falta aplicar no servidor.'); } catch (e) { toastErr(e); }
+    try { await api('save_server', Object.assign({id: s.id}, cfg)); await openServer(s.id, true); flash('Guardado. Falta aplicar no servidor.'); } catch (e) { toastErr(e); }
   }
   function flash(t) {
     const d = document.createElement('div');
@@ -461,7 +517,7 @@
   const gname = id => (D.groups.find(g => +g.id === +id) || {}).name || '?';
   const uname = id => (D.users.find(u => +u.id === +id) || {}).username || '?';
   function paneUsers() {
-    return `<div class="d-flex align-items-center justify-content-between"><h6 class="mb-0">Utilizadores <span class="bk-meta">(cada um pode existir no MQTT, no WebRTC ou nos dois)</span></h6>
+    return `<div class="d-flex align-items-center justify-content-between"><h6 class="mb-0">Utilizadores <span class="bk-meta">(cada um pode existir no MQTT, no WebRTC e/ou no TURN)</span></h6>
         <button class="btn btn-sm btn-outline-primary" data-act="user-new"><i class="bi bi-person-plus"></i> Utilizador</button></div>
       <table class="table table-sm bk-table mt-2"><thead><tr><th>Utilizador</th><th>Descrição</th><th>Grupos</th><th>Password</th><th></th></tr></thead><tbody>
       ${D.users.map(u => `<tr class="${+u.enabled ? '' : 'text-muted'}"><td><strong>${esc(u.username)}</strong> ${svcBadge(u)} ${+u.is_admin ? '<span class="badge bg-danger">admin</span>' : ''} ${+u.enabled ? '' : '<span class="badge bg-secondary">desactivado</span>'}</td>
@@ -478,7 +534,8 @@
         <td class="text-end text-nowrap"><button class="btn btn-sm btn-outline-secondary" data-act="group-edit" data-id="${g.id}"><i class="bi bi-pencil"></i></button> <button class="btn btn-sm btn-outline-danger" data-act="group-del" data-id="${g.id}"><i class="bi bi-trash"></i></button></td></tr>`).join('') || '<tr><td colspan="4" class="bk-meta">Sem grupos.</td></tr>'}
       </tbody></table>`;
   }
-  const svcBadge = u => u.services.map(x => x === 'mqtt' ? '<span class="badge bg-light text-dark border" title="MQTT"><i class="bi bi-diagram-3"></i> MQTT</span>' : '<span class="badge bg-light text-dark border" title="WebRTC"><i class="bi bi-camera-video"></i> WebRTC</span>').join(' ');
+  const SVC_LBL = {mqtt: ['diagram-3', 'MQTT'], webrtc: ['camera-video', 'WebRTC'], turn: ['globe2', 'TURN']};
+  const svcBadge = u => u.services.map(x => `<span class="badge bg-light text-dark border"><i class="bi bi-${(SVC_LBL[x] || [])[0]}"></i> ${esc((SVC_LBL[x] || [, x])[1])}</span>`).join(' ');
   function genPass() {
     const a = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789', b = new Uint32Array(20);
     crypto.getRandomValues(b); return Array.from(b, x => a[x % a.length]).join('');
@@ -495,7 +552,8 @@
           <div class="form-text">${u.can_view_pass ? '<a href="#" data-pwform>Ver a password actual</a> · ' : ''}Fica guardada cifrada no PK e pode ser vista depois na lista de utilizadores.</div></div>
         <div class="col-12"><label class="form-label">Serviços</label><div>
           <label class="me-3 small"><input type="checkbox" name="svc" value="mqtt" ${u.services.includes('mqtt') ? 'checked' : ''}> <i class="bi bi-diagram-3"></i> MQTT (mosquitto)</label>
-          <label class="me-3 small"><input type="checkbox" name="svc" value="webrtc" ${u.services.includes('webrtc') ? 'checked' : ''}> <i class="bi bi-camera-video"></i> WebRTC (MediaMTX)</label></div></div>
+          <label class="me-3 small"><input type="checkbox" name="svc" value="webrtc" ${u.services.includes('webrtc') ? 'checked' : ''}> <i class="bi bi-camera-video"></i> WebRTC (MediaMTX)</label>
+          <label class="me-3 small"><input type="checkbox" name="svc" value="turn" ${u.services.includes('turn') ? 'checked' : ''}> <i class="bi bi-globe2"></i> TURN (coturn)</label></div></div>
         ${u.id ? '' : `<div class="col-12" id="uQuick"><label class="form-label">Acesso WebRTC inicial <span class="bk-meta">(opcional — mais regras em Acessos)</span></label>
           <div class="input-group input-group-sm"><select class="form-select" name="webrtc_access" style="max-width:200px"><option value="">— nenhum —</option>
             <option value="read" ${u.quick === 'read' ? 'selected' : ''}>Ver</option><option value="publish" ${u.quick === 'publish' ? 'selected' : ''}>Publicar</option><option value="readpublish" ${u.quick === 'readpublish' ? 'selected' : ''}>Ver e publicar</option></select>
@@ -661,7 +719,7 @@
       <form id="bkInfoForm">
         <label class="form-label small mb-0">Nome</label><input class="form-control mb-2" name="name" value="${esc(s.name)}" maxlength="120">
         <label class="form-label small mb-0">Notas</label><textarea class="form-control mb-2" name="notes" rows="7" placeholder="Onde está, IP/DNS, portas abertas na firewall, quem usa…">${esc(s.notes)}</textarea>
-        <label class="form-label small mb-0">Outros serviços a gerir (reiniciar / logs)</label><input class="form-control mb-1 font-monospace" name="extra_services" value="${esc(s.extra_services)}" placeholder="coturn nginx">
+        <label class="form-label small mb-0">Outros serviços a gerir (reiniciar / logs)</label><input class="form-control mb-1 font-monospace" name="extra_services" value="${esc(s.extra_services)}" placeholder="nginx">
         <div class="form-text">Também têm de estar em <code>allowed_services</code> no servidor.</div>
         <button class="btn btn-primary btn-sm mt-2">Guardar</button>
       </form>
@@ -759,6 +817,14 @@
         case 'topic-del': if (confirm('Remover o tópico da árvore? (os acessos mantêm-se)')) { await api('topic_delete', {server_id: s.id, id}); await openServer(s.id, true); } break;
         case 'acl-new': aclForm(null, b.dataset.svc || 'mqtt', b.dataset.target, b.dataset.subject); break;
         case 'wuser-new': userForm(null, {services: ['webrtc'], quick: 'read'}); break;
+        case 'tuser-new': userForm(null, {services: ['turn']}); break;
+        case 'turn-secret': {
+          const el = $('#bkTurnSecret');
+          el.textContent = el.dataset.shown ? '••••••••' : s.turn.secret; el.dataset.shown = el.dataset.shown ? '' : 1; break;
+        }
+        case 'turn-regen':
+          if (!confirm('Gerar um segredo novo? As aplicações que usam o segredo actual deixam de conseguir credenciais até serem actualizadas.')) return;
+          await api('save_server', {id: s.id, turn: Object.assign({}, s.turn, {secret: ''})}); await openServer(s.id, true); flash('Segredo novo guardado. Falta aplicar no servidor.'); break;
         case 'acl-edit': aclForm(find(D.acls)); break;
         case 'acl-del': if (confirm('Apagar esta regra?')) { await api('acl_delete', {server_id: s.id, id}); await openServer(s.id, true); } break;
         case 'path-new': pathForm(); break;
@@ -766,7 +832,7 @@
         case 'path-del': if (confirm('Apagar este caminho?')) { await api('path_delete', {server_id: s.id, id}); await openServer(s.id, true); } break;
         case 'preview': {
           const p = await api('preview', null, {id: s.id});
-          const files = Object.assign({}, p.mosquitto ? p.mosquitto.files : {}, p.mediamtx ? p.mediamtx.files : {});
+          const files = Object.assign({}, p.mosquitto ? p.mosquitto.files : {}, p.mediamtx ? p.mediamtx.files : {}, p.coturn ? p.coturn.files : {});
           $('#bkPreview').innerHTML = Object.entries(files).map(([n, t]) => `<div class="small fw-semibold mt-2">${esc(n)}</div><pre class="bk-code">${esc(t)}</pre>`).join('');
           break;
         }

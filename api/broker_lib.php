@@ -37,6 +37,22 @@ function bk_webrtc_defaults(): array {
             'config_path' => '/usr/local/etc/mediamtx.yml', 'service' => 'mediamtx',
             'raw_mode' => false, 'raw_yaml' => ''];
 }
+// coturn (servidor TURN/STUN para WebRTC atrás de NAT/firewalls)
+function bk_turn_defaults(): array {
+    return ['enabled' => false, 'port' => 3478, 'tls_port' => 0, 'listen_ip' => '', 'external_ip' => '', 'realm' => '',
+            'min_port' => 49160, 'max_port' => 49200,
+            'auth' => 'users',          // users = lt-cred-mech com os utilizadores do PK; secret = use-auth-secret (credenciais temporárias)
+            'secret' => '',             // static-auth-secret (gerado ao guardar)
+            'tls_source' => 'none',     // none | mqtt (mesmo certificado do MQTT, gerido pelo PK) | files (caminhos abaixo)
+            'cert' => '', 'pkey' => '',
+            'allow_private' => false,   // false = recusa relay para redes privadas/loopback (protege a rede interna)
+            'mtx_ice' => true,          // anunciar este TURN ao MediaMTX (webrtcICEServers2)
+            'mtx_pass' => '',           // password do utilizador interno pk-mediamtx (gerada ao guardar)
+            'config_path' => '/etc/turnserver.conf', 'service' => 'coturn', 'extra' => ''];
+}
+const BK_TURN_CERT = '/etc/coturn/certs/turn.crt';
+const BK_TURN_KEY  = '/etc/coturn/certs/turn.key';
+
 function bk_cfg(?string $json, array $def): array {
     $v = json_decode((string)$json, true);
     return array_merge($def, is_array($v) ? array_intersect_key($v, $def) : []);
@@ -51,7 +67,14 @@ function bk_clean_cfg(array $in, array $def): array {
     }
     if (isset($out['acme_domains'])) $out['acme_domains'] = implode(' ', bk_acme_domains($out['acme_domains']));
     if (isset($out['acme_method']) && !in_array($out['acme_method'], ['standalone', 'webroot'], true)) $out['acme_method'] = 'standalone';
-    foreach (['conf_dir', 'config_path', 'certfile', 'keyfile', 'cafile', 'record_path', 'acme_webroot'] as $k) {
+    if (isset($out['auth']) && !in_array($out['auth'], ['users', 'secret'], true)) $out['auth'] = 'users';
+    if (isset($out['tls_source']) && !in_array($out['tls_source'], ['none', 'mqtt', 'files'], true)) $out['tls_source'] = 'none';
+    foreach (['listen_ip', 'external_ip'] as $k)
+        if (isset($out[$k]) && !preg_match('~^[0-9A-Fa-f.:/ ,]*$~', $out[$k])) bk_err(400, "Endereço IP inválido em $k (ex: 193.136.1.10 ou 193.136.1.10/10.0.0.5)");
+    if (isset($out['realm']) && $out['realm'] !== '' && !preg_match('/^[A-Za-z0-9.-]{1,253}$/', $out['realm'])) bk_err(400, 'Domínio (realm) inválido');
+    foreach (['secret', 'mtx_pass'] as $k) if (isset($out[$k]) && preg_match('/[\s"\'\\\\]/', $out[$k])) bk_err(400, "Valor inválido em $k (sem espaços nem aspas)");
+    if (isset($out['min_port'], $out['max_port']) && $out['min_port'] > $out['max_port']) bk_err(400, 'Intervalo de portas de relay inválido');
+    foreach (['conf_dir', 'config_path', 'certfile', 'keyfile', 'cafile', 'record_path', 'acme_webroot', 'cert', 'pkey'] as $k) {
         if (isset($out[$k]) && $out[$k] !== '' && !preg_match('~^/[\w./%-]+$~', $out[$k])) bk_err(400, "Caminho inválido em $k (tem de ser absoluto, sem espaços)");
     }
     foreach (['service'] as $k) if (isset($out[$k]) && !preg_match('/^[\w@.-]{1,80}$/', $out[$k])) bk_err(400, 'Nome de serviço inválido');
@@ -60,9 +83,11 @@ function bk_clean_cfg(array $in, array $def): array {
 function bk_services(array $srv): array {
     $m = bk_cfg($srv['mqtt_json'], bk_mqtt_defaults());
     $w = bk_cfg($srv['webrtc_json'], bk_webrtc_defaults());
+    $t = bk_cfg($srv['turn_json'] ?? null, bk_turn_defaults());
     $list = [];
     if ($m['enabled']) $list[] = $m['service'];
     if ($w['enabled']) $list[] = $w['service'];
+    if ($t['enabled']) $list[] = $t['service'];
     foreach (preg_split('/[\s,]+/', (string)$srv['extra_services'], -1, PREG_SPLIT_NO_EMPTY) as $s)
         if (preg_match('/^[\w@.-]{1,80}$/', $s)) $list[] = $s;
     return array_values(array_unique($list));
@@ -149,9 +174,10 @@ function bk_load_all(PDO $pdo, int $sid): array {
     return compact('users', 'groups', 'topics', 'acls', 'paths');
 }
 
-// Serviços em que o utilizador existe (coluna services: "mqtt,webrtc"; vazio/antigo = ambos)
+// Serviços em que o utilizador existe (coluna services: "mqtt,webrtc,turn"; antigo = mqtt,webrtc)
+const BK_USER_SERVICES = ['mqtt', 'webrtc', 'turn'];
 function bk_user_services(array $u): array {
-    $s = array_values(array_intersect(['mqtt', 'webrtc'], explode(',', (string)($u['services'] ?? 'mqtt,webrtc'))));
+    $s = array_values(array_intersect(BK_USER_SERVICES, explode(',', (string)($u['services'] ?? 'mqtt,webrtc'))));
     return $s;
 }
 
@@ -203,6 +229,24 @@ function bk_cert_paths(array $m): array {
     return [$m['certfile'] !== '' ? $m['certfile'] : "$dir/certs/server.crt", $m['keyfile'] !== '' ? $m['keyfile'] : "$dir/certs/server.key"];
 }
 
+// Nome/IP pelo qual os clientes chegam ao TURN (para os URLs turn:)
+function bk_turn_host(array $t, array $srv): string {
+    if ($t['realm'] !== '') return $t['realm'];
+    $ext = preg_split('/[\s,]+/', $t['external_ip'], -1, PREG_SPLIT_NO_EMPTY);
+    if ($ext) return explode('/', $ext[0])[0];
+    return (string)($srv['hostname'] ?: $srv['last_ip'] ?: 'localhost');
+}
+// Lista iceServers (formato RTCPeerConnection) para mostrar/usar em clientes
+function bk_turn_urls(array $t, array $srv): array {
+    $h = bk_turn_host($t, $srv);
+    if (str_contains($h, ':')) $h = "[$h]";   // IPv6
+    $u = ["turn:$h:{$t['port']}?transport=udp", "turn:$h:{$t['port']}?transport=tcp"];
+    if ($t['tls_port']) $u[] = "turns:$h:{$t['tls_port']}?transport=tcp";
+    return $u;
+}
+// Chave lt-cred-mech do coturn: 0x + md5(user:realm:pass) — a password não fica em claro no turnserver.conf
+function bk_turn_key(string $user, string $realm, string $pass): string { return '0x' . md5("$user:$realm:$pass"); }
+
 function bk_rules_for(array $acls, string $service, array $user): array {
     $out = [];
     foreach ($acls as $a) {
@@ -242,6 +286,11 @@ function bk_bundle(PDO $pdo, array $srv): array {
     $stamp = "# Gerado pelo PK (servidor \"" . str_replace(["\n", '"'], '', $srv['name']) . "\", revisão " . (int)$srv['config_rev'] . ") — alterações manuais são substituídas.\n";
 
     $out = ['rev' => (int)$srv['config_rev'], 'services' => bk_services($srv)];
+    $t = bk_cfg($srv['turn_json'] ?? null, bk_turn_defaults());
+    // certificado do MQTT gerido pelo PK (carregado ou Let's Encrypt) — o coturn pode reutilizá-lo
+    $acmeDomains = $m['enabled'] ? bk_acme_domains($m['acme_domains']) : [];
+    $hasCert = $m['enabled'] && !$acmeDomains && !empty($srv['cert_pem']) && !empty($srv['cert_key_enc']);
+    $turnPkCert = $t['enabled'] && $t['tls_port'] && $t['tls_source'] === 'mqtt' && ($hasCert || $acmeDomains);
 
     // Mosquitto
     if ($m['enabled']) {
@@ -252,8 +301,6 @@ function bk_bundle(PDO $pdo, array $srv): array {
         $c .= "listener {$m['port']}" . ($m['bind'] !== '' ? " {$m['bind']}" : '') . "\nprotocol mqtt\n\n";
         if ($m['ws_enabled']) $c .= "listener {$m['ws_port']}" . ($m['bind'] !== '' ? " {$m['bind']}" : '') . "\nprotocol websockets\n\n";
         // TLS: com certificado carregado no PK os caminhos por omissão são <pasta>/certs/server.crt|key
-        $acmeDomains = bk_acme_domains($m['acme_domains']);
-        $hasCert = !$acmeDomains && !empty($srv['cert_pem']) && !empty($srv['cert_key_enc']);
         [$certfile, $keyfile] = $hasCert || $acmeDomains ? bk_cert_paths($m) : [$m['certfile'], $m['keyfile']];
         if ($certfile && $keyfile) {
             $tls = "certfile $certfile\nkeyfile $keyfile\n" . ($m['cafile'] ? "cafile {$m['cafile']}\n" : '');
@@ -303,7 +350,54 @@ function bk_bundle(PDO $pdo, array $srv): array {
         $out['mosquitto'] = ['dir' => $dir, 'service' => $m['service'], 'files' => $files];
         if ($acmeDomains) $out['acme'] = ['cert_name' => 'pk-mosquitto', 'domains' => $acmeDomains, 'email' => $m['acme_email'],
             'method' => $m['acme_method'], 'webroot' => $m['acme_webroot'], 'staging' => (bool)$m['acme_staging'],
-            'certfile' => $certfile, 'keyfile' => $keyfile, 'service' => $m['service']];
+            'certfile' => $certfile, 'keyfile' => $keyfile, 'service' => $m['service'], 'extra' => []];
+    }
+
+    // coturn
+    if ($t['enabled']) {
+        $realm = $t['realm'] !== '' ? $t['realm'] : bk_turn_host($t, $srv);
+        $c = $stamp . "listening-port={$t['port']}\n";
+        foreach (preg_split('/[\s,]+/', $t['listen_ip'], -1, PREG_SPLIT_NO_EMPTY) as $ip) $c .= "listening-ip=$ip\n";
+        foreach (preg_split('/[\s,]+/', $t['external_ip'], -1, PREG_SPLIT_NO_EMPTY) as $ip) $c .= "external-ip=$ip\n";
+        $c .= "min-port={$t['min_port']}\nmax-port={$t['max_port']}\n";
+        $c .= "realm=$realm\nserver-name=$realm\nfingerprint\n";
+        $files = [];
+        [$tc, $tk] = $t['tls_source'] === 'mqtt' ? [BK_TURN_CERT, BK_TURN_KEY] : [$t['cert'], $t['pkey']];
+        if ($t['tls_port'] && $tc && $tk && ($t['tls_source'] === 'files' || $turnPkCert)) {
+            $c .= "tls-listening-port={$t['tls_port']}\ncert=$tc\npkey=$tk\nno-tlsv1\nno-tlsv1_1\n";
+            if ($t['tls_source'] === 'mqtt' && $hasCert) {
+                $key = bk_decrypt($srv['cert_key_enc']);
+                if ($key !== null) { $files[$tc] = $srv['cert_pem']; $files[$tk] = $key; }
+            }
+            if ($t['tls_source'] === 'mqtt' && $acmeDomains && isset($out['acme']))
+                $out['acme']['extra'][] = ['certfile' => $tc, 'keyfile' => $tk, 'group' => 'turnserver', 'service' => $t['service']];
+        } else {
+            $c .= ($t['tls_port'] ? "# TLS pedido mas sem certificado disponível (tls_source={$t['tls_source']})\n" : '') . "no-tls\nno-dtls\n";
+        }
+        if ($t['auth'] === 'secret') {
+            $c .= "use-auth-secret\nstatic-auth-secret={$t['secret']}\n";
+        } else {
+            $c .= "lt-cred-mech\n";
+            $skipped = [];
+            foreach ($users as $u) {
+                if (!in_array('turn', $u['services'], true)) continue;
+                $p = bk_decrypt($u['pass_enc'] ?? null);
+                if ($p === null) { $skipped[] = $u['username']; continue; }
+                $c .= "user={$u['username']}:" . bk_turn_key($u['username'], $realm, $p) . "\n";
+            }
+            if ($t['mtx_ice'] && $w['enabled'] && $t['mtx_pass'] !== '') $c .= "user=pk-mediamtx:" . bk_turn_key('pk-mediamtx', $realm, $t['mtx_pass']) . "\n";
+            if ($skipped) $c .= "# sem password guardada no PK (define uma nova): " . implode(', ', $skipped) . "\n";
+        }
+        $c .= "no-cli\nno-multicast-peers\nsyslog\n";
+        if (!$t['allow_private']) {
+            $c .= "# não fazer relay para a rede interna / loopback\n";
+            foreach (['0.0.0.0-0.255.255.255', '10.0.0.0-10.255.255.255', '100.64.0.0-100.127.255.255', '127.0.0.0-127.255.255.255',
+                      '169.254.0.0-169.254.255.255', '172.16.0.0-172.31.255.255', '192.0.0.0-192.0.0.255', '192.168.0.0-192.168.255.255',
+                      '198.18.0.0-198.19.255.255', '240.0.0.0-255.255.255.255', '::1', 'fc00::-fdff:ffff:ffff:ffff:ffff:ffff:ffff:ffff',
+                      'fe80::-febf:ffff:ffff:ffff:ffff:ffff:ffff:ffff'] as $r) $c .= "denied-peer-ip=$r\n";
+        }
+        if (trim($t['extra']) !== '') $c .= "# --- extra (PK) ---\n" . trim($t['extra']) . "\n";
+        $out['coturn'] = ['service' => $t['service'], 'files' => [$t['config_path'] => $c] + $files];
     }
 
     // MediaMTX
@@ -322,6 +416,11 @@ function bk_bundle(PDO $pdo, array $srv): array {
             $ice = [];
             foreach (preg_split('/[\s,]+/', $w['stun'], -1, PREG_SPLIT_NO_EMPTY) as $s) $ice[] = "  - url: " . bk_y($s) . "\n";
             if ($w['turn_url'] !== '') $ice[] = "  - url: " . bk_y($w['turn_url']) . "\n    username: " . bk_y($w['turn_user']) . "\n    password: " . bk_y($w['turn_pass']) . "\n";
+            elseif ($t['enabled'] && $t['mtx_ice'] && ($t['auth'] === 'secret' ? $t['secret'] : $t['mtx_pass']) !== '') {
+                // coturn deste servidor; AUTH_SECRET = o MediaMTX gera credenciais temporárias a partir do segredo
+                [$tu, $tp] = $t['auth'] === 'secret' ? ['AUTH_SECRET', $t['secret']] : ['pk-mediamtx', $t['mtx_pass']];
+                foreach (bk_turn_urls($t, $srv) as $url) $ice[] = "  - url: " . bk_y($url) . "\n    username: " . bk_y($tu) . "\n    password: " . bk_y($tp) . "\n";
+            }
             if ($ice) $y .= "webrtcICEServers2:\n" . implode('', $ice);
 
             $y .= "\nauthMethod: internal\nauthInternalUsers:\n";

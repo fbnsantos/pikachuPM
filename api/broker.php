@@ -1,5 +1,5 @@
 <?php
-// api/broker.php — Gestão de servidores MQTT (Mosquitto) + WebRTC (MediaMTX) a partir do PK.
+// api/broker.php — Gestão de servidores MQTT (Mosquitto) + WebRTC (MediaMTX) + TURN (coturn) a partir do PK.
 //
 // Cada servidor corre o agente assets/broker/pk_broker_agent.py (serviço systemd, root) que:
 //   • faz long-poll a `agent_poll`, reporta o estado dos serviços e recebe comandos (restart/logs/status);
@@ -89,6 +89,7 @@ bk_add_col($pdo, 'broker_users', 'services', "VARCHAR(20) NOT NULL DEFAULT 'mqtt
 bk_add_col($pdo, 'broker_servers', 'cert_pem', 'MEDIUMTEXT NULL');
 bk_add_col($pdo, 'broker_servers', 'cert_key_enc', 'TEXT NULL');
 bk_add_col($pdo, 'broker_servers', 'cert_set_at', 'DATETIME NULL');
+bk_add_col($pdo, 'broker_servers', 'turn_json', 'TEXT NULL');
 $pdo->exec("CREATE TABLE IF NOT EXISTS broker_groups (
     id INT AUTO_INCREMENT PRIMARY KEY,
     server_id INT NOT NULL,
@@ -296,6 +297,8 @@ function bk_public(array $s, int $uid, bool $isAdmin, array $names): array {
         'outdated' => $s['token_hash'] && $s['agent_version'] && version_compare($s['agent_version'], bk_latest_version(), '<'),
         'mqtt' => bk_cfg($s['mqtt_json'], bk_mqtt_defaults()),
         'webrtc' => bk_cfg($s['webrtc_json'], bk_webrtc_defaults()),
+        'turn' => bk_cfg($s['turn_json'] ?? null, bk_turn_defaults()),
+        'turn_urls' => bk_turn_urls(bk_cfg($s['turn_json'] ?? null, bk_turn_defaults()), $s),
         'extra_services' => (string)$s['extra_services'],
         'dirty' => (bool)$s['dirty'], 'config_rev' => (int)$s['config_rev'], 'applied_rev' => (int)$s['applied_rev'],
         'apply_ok' => $s['apply_ok'] === null ? null : (bool)$s['apply_ok'], 'apply_msg' => $s['apply_msg'], 'applied_at' => $s['applied_at'],
@@ -365,10 +368,18 @@ switch ($action) {
         if ($name === '') bk_err(400, 'Nome vazio');
         $mq = isset($in['mqtt']) ? json_encode(bk_clean_cfg((array)$in['mqtt'], bk_mqtt_defaults())) : $s['mqtt_json'];
         $wr = isset($in['webrtc']) ? json_encode(bk_clean_cfg((array)$in['webrtc'], bk_webrtc_defaults())) : $s['webrtc_json'];
+        $tn = $s['turn_json'] ?? null;
+        if (isset($in['turn'])) {
+            $t = bk_clean_cfg((array)$in['turn'], bk_turn_defaults());
+            if ($t['secret'] === '') $t['secret'] = bk_rand(32);       // gerados uma vez; o PK mostra-os
+            if ($t['mtx_pass'] === '') $t['mtx_pass'] = bk_rand(24);
+            if ($t['enabled'] && $t['port'] === 0) bk_err(400, 'Define a porta TURN (normalmente 3478)');
+            $tn = json_encode($t);
+        }
         $extra = isset($in['extra_services']) ? implode(' ', array_filter(preg_split('/[\s,]+/', (string)$in['extra_services'], -1, PREG_SPLIT_NO_EMPTY), fn($x) => preg_match('/^[\w@.-]{1,80}$/', $x))) : $s['extra_services'];
-        $cfgChanged = $mq !== $s['mqtt_json'] || $wr !== $s['webrtc_json'] || $extra !== $s['extra_services'];
-        $pdo->prepare("UPDATE broker_servers SET name=?, notes=?, mqtt_json=?, webrtc_json=?, extra_services=?, dirty=IF(?,1,dirty) WHERE id=?")
-            ->execute([mb_substr($name, 0, 120), mb_substr((string)($in['notes'] ?? $s['notes']), 0, 20000), $mq, $wr, $extra, $cfgChanged ? 1 : 0, $s['id']]);
+        $cfgChanged = $mq !== $s['mqtt_json'] || $wr !== $s['webrtc_json'] || $tn !== ($s['turn_json'] ?? null) || $extra !== $s['extra_services'];
+        $pdo->prepare("UPDATE broker_servers SET name=?, notes=?, mqtt_json=?, webrtc_json=?, turn_json=?, extra_services=?, dirty=IF(?,1,dirty) WHERE id=?")
+            ->execute([mb_substr($name, 0, 120), mb_substr((string)($in['notes'] ?? $s['notes']), 0, 20000), $mq, $wr, $tn, $extra, $cfgChanged ? 1 : 0, $s['id']]);
         bk_json(['ok' => true]);
     }
     case 'apply': {
@@ -481,8 +492,8 @@ switch ($action) {
         if (preg_match('/[\r\n:]/', $pass)) bk_err(400, 'A password não pode ter ":" nem quebras de linha');
         if (strlen($pass) > 128) bk_err(400, 'A password tem no máximo 128 caracteres');
         $id = (int)($in['id'] ?? 0);
-        $svcs = isset($in['services']) && is_array($in['services']) ? implode(',', array_intersect(['mqtt', 'webrtc'], $in['services'])) : 'mqtt,webrtc';
-        if ($svcs === '') bk_err(400, 'Escolhe pelo menos um serviço (MQTT e/ou WebRTC)');
+        $svcs = isset($in['services']) && is_array($in['services']) ? implode(',', array_intersect(BK_USER_SERVICES, $in['services'])) : 'mqtt,webrtc';
+        if ($svcs === '') bk_err(400, 'Escolhe pelo menos um serviço (MQTT, WebRTC e/ou TURN)');
         try {
             if ($id) {
                 bk_owned($pdo, 'broker_users', $id, $sid);

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-PK Broker Agent — gere o Mosquitto (MQTT) e o MediaMTX (WebRTC) deste servidor a partir do PK.
+PK Broker Agent — gere o Mosquitto (MQTT), o MediaMTX (WebRTC) e o coturn (TURN) deste servidor a partir do PK.
 
 Instala-se como serviço systemd (root) e arranca com a máquina. Faz pedidos HTTPS ao PK
 (long-poll; não abre portas), aplica a configuração definida no PK (utilizadores, passwords,
@@ -11,6 +11,7 @@ Uso (como root):
   sudo python3 pk_broker_agent.py --install                 emparelha e instala o serviço
   sudo python3 pk_broker_agent.py --install --install-deps  idem + instala mosquitto (apt) e MediaMTX
   sudo python3 pk_broker_agent.py --status                  estado e teste de ligação
+  sudo python3 pk_broker_agent.py --enable-coturn           instala o coturn (apt) e deixa o PK geri-lo
   sudo python3 pk_broker_agent.py --uninstall               remove o agente (mantém mosquitto/mediamtx)
 
 Segurança (definida localmente em /etc/pk-broker/agent.json, o PK não a pode alterar):
@@ -44,7 +45,7 @@ API_URL = "__PK_API_URL__"
 PAIR_CODE = "__PK_PAIR_CODE__"
 SERVER_NAME = "__PK_SERVER__"
 
-VERSION = "1.3"
+VERSION = "1.4"
 EXIT_REVOKED = 3
 SERVICE = "pk-broker-agent"
 
@@ -58,8 +59,8 @@ BACKUP_DIR = ROOT + "/var/lib/pk-broker/backup"
 UNIT_FILE = ROOT + "/etc/systemd/system/%s.service" % SERVICE
 
 DEFAULT_LOCAL = {
-    "allowed_dirs": ["/etc/mosquitto", "/usr/local/etc", "/etc/mediamtx"],
-    "allowed_services": ["mosquitto", "mediamtx"],
+    "allowed_dirs": ["/etc/mosquitto", "/usr/local/etc", "/etc/mediamtx", "/etc/turnserver.conf", "/etc/coturn"],
+    "allowed_services": ["mosquitto", "mediamtx", "coturn"],
     "allow_run_hooks": False,
     "allow_mosquitto_plugins": False,
     "allow_acme": True,   # deixa o PK pedir certificados Let's Encrypt (instala o certbot e usa a porta 80 durante segundos)
@@ -372,6 +373,11 @@ def tool_versions():
         if rc != 0 and os.path.exists("/usr/local/bin/mediamtx"):
             rc, out = run(["/usr/local/bin/mediamtx", "--version"], timeout=5)
         _versions["mediamtx"] = out.strip().splitlines()[0] if rc == 0 and out.strip() else None
+        _versions["coturn"] = None
+        if shutil.which("turnserver"):
+            rc, out = run(["turnserver", "--version"], timeout=5)
+            m = re.search(r"(\d+\.\d+\.\d+(?:\.\d+)?)", out)
+            _versions["coturn"] = m.group(1) if m else None
     return dict(_versions)
 
 
@@ -436,6 +442,57 @@ def read_file(real):
         return None
 
 
+COTURN_HINT = (" Para o PK gerir o coturn, corre no servidor:  sudo python3 /opt/pk-broker/pk_broker_agent.py --enable-coturn"
+               " (instala o coturn e acrescenta /etc/turnserver.conf, /etc/coturn e coturn a %s)" % CONFIG_FILE)
+
+
+def enable_coturn():
+    """Instala o coturn (apt) e autoriza o PK a geri-lo (allowed_dirs/allowed_services). Corre-se à mão, como root."""
+    need_root()
+    if not shutil.which("turnserver"):
+        if not shutil.which("apt-get"):
+            sys.exit("turnserver não encontrado e sem apt-get — instala o coturn com o gestor de pacotes e repete.")
+        log("A instalar coturn (apt)…")
+        rc, out = run(["apt-get", "install", "-y", "coturn"], timeout=900)
+        if rc != 0:
+            run(["apt-get", "update"], timeout=900)
+            rc, out = run(["apt-get", "install", "-y", "coturn"], timeout=900)
+        if rc != 0:
+            sys.exit("Falhou a instalação do coturn:\n" + out[-2000:])
+    # pacotes Debian/Ubuntu antigos só arrancam com TURNSERVER_ENABLED=1
+    dflt = ROOT + "/etc/default/coturn"
+    try:
+        with open(dflt) as f:
+            txt = f.read()
+        if not re.search(r"^\s*TURNSERVER_ENABLED=1", txt, re.M):
+            txt = re.sub(r"^\s*#?\s*TURNSERVER_ENABLED=.*$", "TURNSERVER_ENABLED=1", txt, flags=re.M)
+            if "TURNSERVER_ENABLED=1" not in txt:
+                txt += "\nTURNSERVER_ENABLED=1\n"
+            with open(dflt, "w") as f:
+                f.write(txt)
+    except OSError:
+        pass
+    cfg = load_config()
+    if cfg:
+        changed = False
+        for d in ("/etc/turnserver.conf", "/etc/coturn"):
+            if d not in cfg["allowed_dirs"]:
+                cfg["allowed_dirs"].append(d)
+                changed = True
+        if "coturn" not in cfg["allowed_services"]:
+            cfg["allowed_services"].append("coturn")
+            changed = True
+        if changed:
+            save_config(cfg)
+            print("Autorizado em %s: /etc/turnserver.conf, /etc/coturn, serviço coturn." % CONFIG_FILE)
+        systemctl("restart", SERVICE)
+    else:
+        print("Agente ainda não emparelhado — instala-o primeiro (--install).")
+    systemctl("enable", "coturn")
+    print("\n✔ coturn pronto. No PK: separador TURN → activar → Guardar → Aplicar configuração.")
+    print("Firewall: abre a porta TURN (3478 udp+tcp), a TLS se usares (5349 tcp) e o intervalo de relay (udp).")
+
+
 # ── Let's Encrypt (certbot) ──────────────────────────────────────────────
 LE_DIR = ROOT + "/etc/letsencrypt"
 DOMAIN_RE = re.compile(r"^(?=.{1,253}$)(\*\.)?([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$")
@@ -471,17 +528,19 @@ def acme_hook_path():
 
 def write_acme_hook(a):
     """Script chamado pelo certbot após cada renovação: copia o certificado para o mosquitto e reinicia-o."""
-    own = "-o mosquitto -g mosquitto " if group_exists("mosquitto") is not None else ""
     q = lambda x: "'" + x.replace("'", "'\\''") + "'"
+    own = lambda g: "-o %s -g %s " % (g, g) if g and re.match(r"^[\w.-]+$", g) and group_exists(g) is not None else ""
     txt = """#!/bin/sh
 # Gerado pelo PK broker agent — corre após cada renovação Let's Encrypt de %(name)s.
 set -e
 L="${RENEWED_LINEAGE:-%(live)s}"
-install -D -m 640 %(own)s"$L/fullchain.pem" %(cert)s
-install -D -m 640 %(own)s"$L/privkey.pem" %(key)s
-systemctl restart %(svc)s || true
-""" % dict(name=a["cert_name"], live=LE_DIR + "/live/" + a["cert_name"], own=own, cert=q(ROOT + a["certfile"]),
-           key=q(ROOT + a["keyfile"]), svc=q(a["service"]))
+""" % dict(name=a["cert_name"], live=LE_DIR + "/live/" + a["cert_name"])
+    targets = [dict(certfile=a["certfile"], keyfile=a["keyfile"], group="mosquitto", service=a["service"])] + list(a.get("extra", []))
+    for e in targets:
+        txt += 'install -D -m 640 %s"$L/fullchain.pem" %s\n' % (own(e.get("group")), q(ROOT + e["certfile"]))
+        txt += 'install -D -m 640 %s"$L/privkey.pem" %s\n' % (own(e.get("group")), q(ROOT + e["keyfile"]))
+    for svc in dict.fromkeys(e["service"] for e in targets):
+        txt += "systemctl restart %s || true\n" % q(svc)
     path = acme_hook_path()
     os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o700)
@@ -505,6 +564,11 @@ def acme_obtain(cfg, a):
     method = a.get("method", "standalone")
     for k in ("certfile", "keyfile"):
         check_path(cfg, a[k])
+    for e in a.get("extra", []):   # validar antes de escrever o hook (corre como root em cada renovação)
+        if e.get("service") not in cfg["allowed_services"]:
+            raise ApplyError("serviço %s não está em allowed_services%s" % (e.get("service"), COTURN_HINT if e.get("service") == "coturn" else ""))
+        for k in ("certfile", "keyfile"):
+            check_path(cfg, e[k])
     live = LE_DIR + "/live/" + name
     bin_ = certbot_bin()
     if not bin_:
@@ -577,11 +641,17 @@ def apply_bundle(cfg, b):
         mm = b["mediamtx"]
         for p, t in mm["files"].items():
             plan.append(("mediamtx", mm["service"], p, t, True, "mediamtx"))
+    if b.get("coturn"):
+        ct = b["coturn"]
+        for p, t in ct["files"].items():
+            plan.append(("coturn", ct["service"], p, t, True, "turnserver"))
     for comp, svc, p, t, _, _ in plan:
+        if comp == "coturn" and not any(p == d or p.startswith(d.rstrip("/") + "/") for d in cfg["allowed_dirs"]):
+            raise ApplyError("o PK pediu para escrever %s, fora de allowed_dirs.%s" % (p, COTURN_HINT))
         check_path(cfg, p)
         check_content(cfg, p, t)
         if svc not in cfg["allowed_services"]:
-            raise ApplyError("serviço %s não está em allowed_services (%s)" % (svc, CONFIG_FILE))
+            raise ApplyError("serviço %s não está em allowed_services (%s)%s" % (svc, CONFIG_FILE, COTURN_HINT if comp == "coturn" else ""))
 
     notes, changed = [], {}
     # Let's Encrypt: obtém/verifica o certificado antes de escrever a configuração que o usa
@@ -591,6 +661,13 @@ def apply_bundle(cfg, b):
         notes.append(note)
         plan.append(("mosquitto", b["mosquitto"]["service"], a["certfile"], cert, True, "mosquitto"))
         plan.append(("mosquitto", b["mosquitto"]["service"], a["keyfile"], key, True, "mosquitto"))
+        for e in a.get("extra", []):   # cópias para outros serviços (ex: coturn)
+            if e["service"] not in cfg["allowed_services"]:
+                raise ApplyError("serviço %s não está em allowed_services%s" % (e["service"], COTURN_HINT if e["service"] == "coturn" else ""))
+            for k in ("certfile", "keyfile"):
+                check_path(cfg, e[k])
+            plan.append(("coturn", e["service"], e["certfile"], cert, True, e.get("group")))
+            plan.append(("coturn", e["service"], e["keyfile"], key, True, e.get("group")))
     elif b.get("mosquitto") and cfg.get("acme_cert_name"):
         name = cfg.pop("acme_cert_name", None)
         try:   # o certbot continua a renovar, mas o hook deixa de mexer no mosquitto
@@ -632,7 +709,7 @@ def apply_bundle(cfg, b):
     since = time.strftime("%Y-%m-%d %H:%M:%S")
     for svc, how in changed.items():
         if not svc_state(svc)["loaded"]:
-            failed.append("%s: serviço não instalado (usa --install-deps)" % svc)
+            failed.append("%s: serviço não instalado (%s)" % (svc, "usa --enable-coturn" if svc == "coturn" else "usa --install-deps"))
             continue
         if how == "reload":
             rc, out = systemctl("reload", svc)
@@ -962,6 +1039,7 @@ def main():
     g.add_argument("--status", action="store_true", help="mostrar estado")
     g.add_argument("--run", action="store_true", help="correr (usado pelo serviço)")
     ap.add_argument("--install-deps", action="store_true", help="instalar mosquitto (apt) e MediaMTX (GitHub)")
+    ap.add_argument("--enable-coturn", action="store_true", help="instalar o coturn (apt) e autorizar o PK a geri-lo")
     ap.add_argument("--version", action="version", version="pk-broker-agent " + VERSION)
     a = ap.parse_args()
     if a.install:
@@ -970,6 +1048,8 @@ def main():
         return uninstall()
     if a.status:
         return status()
+    if a.enable_coturn:
+        return enable_coturn()
     if a.install_deps:
         need_root()
         return install_deps()

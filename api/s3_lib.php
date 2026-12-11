@@ -195,12 +195,12 @@ function s3_parse_size(string $s): ?int {
  * Espaço ocupado num bucket (ou só abaixo de $prefix).
  *  1) Ceph RGW: HEAD bucket?read-stats=true devolve X-RGW-Bytes-Used / X-RGW-Object-Count e as quotas
  *     (X-RGW-Quota-Bucket-Size, X-RGW-Quota-User-Size; -1 = sem limite) — instantâneo, só sem $prefix.
- *  2) Qualquer S3: soma dos tamanhos via ListObjectsV2 (1000 por pedido) até $deadline → partial=true se não acabar.
+ *  2) Qualquer S3: soma dos tamanhos via ListObjectsV2 (1000 por pedido) até $deadline → partial=true + token para continuar.
  */
 function s3_bucket_usage(array $c, string $bucket, string $prefix, float $deadline, ?array $resume = null): array {
     // $resume = ['bytes','objects','token'] de um cálculo parcial anterior → continua a listagem a partir daí
     $out = ['bytes' => 0, 'objects' => 0, 'bucket_quota' => null, 'user_quota' => null, 'source' => 'list', 'partial' => false, 'error' => null, 'token' => null];
-    $h = s3_request($c, 'HEAD', $bucket, '', ['read-stats' => 'true']);
+    $h = $resume && !empty($resume['token']) ? ['status' => 0] : s3_request($c, 'HEAD', $bucket, '', ['read-stats' => 'true'], ['timeout' => 15]);
     if ($h['status'] === 200) {
         $q = fn($k) => isset($h['headers'][$k]) && (int)$h['headers'][$k] > 0 ? (int)$h['headers'][$k] : null;
         $out['bucket_quota'] = $q('x-rgw-quota-bucket-size');
@@ -217,7 +217,7 @@ function s3_bucket_usage(array $c, string $bucket, string $prefix, float $deadli
     do {
         if (microtime(true) > $deadline) { $out['partial'] = true; $out['token'] = $token; break; }
         $q = ['list-type' => '2', 'max-keys' => '1000'] + ($prefix !== '' ? ['prefix' => $prefix] : []) + ($token ? ['continuation-token' => $token] : []);
-        $r = s3_request($c, 'GET', $bucket, '', $q, ['timeout' => 30]);
+        $r = s3_request($c, 'GET', $bucket, '', $q, ['timeout' => 20]);
         if ($r['status'] !== 200) { $out['error'] = s3_error_msg($r); $out['partial'] = true; $out['token'] = $token; break; }
         $l = s3_parse_list($r['body']);
         foreach ($l['files'] as $f) { $out['bytes'] += $f['size']; $out['objects']++; }

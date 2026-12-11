@@ -169,7 +169,7 @@ switch ($action) {
     }
 
     // ── Espaço ocupado / livre ───────────────────────────────────
-    // GET ?id[&refresh=1] — usa a cache (s3_usage, 1 h); recalcula o que faltar/expirou, até ~25 s por pedido
+    // GET ?id[&refresh=1] — usa a cache (s3_usage, 1 h); recalcula o que faltar/expirou, ~8 s por pedido
     case 'usage': {
         $c = s3_conn($pdo, (int)($_GET['id'] ?? 0), $uid, $isAdmin);
         if ($c['bucket']) $buckets = [$c['bucket']];
@@ -183,8 +183,9 @@ switch ($action) {
         $cache = [];
         foreach ($st->fetchAll() as $u) $cache[$u['bucket']] = $u;
         $refresh = !empty($_GET['refresh']);
-        @set_time_limit(90);
-        $deadline = microtime(true) + 25;
+        // pedidos curtos (~8 s): o browser mostra o progresso e volta a pedir; a listagem continua de onde ficou (cont_token)
+        @set_time_limit(60);
+        $deadline = microtime(true) + 8;
         $save = $pdo->prepare("REPLACE INTO s3_usage (conn_id, bucket, bytes, objects, bucket_quota, user_quota, source, partial, error, cont_token, computed_at) VALUES (?,?,?,?,?,?,?,?,?,?,NOW())");
         $rows = []; $pending = false; $userQuota = null;
         foreach ($buckets as $b) {
@@ -202,7 +203,7 @@ switch ($action) {
                 }
             } elseif ($stale) $pending = true;
             if (!$u) { $rows[] = ['bucket' => $b, 'pending' => true]; continue; }
-            if ($u['partial']) $pending = true;
+            if ($u['partial'] && !$u['error']) $pending = true;   // com erro pára (o botão recalcular recomeça)
             $rows[] = ['bucket' => $b, 'bytes' => (int)$u['bytes'], 'objects' => (int)$u['objects'],
                        'bucket_quota' => $u['bucket_quota'] !== null ? (int)$u['bucket_quota'] : null, 'source' => $u['source'],
                        'partial' => (bool)$u['partial'], 'error' => $u['error'], 'computed_at' => $u['computed_at']];

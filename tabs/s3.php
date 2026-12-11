@@ -116,19 +116,24 @@
     if (f) { f.value = FILTER; f.oninput = () => { FILTER = f.value; $('#s3Rows').innerHTML = rows(); }; }
   }
   // ── Espaço ocupado / livre ────────────────────────────────────
-  async function loadUsage(only, refresh) {
-    for (const c of CONNS) {
-      if (only && c.id !== only) continue;
-      USAGE[c.id] = Object.assign(USAGE[c.id] || {}, {loading: true}); render();
-      for (let i = 0; i < 12; i++) {   // listagem de buckets grandes: cada pedido avança ~25 s e o seguinte continua
-        try { USAGE[c.id] = await api('usage', null, Object.assign({id: c.id}, refresh && i === 0 ? {refresh: 1} : {})); }
-        catch (e) { USAGE[c.id] = {error: e.message}; }
+  // Cada pedido dura ~8 s; enquanto o servidor disser "pending" (bucket grande a ser contado) volta a pedir e mostra o parcial.
+  // As ligações são calculadas em paralelo para uma lenta não atrasar as outras.
+  function loadUsage(only, refresh) {
+    return Promise.all(CONNS.filter(c => !only || c.id === only).map(async c => {
+      const run = Symbol();
+      USAGE[c.id] = Object.assign(USAGE[c.id] || {}, {loading: true, run, stopped: false, since: Date.now()}); render();
+      for (let i = 0; i < 1000; i++) {
+        let r;
+        try { r = await api('usage', null, Object.assign({id: c.id}, refresh && i === 0 ? {refresh: 1} : {})); }
+        catch (e) { r = {error: e.message}; }
+        const cur = USAGE[c.id];
+        if (!cur || cur.run !== run) return;          // outro cálculo começou entretanto
+        USAGE[c.id] = Object.assign(r, {loading: !!r.pending && !cur.stopped, run, since: cur.since, stopped: cur.stopped});
         render();
-        if (!USAGE[c.id].pending) break;
-        USAGE[c.id].loading = true;
+        if (!r.pending || cur.stopped || !document.body.contains(app)) break;
       }
       USAGE[c.id].loading = false; render();
-    }
+    }));
   }
   const pctCls = p => p >= 95 ? 'bad' : p >= 85 ? 'warn' : '';
   function usageHtml() {
@@ -140,8 +145,9 @@
       const bks = (u.buckets || []);
       return `<div class="s3-ucard ${C && C.id === c.id ? 'cur' : ''}">
         <div class="d-flex align-items-center gap-2"><strong class="small text-truncate">${esc(c.name)}</strong>${u.root ? `<span class="s3-meta small">/${esc(u.root)}</span>` : ''}
-          <span class="ms-auto s3-meta small">${u.loading ? '<span class="spinner-border spinner-border-sm"></span> a calcular…' : ''}</span>
-          <button class="btn btn-sm btn-link p-0" data-act="usage-refresh" data-id="${c.id}" title="Recalcular agora" ${u.loading ? 'disabled' : ''}><i class="bi bi-arrow-clockwise"></i></button></div>
+          <span class="ms-auto s3-meta small text-nowrap">${u.loading ? `<span class="spinner-border spinner-border-sm"></span> ${u.used != null ? 'a contar ficheiros' : 'a calcular'}… ${Math.round((Date.now() - (u.since || Date.now())) / 1000)} s` : u.stopped && u.pending ? 'parado' : ''}</span>
+          ${u.loading ? `<button class="btn btn-sm btn-link p-0" data-act="usage-stop" data-id="${c.id}" title="Parar o cálculo (o que já foi contado fica guardado)"><i class="bi bi-stop-circle"></i></button>`
+            : `<button class="btn btn-sm btn-link p-0" data-act="usage-refresh" data-id="${c.id}" title="${u.pending ? 'Continuar o cálculo' : 'Recalcular agora'}"><i class="bi bi-${u.pending ? 'play-circle' : 'arrow-clockwise'}"></i></button>`}</div>
         ${u.error ? `<div class="small text-danger">${esc(u.error)}</div>` : u.used == null ? '' : `
           ${u.quota ? `<div class="d-flex align-items-baseline gap-2 mt-1"><span class="fs-5 fw-semibold ${pctCls(pct) === 'bad' ? 'text-danger' : ''}">${fmtB(u.free)}</span><span class="s3-meta small">livres de ${fmtB(u.quota)}</span><span class="ms-auto small">${pct}%</span></div>
             <div class="s3-ubar my-1" title="${esc(qsrc)}"><div class="${pctCls(pct)}" style="width:${pct}%"></div></div>
@@ -152,7 +158,8 @@
             return `<div class="s3-ub"><a href="#" data-pick="${c.id}" data-bucket="${esc(b.bucket)}">${esc(b.bucket)}</a>
               ${bp !== null ? `<div class="s3-ubar flex-grow-1" style="height:5px" title="quota do bucket ${fmtB(b.bucket_quota)}"><div class="${pctCls(bp)}" style="width:${bp}%"></div></div>` : '<span class="flex-grow-1"></span>'}
               <span class="text-nowrap">${b.pending ? '…' : fmtB(b.bytes) + (b.partial ? '+' : '')}</span>${bp !== null ? `<span class="s3-meta text-nowrap">/ ${fmtB(b.bucket_quota)}</span>` : ''}</div>`; }).join('')}</div>` : ''}
-          <div class="s3-meta" style="font-size:.75em">${bks.reduce((a, b) => a + (b.objects || 0), 0).toLocaleString('pt-PT')} objectos${u.pending ? ' · cálculo incompleto (bucket grande)' : ''}${bks[0] && bks[0].computed_at ? ' · calculado ' + esc(bks[0].computed_at.slice(0, 16)) : ''}${bks.some(b => b.source === 'list') ? ' · somado pela listagem' : bks.length ? ' · estatística do servidor' : ''}</div>`}
+          <div class="s3-meta" style="font-size:.75em">${bks.reduce((a, b) => a + (b.objects || 0), 0).toLocaleString('pt-PT')} objectos${u.pending ? ' · <span class="text-warning-emphasis">contagem incompleta — o servidor não dá estatísticas, por isso o PK soma ficheiro a ficheiro (1000 por pedido)</span>' : ''}${bks[0] && bks[0].computed_at ? ' · calculado ' + esc(bks[0].computed_at.slice(0, 16)) : ''}${bks.some(b => b.source === 'list') ? ' · somado pela listagem' : bks.length ? ' · estatística do servidor' : ''}</div>
+          ${bks.filter(b => b.error).map(b => `<div class="small text-danger">${esc(b.bucket)}: ${esc(b.error)}</div>`).join('')}`}
       </div>`; }).join('')}</div>`;
   }
   function head() {
@@ -347,7 +354,8 @@
           if (!confirm('Apagar esta ligação do PK? Os ficheiros no Object Storage ficam como estão.')) return;
           await api('delete', {id: C.id}); bootstrap.Modal.getInstance($('#s3Modal')).hide(); localStorage.removeItem('s3.conn'); load(); break;
         case 'refresh': ls(); break;
-        case 'usage-refresh': loadUsage(+b.dataset.id, true); break;
+        case 'usage-refresh': { const u = USAGE[+b.dataset.id] || {}; loadUsage(+b.dataset.id, !u.pending); break; }   // parcial → continua; senão recalcula
+        case 'usage-stop': { const u = USAGE[+b.dataset.id]; if (u) { u.stopped = true; } b.disabled = true; break; }
         case 'more': ls(true); break;
         case 'q-clear': QUEUE = []; render(); break;
         case 'mkdir': {

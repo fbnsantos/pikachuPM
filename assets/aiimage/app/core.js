@@ -44,7 +44,7 @@
       const h = Math.floor(secs / 3600), m = Math.floor(secs % 3600 / 60);
       return h ? `${h} h ${m} min` : m ? `${m} min` : `${secs} s`;
     },
-    gb: b => b == null ? '?' : (b / 1073741824).toFixed(b >= 107374182400 ? 0 : 1) + ' GB',
+    gb: b => b == null ? '?' : b >= 1099511627776 * 2 ? (b / 1099511627776).toFixed(1) + ' TB' : (b / 1073741824).toFixed(b >= 107374182400 ? 0 : 1) + ' GB',
     lvl: p => p >= 90 ? 'bad' : p >= 70 ? 'warn' : '',
     bar: p => `<div class="ai-bar"><div class="${A.lvl(p)}" style="width:${Math.max(0, Math.min(100, p || 0))}%"></div></div>`,
     row: (label, pct, txt) => `<div class="ai-row"><span class="ai-meta">${label}</span>${A.bar(pct)}<span class="text-end">${txt}</span></div>`,

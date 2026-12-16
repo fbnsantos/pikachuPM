@@ -52,18 +52,86 @@ def update(jid, **kv):
     save(j)
 
 
+class Maintenance(RuntimeError):
+    """O servidor está em modo de manutenção no PK: não se arrancam trabalhos novos (excepto com force)."""
+
+
+def maintenance():
+    """{"on": bool, "note": str} vindo do PK (guardado no state.json pelo agente)."""
+    try:
+        return boot.load_state().get("maintenance") or {"on": False, "note": ""}
+    except Exception:
+        return {"on": False, "note": ""}
+
+
+def norm_reserve(r):
+    """Recursos reservados por um trabalho: {"gpus": [0, 1], "cpus": 4, "mem_mb": 8192, "vram_mb": 10240} (tudo opcional)."""
+    r = r or {}
+    out = {}
+    g = r.get("gpus")
+    if isinstance(g, str):
+        g = [x for x in g.split(",") if x.strip() != ""]
+    if g:
+        out["gpus"] = sorted({int(x) for x in g if 0 <= int(x) < 64})
+    for k in ("cpus", "mem_mb", "vram_mb"):
+        if r.get(k) not in (None, "", 0):
+            v = float(r[k])
+            if v < 0:
+                raise ValueError("%s negativo" % k)
+            out[k] = round(v, 2) if k == "cpus" else int(v)
+    return out
+
+
+def reserved():
+    """Soma do que os trabalhos em curso reservaram (contabilidade; não é um limite imposto pelo kernel)."""
+    tot = {"cpus": 0.0, "mem_mb": 0, "vram_mb": 0, "gpus": [], "jobs": 0}
+    gpus = set()
+    for j in running_jobs():
+        r = j.get("reserve") or {}
+        if not r:
+            continue
+        tot["jobs"] += 1
+        tot["cpus"] += float(r.get("cpus") or 0)
+        tot["mem_mb"] += int(r.get("mem_mb") or 0)
+        tot["vram_mb"] += int(r.get("vram_mb") or 0)
+        gpus.update(r.get("gpus") or [])
+    tot["gpus"] = sorted(gpus)
+    tot["cpus"] = round(tot["cpus"], 2)
+    return tot
+
+
+def conflicts(reserve):
+    """Avisos: GPUs já reservadas por outros trabalhos em curso."""
+    want = set((reserve or {}).get("gpus") or [])
+    out = []
+    for j in running_jobs():
+        both = want & set((j.get("reserve") or {}).get("gpus") or [])
+        if both:
+            out.append("GPU %s já reservada por %s (%s)" % (",".join(map(str, sorted(both))), j["id"], j.get("name")))
+    return out
+
+
 def new_id():
     return time.strftime("%Y%m%d-%H%M%S-") + os.urandom(3).hex()
 
 
-def launch(cmd, name=None, kind="other", cwd=None, env=None, meta=None, foreground=False, jid=None):
-    """Arranca `cmd` num processo próprio. Devolve o id (no processo que chamou; o monitor nunca regressa)."""
+def launch(cmd, name=None, kind="other", cwd=None, env=None, meta=None, foreground=False, jid=None, reserve=None, force=False):
+    """Arranca `cmd` num processo próprio. Devolve o id (no processo que chamou; o monitor nunca regressa).
+    reserve: recursos reservados (ver norm_reserve); com gpus, CUDA_VISIBLE_DEVICES fica limitado a essas GPUs."""
     if not cmd:
         raise ValueError("comando vazio")
+    mt = maintenance()
+    if mt.get("on") and not force:
+        raise Maintenance("Servidor em modo de manutenção no PK%s. Usa --force para arrancar na mesma." % (": " + mt["note"] if mt.get("note") else ""))
+    reserve = norm_reserve(reserve)
+    if reserve.get("gpus"):
+        env = dict(env or {})
+        env.setdefault("CUDA_VISIBLE_DEVICES", ",".join(map(str, reserve["gpus"])))
     jid = jid or new_id()
     job = {"id": jid, "name": (name or os.path.basename(cmd[0]))[:80], "kind": kind if kind in KINDS else "other",
            "cmd": list(cmd), "cwd": os.path.abspath(cwd or os.getcwd()), "status": "starting", "pid": None,
-           "started": int(time.time()), "ended": None, "exit_code": None, "worker": boot.VERSION}
+           "started": int(time.time()), "ended": None, "exit_code": None, "worker": boot.VERSION,
+           "reserve": reserve, "forced": bool(force and mt.get("on"))}
     job.update(meta or {})
     save(job)
     if not foreground:
@@ -125,7 +193,7 @@ def all_jobs():
 
 def list_jobs(limit_done=5):
     """Resumo para o PK: em curso + os últimos terminados."""
-    keys = ("id", "name", "kind", "status", "pid", "started", "ended", "exit_code", "plugin", "progress")
+    keys = ("id", "name", "kind", "status", "pid", "started", "ended", "exit_code", "plugin", "progress", "reserve")
     out = [{k: j.get(k) for k in keys} for j in all_jobs()]
     running = [j for j in out if j["status"] in ("running", "starting")]
     done = sorted([j for j in out if j["status"] not in ("running", "starting")], key=lambda j: j.get("ended") or 0)
@@ -139,8 +207,14 @@ def running_jobs():
 def busy_info(metrics):
     jobs = running_jobs()
     gp = metrics.gpu_procs()
+    per = {}
+    for p in gp:
+        if p.get("gpu") is not None:
+            e = per.setdefault(str(p["gpu"]), {"procs": 0, "mem": 0})
+            e["procs"] += 1
+            e["mem"] += int(p.get("mem") or 0)
     return {"busy": bool(jobs or gp), "jobs": len(jobs), "gpu_procs": len(gp),
-            "gpu_names": sorted({p["name"] for p in gp})[:10]}
+            "gpu_names": sorted({p["name"] for p in gp})[:10], "per_gpu": per, "reserved": reserved()}
 
 
 def stop(jid):
@@ -169,3 +243,4 @@ def prune(keep=KEEP_DONE, min_age_days=30):
 
 def selftest():
     assert len(new_id()) > 15
+    assert norm_reserve({"gpus": "1,0", "cpus": "2.5", "mem_mb": 1024}) == {"gpus": [0, 1], "cpus": 2.5, "mem_mb": 1024}

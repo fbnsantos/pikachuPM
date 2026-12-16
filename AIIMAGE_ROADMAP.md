@@ -24,6 +24,10 @@ Arquitectura e contratos: [AIIMAGE_ARCHITECTURE.md](AIIMAGE_ARCHITECTURE.md). Es
 - [x] **Verificações obrigatórias no PK** antes de criar/testar/aprovar/instalar (ficheiros completos e estáveis, sem conflitos, placeholders, `--selftest` real, integridade na BD); ficheiros do disco nunca distribuídos sem passar nelas
 - [x] Compatibilidade verificada no PK (Python, versão do agente para pacotes) além do agente
 - [x] Agent Updates: instalada / disponível / estado / última actualização e último erro por servidor, verificações por release
+- [x] **Inventário** (2.2): CPU, RAM, discos, SO, GPUs/VRAM, driver NVIDIA, CUDA (driver vs toolkit), Docker, NVIDIA Container Toolkit, Python e ambientes; NVML com `nvidia-smi` como alternativa
+- [x] Recursos físicos / disponíveis / reservados por tarefas (`--gpus/--cpus/--mem/--vram`)
+- [x] Heartbeat delta (partes lentas e inventário só quando mudam)
+- [x] Servers: capacidades, disponibilidade, estado; descrição, tags, filtro, modo de manutenção
 - [x] Actualização adiada durante treino/inferência; modo urgente sem terminar processos
 - [x] Supervisor / agente de comunicação / worker separados
 - [x] **Agente modular (2.1)**: bootstrap pequeno (emparelhamento, supervisor, rollback) + módulos `pkagent_comm`, `updates`, `monitor`, `install`, `tasks`, `storage`, `models`, `packages`, `plugins`; instalador continua a ser um só ficheiro (módulos embebidos); compatível com agentes 1.0 e 2.0 instalados
@@ -52,7 +56,7 @@ Arquitectura e contratos: [AIIMAGE_ARCHITECTURE.md](AIIMAGE_ARCHITECTURE.md). Es
 | Settings | preferências da aplicação | — |
 
 ### Próximos passos técnicos
-1. **Lançar trabalhos e plugins a partir do PK** (base de Training/Pipelines): fila no PK entregue no heartbeat → `pkagent_plugins.run()` / `pkagent_tasks.launch()` (já existem e já correm à parte); saída e resultados por blocos para o PK.
+1. **Lançar trabalhos e plugins a partir do PK** (base de Training/Pipelines): fila no PK entregue no heartbeat → `pkagent_plugins.run()` / `pkagent_tasks.launch()` (já existem e já correm à parte); escolher o servidor pelo inventário e pelos recursos livres/reservados, respeitando a manutenção; saída e resultados por blocos para o PK.
 2. **Pacotes**: teste num servidor (canário) antes de aprovar, como nas releases; dependências entre pacotes; mostrar o resultado dos plugins no PK.
 3. **Modelos**: sincronizar o registo local com o Storage (S3) do PK.
 4. **Assinatura fora do PK**: chave privada offline; o PK só guarda o manifesto e a assinatura (riscos 1 e 2 da arquitectura).
@@ -71,6 +75,8 @@ Nada disto foi testado fora de WSL com PK simulado:
 - [ ] Instalação com systemd: serviço de utilizador (com `loginctl enable-linger`), serviço de sistema com `--user`/`--create-user`, arranque depois de reboot, `--uninstall`.
 - [ ] Migração de agentes 1.0 e 2.0.0 **já instalados como serviço** para a 2.1 modular (o teste cobre os processos, não o systemd): confirmar que o supervisor estável passa a ter os módulos embebidos e que o serviço de utilizador recebe `KillMode=process`.
 - [ ] Serviço de sistema reinstalado com `sudo … --install --user …` (KillMode=process) e um treino longo a sobreviver a `systemctl restart pk-aiimage-agent`.
+- [ ] NVML num servidor com GPU NVIDIA real (e no WSL com GPU): comparar o inventário/métricas com o `nvidia-smi`; confirmar que já não corre `nvidia-smi` a cada heartbeat.
+- [ ] Inventário num servidor com Docker + NVIDIA Container Toolkit (grupo `docker` e sem ele) e com conda.
 - [ ] "Criar release" no PK real: confirmar que o `--selftest` corre (python3 e `proc_open` disponíveis para o PHP; senão aparece "não executado") e que demora < 30 s.
 - [ ] Criar/aprovar o pacote `imgtools` no PK real (pastas `assets/aiimage/packages/` legíveis pelo PHP, tamanho em `aiimg_package_files`) e correr o plugin num servidor com imagens reais.
 - [ ] `nvidia-smi` em máquinas reais: várias GPUs, MIG, drivers sem `temperature.gpu`, processos de outros utilizadores em `--query-compute-apps`, máquinas sem GPU.

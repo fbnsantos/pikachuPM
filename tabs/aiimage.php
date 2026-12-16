@@ -78,6 +78,8 @@ $aiCoreV = @filemtime($aiDir . 'core.js') ?: 1;
 .ai-bar > div { height:100%; background:#0d6efd; }
 .ai-bar > div.warn { background:#fd7e14; }
 .ai-bar > div.bad { background:#dc3545; }
+.ai-bar > div.res { background:#6f42c1; opacity:.6; }
+.text-purple { color:#6f42c1; }
 .ai-row { display:grid; grid-template-columns:70px 1fr 100px; gap:8px; align-items:center; font-size:.85em; }
 .ai-actions { margin-top:auto; display:flex; gap:6px; flex-wrap:wrap; }
 .ai-empty { padding:40px; text-align:center; color:#6c757d; border:1px dashed #ced4da; border-radius:10px; }

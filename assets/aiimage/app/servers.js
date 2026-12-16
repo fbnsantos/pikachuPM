@@ -1,25 +1,74 @@
-// AI Image → Servers: servidores emparelhados, emparelhamento e monitorização.
+// AI Image → Servers: servidores emparelhados, capacidades (inventário), disponibilidade, tags, manutenção e emparelhamento.
 (function () {
   const A = window.AIIMG, esc = A.esc;
-  let el = null;
+  let el = null, filter = '', tagSel = '';
+  const MB = 1048576;
 
-  function metricsHtml(s) {
-    const m = s.metrics;
-    if (!m || !s.paired) return '';
-    const n = m.cores || 1, out = [];
-    if (m.cpu_pct != null) out.push(A.row('CPU', m.cpu_pct, m.cpu_pct + '%'));
-    if (m.load) out.push(`<div class="ai-meta" title="load average 1/5/15 min · ${n} CPU">média 1/5/15 min: ${m.load.map(l => Math.round(Math.min(100, l / n * 100)) + '%').join(' · ')}</div>`);
-    if (m.mem) { const p = (1 - m.mem.available / m.mem.total) * 100; out.push(A.row('Memória', p, A.gb(m.mem.total - m.mem.available) + ' / ' + A.gb(m.mem.total))); }
-    (m.gpus || []).forEach((g, i) => {
-      out.push(A.row('GPU ' + i, g.util, (g.util ?? '?') + '%' + (g.temp != null ? ' · ' + g.temp + '°' : '')));
-      if (g.mem_total) out.push(A.row('VRAM ' + i, g.mem_used / g.mem_total * 100, (g.mem_used / 1024).toFixed(1) + ' / ' + (g.mem_total / 1024).toFixed(0) + ' GB'));
+  const inv = s => s.inventory || {};
+  const yes = (v, t, f) => v ? `<span class="text-success">${t}</span>` : `<span class="ai-meta">${f}</span>`;
+  // barra com uso actual (azul) e reservado por trabalhos (roxo, por cima do livre)
+  function bar2(label, used, res, total, txt) {
+    const u = total ? Math.min(100, used / total * 100) : 0, r = total ? Math.min(100 - u, res / total * 100) : 0;
+    return `<div class="ai-row"><span class="ai-meta">${label}</span><div class="ai-bar d-flex"><div class="${A.lvl(u + r)}" style="width:${u}%"></div><div class="res" style="width:${r}%" title="reservado por trabalhos"></div></div><span class="text-end">${txt}</span></div>`;
+  }
+
+  // ── estado operacional ──
+  function opState(s) {
+    if (!s.paired) return ['secondary', 'por emparelhar'];
+    if (s.maintenance) return ['warning text-dark', 'manutenção'];
+    if (!s.online) return ['secondary', 'offline'];
+    const b = s.runtime?.busy;
+    if (b?.busy) return ['primary', 'ocupado'];
+    return ['success', 'disponível'];
+  }
+
+  // ── capacidades: resumo de uma linha + detalhe ──
+  function capsLine(s) {
+    const i = inv(s), g = i.gpu || {}, out = [];
+    if (i.cpu) out.push(`<i class="bi bi-cpu"></i> ${i.cpu.physical || '?'}c/${i.cpu.logical}t`);
+    if (i.memory?.total) out.push(`<i class="bi bi-memory"></i> ${A.gb(i.memory.total)}`);
+    if (g.count) {
+      const names = {};
+      (g.devices || []).forEach(d => { const k = `${d.name} ${d.vram_mb ? Math.round(d.vram_mb / 1024) + ' GB' : ''}`; names[k] = (names[k] || 0) + 1; });
+      out.push(`<i class="bi bi-gpu-card"></i> ${Object.entries(names).map(([n, c]) => (c > 1 ? c + '× ' : '') + esc(n)).join(', ')}`);
+    }
+    if (i.cuda?.driver_max) out.push(`CUDA ${esc(i.cuda.driver_max)}`);
+    const c = i.containers || {};
+    if (c.docker) out.push(`Docker${c.docker.gpu ? '+GPU' : ''}`);
+    if (!out.length && s.metrics) {   // agente sem inventário (≤ 2.1): o que vem nas métricas
+      const m = s.metrics;
+      if (m.cores) out.push(`<i class="bi bi-cpu"></i> ${m.cores} CPU`);
+      if (m.mem?.total) out.push(`<i class="bi bi-memory"></i> ${A.gb(m.mem.total)}`);
+      if (m.gpus?.length) out.push(`<i class="bi bi-gpu-card"></i> ${m.gpus.map(g => esc(g.name)).join(', ')}`);
+    }
+    return out.length ? `<div class="small">${out.join(' · ')}</div>` : '';
+  }
+
+  // ── disponibilidade: físico / em uso / reservado ──
+  function availHtml(s, full) {
+    const m = s.metrics, rt = s.runtime || {}, i = inv(s);
+    if (!m || !s.online) return '';
+    const res = rt.busy?.reserved || {}, out = [];
+    const cores = i.cpu?.logical || m.cores || 1;
+    if (m.cpu_pct != null) out.push(bar2('CPU', m.cpu_pct, (res.cpus || 0) / cores * 100, 100, m.cpu_pct + '%' + (res.cpus ? ` · ${res.cpus} res.` : '')));
+    if (full && m.load) out.push(`<div class="ai-meta" title="load average 1/5/15 min · ${cores} CPU">load 1/5/15 min: ${m.load.join(' · ')} (${cores} CPU)</div>`);
+    if (m.mem) {
+      const used = m.mem.total - m.mem.available;
+      out.push(bar2('RAM', used, (res.mem_mb || 0) * MB, m.mem.total, `${A.gb(m.mem.available)} livres` + (res.mem_mb ? ` · ${A.gb(res.mem_mb * MB)} res.` : '')));
+    }
+    const per = rt.busy?.per_gpu || {}, rg = new Set(res.gpus || []);
+    (m.gpus || []).forEach((g, k) => {
+      const p = per[String(k)];
+      out.push(A.row('GPU ' + k, g.util, (g.util ?? '?') + '%' + (g.temp != null ? ' · ' + g.temp + '°' : '') + (g.power_w != null && full ? ' · ' + g.power_w + ' W' : '')));
+      if (g.mem_total) out.push(bar2('VRAM ' + k, g.mem_used, 0, g.mem_total, `${((g.mem_total - g.mem_used) / 1024).toFixed(1)} / ${(g.mem_total / 1024).toFixed(0)} GB livres`));
+      if (full && (p || rg.has(k))) out.push(`<div class="ai-meta ms-5">${p ? `${p.procs} processo(s), ${(p.mem / 1024).toFixed(1)} GB` : ''}${rg.has(k) ? ' · <span class="text-purple">reservada por trabalho</span>' : ''}</div>`);
     });
-    if (m.gpus && m.gpus.length) out.push(`<div class="ai-meta">${m.gpus.map(g => esc(g.name)).join(', ')}</div>`);
     if (m.disk) out.push(`<div class="ai-meta"><i class="bi bi-device-hdd"></i> ${A.gb(m.disk.free)} livres de ${A.gb(m.disk.total)}</div>`);
-    const busy = s.runtime?.busy;
-    if (busy?.busy) out.push(`<div class="small"><span class="badge bg-primary"><i class="bi bi-lightning-charge"></i> ocupado</span> <span class="ai-meta">${busy.jobs} trabalho(s) · ${busy.gpu_procs} processo(s) na GPU</span></div>`);
+    const b = rt.busy;
+    if (b?.busy) out.push(`<div class="small"><span class="ai-meta">${b.jobs} trabalho(s) · ${b.gpu_procs} processo(s) na GPU${res.jobs ? ` · ${res.jobs} com reserva` : ''}${res.gpus?.length ? ` (GPU ${res.gpus.join(', ')})` : ''}${res.vram_mb ? ` · ${(res.vram_mb / 1024).toFixed(1)} GB VRAM res.` : ''}</span></div>`);
     return out.join('');
   }
+
   function verBadge(s) {
     if (!s.paired || !s.agent_version) return '';
     const v = s.release_version || s.agent_version;
@@ -29,37 +78,89 @@
     if (s.target_version) return `<span class="badge bg-info text-dark">v${esc(v)} → v${esc(s.target_version)}</span>`;
     return `<span class="badge bg-light text-dark border">v${esc(v)}</span>`;
   }
+  const tagsHtml = s => (s.tags || []).map(t => `<span class="badge rounded-pill bg-light text-dark border" data-tag="${esc(t)}" role="button">${esc(t)}</span>`).join(' ');
 
   function render(container, data) {
     el = container.appendChild(document.createElement('div'));   // listeners presos a este div (o contentor é reutilizado)
     el.innerHTML = `
-      <div class="d-flex flex-wrap align-items-center justify-content-between gap-2 mb-3">
+      <div class="d-flex flex-wrap align-items-center justify-content-between gap-2 mb-2">
         <div><h4><i class="bi bi-hdd-rack"></i> Servers</h4>
-          <div class="ai-meta">Servidores/computadores ligados ao PK pelo agente Python (heartbeat a cada 30 s; não abre portas).</div></div>
+          <div class="ai-meta">Servidores/computadores ligados ao PK pelo agente Python (heartbeat a cada 30 s; não abre portas). Capacidades vêm do inventário do agente, enviado só quando muda.</div></div>
         <button class="btn btn-primary" data-act="new"><i class="bi bi-link-45deg"></i> Emparelhar servidor</button>
+      </div>
+      <div class="d-flex flex-wrap gap-2 align-items-center mb-3">
+        <input class="form-control form-control-sm" style="max-width:260px" id="aiSrvFilter" placeholder="Procurar (nome, GPU, tag, SO…)" value="${esc(filter)}">
+        <div id="aiSrvTags" class="d-flex flex-wrap gap-1"></div>
       </div>
       <div id="aiSrvList"></div>`;
     el.addEventListener('click', onClick);
+    el.querySelector('#aiSrvFilter').addEventListener('input', ev => { filter = ev.target.value; onData(A.data); });
     onData(data);
+  }
+  function haystack(s) {
+    const i = inv(s);
+    return [s.name, s.notes, s.hostname, s.os, ...(s.tags || []), i.cpu?.model, i.os?.name, ...((i.gpu?.devices || []).map(d => d.name)),
+            ...((s.metrics?.gpus || []).map(g => g.name)), opState(s)[1]].join(' ').toLowerCase();
   }
   function onData(data) {
     const box = el && el.querySelector('#aiSrvList');
     if (!box) return;
-    const S = data.servers;
-    if (!S.length) {
+    const all = data.servers;
+    const tags = [...new Set(all.flatMap(s => s.tags || []))].sort();
+    if (tagSel && !tags.includes(tagSel)) tagSel = '';
+    el.querySelector('#aiSrvTags').innerHTML = tags.map(t => `<span class="badge rounded-pill ${t === tagSel ? 'bg-primary' : 'bg-light text-dark border'}" data-tag="${esc(t)}" role="button">${esc(t)}</span>`).join('');
+    if (!all.length) {
       box.innerHTML = '<div class="ai-empty">Ainda não há servidores emparelhados.<br><button class="btn btn-outline-primary btn-sm mt-2" data-act="new">Emparelhar o primeiro</button></div>';
       return;
     }
+    const q = filter.trim().toLowerCase();
+    const S = all.filter(s => (!tagSel || (s.tags || []).includes(tagSel)) && (!q || haystack(s).includes(q)));
+    if (!S.length) { box.innerHTML = '<div class="ai-meta">Nenhum servidor corresponde ao filtro.</div>'; return; }
     box.innerHTML = '<div class="ai-grid">' + S.map(s => {
-      const [cls, txt] = A.stateOf(s);
-      return `<div class="ai-card">
-        <h6><span class="ai-dot ${cls}" title="${esc(txt)}"></span>${esc(s.name)} <span class="ms-auto">${verBadge(s)}</span></h6>
+      const [cls, txt] = A.stateOf(s), [oc, ot] = opState(s);
+      return `<div class="ai-card${s.maintenance ? ' border-warning' : ''}">
+        <h6><span class="ai-dot ${cls}" title="${esc(txt)}"></span>${esc(s.name)} <span class="badge bg-${oc}">${ot}</span><span class="ms-auto">${verBadge(s)}</span></h6>
         <div class="ai-meta">${esc(txt)}${s.paired ? ` · ${esc(s.agent_user || '')}@${esc(s.hostname || '?')}` : ''}${!s.mine ? ' · dono: ' + esc(s.owner) : ''}</div>
-        ${s.online ? metricsHtml(s) : ''}
+        ${s.maintenance ? `<div class="small text-warning-emphasis"><i class="bi bi-cone-striped"></i> Em manutenção${s.maintenance_note ? ': ' + esc(s.maintenance_note) : ''}${s.maintenance_since ? ` <span class="ai-meta">desde ${esc(s.maintenance_since)}</span>` : ''}</div>` : ''}
+        ${s.notes ? `<div class="small text-truncate" title="${esc(s.notes)}">${esc(s.notes.split('\n')[0])}</div>` : ''}
+        ${s.tags?.length ? `<div>${tagsHtml(s)}</div>` : ''}
+        ${capsLine(s)}
+        ${s.online ? availHtml(s, false) : ''}
         <div class="ai-actions"><button class="btn btn-sm btn-outline-secondary" data-act="details" data-id="${s.id}">${s.paired ? '<i class="bi bi-info-circle"></i> Detalhes' : '<i class="bi bi-download"></i> Instalador'}</button>
           ${s.paired ? `<a class="btn btn-sm btn-link" href="#/updates?server=${s.id}"><i class="bi bi-clock-history"></i> Versões</a>` : ''}</div>
       </div>`;
     }).join('') + '</div>';
+  }
+
+  // ── detalhe: capacidades completas ──
+  function capsHtml(s) {
+    const i = inv(s);
+    if (!s.inventory) return `<div class="ai-meta">${s.paired ? 'Sem inventário: o agente é anterior à 2.2 ou ainda não o enviou.' : ''}</div>`;
+    const c = i.cpu || {}, me = i.memory || {}, o = i.os || {}, g = i.gpu || {}, cu = i.cuda || {}, ct = i.containers || {}, py = i.python || {};
+    const tr = (k, v) => `<tr><th class="ai-meta fw-normal text-nowrap pe-3">${k}</th><td>${v}</td></tr>`;
+    const gpus = (g.devices || []).map(d => `<tr><td>${d.index}</td><td>${esc(d.name)}</td><td>${d.vram_mb ? (d.vram_mb / 1024).toFixed(0) + ' GB' : '?'}</td>
+      <td>${esc(d.compute_cap || '?')}</td><td>${d.power_limit_w ? d.power_limit_w + ' W' : ''}</td><td class="ai-meta small">${esc((d.uuid || '').slice(0, 16))}</td></tr>`).join('');
+    const fss = (i.storage?.filesystems || []).map(f => `<tr><td><code>${esc(f.mount)}</code>${f.mount === i.storage.data_mount ? ' <span class="badge bg-light text-dark border">dados</span>' : ''}</td><td>${esc(f.fs)}</td><td>${esc(f.kind || '')}</td><td class="text-end">${A.gb(f.total)}</td></tr>`).join('');
+    const envs = (py.envs || []).map(e => `${esc(e.type)}:${esc(e.name)}${e.python ? ' (' + esc(e.python) + ')' : ''}`).join(', ');
+    const dk = ct.docker, tk = ct.nvidia_toolkit;
+    return `<table class="table table-sm small mb-2"><tbody>
+      ${tr('CPU', `${esc(c.model || '?')} · ${esc(c.arch || '')} · ${c.physical || '?'} núcleos / ${c.logical} threads${c.sockets > 1 ? ` · ${c.sockets} sockets` : ''}${c.allowed && c.allowed !== c.logical ? ` · ${c.allowed} disponíveis ao agente` : ''}${c.max_mhz ? ` · ${c.max_mhz} MHz` : ''}${c.flags?.length ? `<div class="ai-meta">${c.flags.map(esc).join(' ')}</div>` : ''}`)}
+      ${tr('RAM', `${A.gb(me.total)}${me.swap ? ` · swap ${A.gb(me.swap)}` : ''}`)}
+      ${tr('Sistema', `${esc(o.name || '?')} · kernel ${esc(o.kernel || '?')}${o.virtualization ? ` · <span class="badge bg-light text-dark border">${esc(o.virtualization)}</span>` : ''}${o.libc ? ` · ${esc(o.libc)}` : ''}`)}
+      ${tr('Driver NVIDIA', g.count ? `${esc(g.driver || '?')} <span class="ai-meta">(lido por ${esc(g.source)}${g.nvml ? ', NVML ' + esc(g.nvml) : ''})</span>` : `<span class="ai-meta">${g.devices_present ? 'dispositivos /dev/nvidia presentes mas sem driver/NVML' : 'sem GPU NVIDIA'}</span>`)}
+      ${tr('CUDA', g.count ? `driver suporta até <strong>${esc(cu.driver_max || '?')}</strong>${cu.toolkit ? ` · toolkit (nvcc) ${esc(cu.toolkit)}` : ' · sem toolkit (nvcc)'}${cu.runtime_libs?.length ? ` · libcudart ${cu.runtime_libs.map(esc).join(', ')}` : ''}${cu.cudnn?.length ? ` · cuDNN ${cu.cudnn.map(esc).join(', ')}` : ''}${cu.compute_caps?.length ? ` · compute ${cu.compute_caps.map(esc).join(', ')}` : ''}` : '—')}
+      ${cu.notes?.filter(n => n !== 'sem GPU NVIDIA').length ? tr('', cu.notes.filter(n => n !== 'sem GPU NVIDIA').map(n => `<div class="text-warning-emphasis"><i class="bi bi-exclamation-triangle"></i> ${esc(n)}</div>`).join('')) : ''}
+      ${tr('Docker', dk ? `${esc(dk.server_version || dk.version || '?')} · ${dk.daemon ? yes(true, 'daemon acessível', '') : `<span class="text-warning-emphasis">${esc(dk.note || 'daemon não acessível')}</span>`}${dk.runtimes?.length ? ` · runtimes: ${dk.runtimes.map(esc).join(', ')}` : ''}${dk.gpu ? ' · <span class="text-success">GPU em contentores</span>' : ''}` : '<span class="ai-meta">não instalado</span>')}
+      ${ct.podman ? tr('Podman', esc(ct.podman.server_version || ct.podman.version || '?')) : ''}
+      ${tr('NVIDIA Container Toolkit', tk ? `${tk.ctk ? 'nvidia-ctk ' + esc(tk.ctk) : ''}${tk.cli ? ' · libnvidia-container ' + esc(tk.cli) : ''}${tk.cdi ? ' · CDI' : ''}` : '<span class="ai-meta">não instalado</span>')}
+      ${ct.apptainer || ct.singularity ? tr('Apptainer', esc((ct.apptainer || ct.singularity).version || '?')) : ''}
+      ${tr('Python', `${esc(py.agent?.version || '?')} (agente)${py.interpreters?.length ? ` · instalados: ${py.interpreters.map(esc).join(', ')}` : ''} · pip ${py.agent?.pip ? 'sim' : 'não'} · venv ${py.agent?.venv ? 'sim' : 'não'}${py.conda ? ` · conda ${esc(py.conda)}` : ''}`)}
+      ${tr('Ambientes', envs || '<span class="ai-meta">nenhum venv/conda encontrado</span>')}
+      ${tr('Frameworks (Python do agente)', py.agent?.frameworks?.length ? py.agent.frameworks.map(f => `<code>${esc(f)}</code>`).join(' ') : '<span class="ai-meta">nenhuma</span>')}
+      </tbody></table>
+      ${gpus ? `<div class="table-responsive"><table class="table table-sm small"><thead><tr><th>#</th><th>GPU</th><th>VRAM</th><th>Compute</th><th>Potência</th><th>UUID</th></tr></thead><tbody>${gpus}</tbody></table></div>` : ''}
+      ${fss ? `<div class="table-responsive"><table class="table table-sm small"><thead><tr><th>Armazenamento</th><th>FS</th><th>Tipo</th><th class="text-end">Total</th></tr></thead><tbody>${fss}</tbody></table></div>` : ''}
+      <div class="ai-meta">Inventário recebido ${esc(s.inventory_at || '?')}${s.inventory_pending ? ' · <span class="text-info">actualização pedida</span>' : ''}</div>`;
   }
 
   function pairingHtml(s) {
@@ -70,31 +171,46 @@
       ${A.cmdBlock('Instalar como serviço (recomendado)', s.cmd_install)}
       ${A.cmdBlock('Só experimentar, em primeiro plano (Ctrl+C para parar)', s.cmd_run)}
       <div class="mt-2"><a class="btn btn-sm btn-outline-primary" href="${esc(s.installer_url)}" download="pk_aiimage_agent.py"><i class="bi bi-download"></i> pk_aiimage_agent.py</a></div>
-      <div class="ai-meta mt-2">Requisitos: Linux com Python 3.6+ (sem pacotes extra; GPUs NVIDIA lidas com <code>nvidia-smi</code> se existir). Só faz pedidos HTTPS ao PK.</div>
+      <div class="ai-meta mt-2">Requisitos: Linux com Python 3.6+ (sem pacotes extra; GPUs NVIDIA lidas pela NVML ou <code>nvidia-smi</code>). Só faz pedidos HTTPS ao PK.</div>
     </div>`;
   }
   function openDetails(id) {
     const s = A.server(id);
     if (!s) return;
-    const [cls, txt] = A.stateOf(s);
-    const m = s.metrics || {};
+    const [cls, txt] = A.stateOf(s), [oc, ot] = opState(s);
+    const dis = s.can_manage ? '' : 'disabled';
     const body = A.modal(s.name, `
       ${pairingHtml(s)}
       <div class="row g-2 mb-3">
-        <div class="col-sm-6"><div class="ai-meta">Estado</div><div><span class="ai-dot ${cls}"></span> ${esc(txt)}</div></div>
+        <div class="col-sm-6"><div class="ai-meta">Estado</div><div><span class="ai-dot ${cls}"></span> ${esc(txt)} <span class="badge bg-${oc}">${ot}</span></div></div>
         ${s.paired ? `<div class="col-sm-6"><div class="ai-meta">Máquina</div><div>${esc(s.agent_user || '')}@${esc(s.hostname || '?')}</div></div>
-        <div class="col-sm-6"><div class="ai-meta">Sistema</div><div>${esc(s.os || '—')}${m.python ? ' · Python ' + esc(m.python) : ''}</div></div>
+        <div class="col-sm-6"><div class="ai-meta">Sistema</div><div>${esc(inv(s).os?.name || s.os || '—')}</div></div>
         <div class="col-sm-6"><div class="ai-meta">Último IP</div><div>${esc(s.last_ip || '—')}</div></div>
         <div class="col-12"><div class="ai-meta">Agente</div><div class="d-flex flex-wrap gap-2 align-items-center">${verBadge(s)}
           <a href="#/updates?server=${s.id}" data-close="1" class="small">versões e histórico →</a></div></div>` : ''}
       </div>
+      ${s.paired ? `<h6 class="d-flex align-items-center">Capacidades ${s.can_manage && (s.runtime?.features || []).includes('inventory') ? `<button class="btn btn-sm btn-link ms-auto" data-act="invrefresh" data-id="${s.id}"><i class="bi bi-arrow-clockwise"></i> Recolher de novo</button>` : ''}</h6>
+      ${capsHtml(s)}
+      <h6 class="mt-3">Disponibilidade <span class="ai-meta fw-normal">— em uso agora (azul) e reservado por trabalhos (roxo)</span></h6>
+      ${s.online ? availHtml(s, true) || '<div class="ai-meta">Sem métricas.</div>' : '<div class="ai-meta">Offline.</div>'}
+      <hr>` : ''}
+      <h6>Manutenção</h6>
+      <form id="aiMaintForm" class="mb-3">
+        <div class="form-check form-switch"><input class="form-check-input" type="checkbox" name="on" id="aiMaintOn" ${s.maintenance ? 'checked' : ''} ${dis}>
+          <label class="form-check-label" for="aiMaintOn">Modo de manutenção</label></div>
+        <div class="form-text mt-0">O servidor não arranca trabalhos novos (o worker recusa sem <code>--force</code>) e não recebe actualizações automáticas; os trabalhos em curso continuam.</div>
+        <div class="d-flex gap-2 mt-1"><input class="form-control form-control-sm" name="note" maxlength="200" placeholder="Motivo (opcional)" value="${esc(s.maintenance_note)}" ${dis}>
+          ${s.can_manage ? '<button class="btn btn-sm btn-outline-warning text-nowrap">Aplicar</button>' : ''}</div>
+      </form>
       <form id="aiEditForm">
         <label class="form-label small mb-0">Nome</label>
-        <input class="form-control mb-2" name="name" value="${esc(s.name)}" maxlength="120" ${s.can_manage ? '' : 'disabled'}>
-        <label class="form-label small mb-0">Notas</label>
-        <textarea class="form-control mb-2" name="notes" rows="4" ${s.can_manage ? '' : 'disabled'}>${esc(s.notes)}</textarea>
+        <input class="form-control mb-2" name="name" value="${esc(s.name)}" maxlength="120" ${dis}>
+        <label class="form-label small mb-0">Descrição</label>
+        <textarea class="form-control mb-2" name="notes" rows="3" ${dis} placeholder="Onde está, para que serve, contactos…">${esc(s.notes)}</textarea>
+        <label class="form-label small mb-0">Tags</label>
+        <input class="form-control mb-2" name="tags" value="${esc((s.tags || []).join(', '))}" maxlength="700" ${dis} placeholder="ex: gpu, laboratório, produção (separadas por vírgulas)">
         <label class="form-label small mb-0">Utilizador Linux do serviço</label>
-        <input class="form-control" name="run_as" value="${esc(s.run_as)}" maxlength="32" ${s.can_manage ? '' : 'disabled'} placeholder="vazio = quem corre o instalador" autocapitalize="off" spellcheck="false">
+        <input class="form-control" name="run_as" value="${esc(s.run_as)}" maxlength="32" ${dis} placeholder="vazio = quem corre o instalador" autocapitalize="off" spellcheck="false">
         <div class="form-text">Só afecta instalações novas (re-emparelhar).</div>
         ${s.can_manage ? '<button class="btn btn-primary btn-sm mt-2">Guardar</button> <span class="small text-success d-none" id="aiSaved">Guardado</span>' : ''}
       </form>
@@ -109,7 +225,7 @@
     f.addEventListener('submit', async ev => {
       ev.preventDefault();
       try {
-        await A.api('update', {id: s.id, name: f.name.value, notes: f.notes.value, run_as: f.run_as.value});
+        await A.api('update', {id: s.id, name: f.name.value, notes: f.notes.value, tags: f.tags.value, run_as: f.run_as.value});
         body.querySelector('#aiSaved').classList.remove('d-none');
         setTimeout(() => body.querySelector('#aiSaved')?.classList.add('d-none'), 2000);
         document.getElementById('aiModalTitle').textContent = f.name.value;
@@ -117,13 +233,23 @@
         if (!s.paired) openDetails(s.id);
       } catch (e) { alert(e.message); }
     });
+    const mf = body.querySelector('#aiMaintForm');
+    mf.addEventListener('submit', async ev => {
+      ev.preventDefault();
+      try {
+        await A.api('server_maintenance', {id: s.id, on: mf.on.checked, note: mf.note.value});
+        await A.refresh(); openDetails(s.id);
+      } catch (e) { alert(e.message); }
+    });
   }
   function openNew() {
     const body = A.modal('Emparelhar servidor', `<form id="aiNewForm">
         <label class="form-label small mb-0">Nome *</label>
         <input class="form-control mb-2" name="name" required maxlength="120" placeholder="ex: GPU do laboratório">
-        <label class="form-label small mb-0">Notas</label>
-        <textarea class="form-control mb-2" name="notes" rows="3" placeholder="Onde está, GPUs, para que serve…"></textarea>
+        <label class="form-label small mb-0">Descrição</label>
+        <textarea class="form-control mb-2" name="notes" rows="3" placeholder="Onde está, para que serve…"></textarea>
+        <label class="form-label small mb-0">Tags</label>
+        <input class="form-control mb-2" name="tags" maxlength="700" placeholder="ex: gpu, laboratório">
         <label class="form-label small mb-0">Utilizador Linux do serviço (opcional)</label>
         <input class="form-control" name="run_as" maxlength="32" pattern="[a-z_][a-z0-9_.\\-]*" placeholder="vazio = quem corre o instalador" autocapitalize="off" spellcheck="false">
         <div class="form-text">Se definires, o instalador cria um serviço de sistema (com <code>sudo</code>) que corre como esse utilizador.</div>
@@ -132,7 +258,7 @@
     f.addEventListener('submit', async ev => {
       ev.preventDefault();
       try {
-        const r = await A.api('create', {name: f.name.value, notes: f.notes.value, run_as: f.run_as.value});
+        const r = await A.api('create', {name: f.name.value, notes: f.notes.value, tags: f.tags.value, run_as: f.run_as.value});
         await A.refresh();
         openDetails(r.server.id);
       } catch (e) { alert(e.message); }
@@ -141,6 +267,8 @@
 
   async function onClick(ev) {
     if (ev.target.closest('[data-close]')) { A.closeModal(); return; }
+    const t = ev.target.closest('[data-tag]');
+    if (t && el && el.contains(t)) { tagSel = tagSel === t.dataset.tag ? '' : t.dataset.tag; onData(A.data); return; }
     const b = ev.target.closest('[data-act]');
     if (!b) return;
     const id = +b.dataset.id;
@@ -148,6 +276,8 @@
       switch (b.dataset.act) {
         case 'new': openNew(); break;
         case 'details': openDetails(id); break;
+        case 'invrefresh':
+          await A.api('inventory_refresh', {id}); await A.refresh(); openDetails(id); break;
         case 'repair':
           if (!confirm('Gerar um novo instalador? Se o servidor já estiver ligado, o token actual deixa de funcionar.')) return;
           await A.api('repair', {id}); await A.refresh(); openDetails(id); break;

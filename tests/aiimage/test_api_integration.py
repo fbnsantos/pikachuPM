@@ -322,6 +322,53 @@ try:
     if FAILS:
         print(open(logp).read()[-2000:])
 
+    # tags, descrição, manutenção
+    ok(call(admin, "update", {"id": s1["id"], "tags": "gpu, Lab, GPU", "notes": "sala 1"})[0] == 200 and srv_of(admin, s1["id"])["tags"] == ["gpu", "Lab"],
+       "tags normalizadas (sem repetidas)")
+    ok(call(admin, "update", {"id": s1["id"], "tags": "<b>x</b>"})[0] == 400, "tag inválida → 400")
+    ok(call(ana, "server_maintenance", {"id": s1["id"], "on": True})[0] == 403, "não-dono não põe em manutenção")
+    call(admin, "server_maintenance", {"id": s1["id"], "on": True, "note": "troca <de> disco"})
+    sv = srv_of(admin, s1["id"])
+    ok(sv["maintenance"] and sv["maintenance_note"] == "troca de disco" and sv["maintenance_since"] and sv["target_why"] == "servidor em manutenção",
+       "modo de manutenção: sem actualizações automáticas")
+    beatD = dict(beat, version=V, features=["packages", "plugins", "delta", "inventory", "maintenance", "reserve"],
+                 release={"current": V, "current_sha": MSHA})
+    r = ag(TOK, "agent_poll", beatD)[1]
+    ok(r.get("maintenance") == {"on": True, "note": "troca de disco"} and "packages" not in r and "release" not in r,
+       "manutenção chega ao agente; sem ofertas de release/pacotes")
+    call(admin, "server_maintenance", {"id": s1["id"], "on": False})
+    ok(not srv_of(admin, s1["id"])["maintenance"] and ag(TOK, "agent_poll", beatD)[1]["maintenance"]["on"] is False, "fim da manutenção")
+    h = [e["type"] for e in call(admin, "history", params={"id": s1["id"]})[1]["history"]]
+    ok("maintenance" in h and "maint_off" in h, "manutenção no histórico")
+
+    # heartbeat delta + inventário
+    INV = {"schema": 1, "cpu": {"model": "EPYC <script>", "logical": 64}, "memory": {"total": 270e9},
+           "gpu": {"count": 1, "devices": [{"index": 0, "name": "RTX 4090", "vram_mb": 24564}]}, "x": {"<bad>": 1}}
+    dg = {k: hashlib.sha256(k.encode()).hexdigest() for k in ("packages", "plugins", "storage", "models", "install")}
+    dg["inventory"] = "f" * 64
+    pl = [{"id": "imgtools.image_stats", "version": "1.0.1", "kind": "infer", "description": "x"}]
+    r = ag(TOK, "agent_poll", dict(beatD, digests=dg, inventory=INV, plugins=pl, packages={}, storage={}, models={}, install={}))[1]
+    ok(r.get("delta") is True and not r.get("resend"), "delta: PK guarda as partes completas e os digests")
+    sv = srv_of(admin, s1["id"])
+    ok(sv["inventory"]["cpu"]["model"] == "EPYC script" and sv["inventory"]["gpu"]["devices"][0]["vram_mb"] == 24564
+       and "<bad>" not in json.dumps(sv["inventory"]) and sv["inventory_at"], "inventário guardado e normalizado")
+    r = ag(TOK, "agent_poll", dict(beatD, digests=dg))[1]
+    ok(not r.get("resend") and [p["id"] for p in srv_of(admin, s1["id"])["runtime"]["plugins"]] == ["imgtools.image_stats"],
+       "heartbeat só com digests: nada a reenviar e o runtime mantém as partes lentas")
+    r = ag(TOK, "agent_poll", dict(beatD, digests=dict(dg, inventory="e" * 64, plugins="d" * 64)))[1]
+    ok(sorted(r.get("resend") or []) == ["inventory", "plugins"], "digest diferente → resend dessas partes")
+    ok(srv_of(admin, s1["id"])["inventory"]["cpu"]["logical"] == 64, "inventário anterior mantém-se até chegar o novo")
+    ok("delta" not in ag(TOK, "agent_poll", beat)[1], "agente sem 'delta' (2.1) recebe o protocolo antigo")
+    call(admin, "inventory_refresh", {"id": s1["id"]})
+    ok(srv_of(admin, s1["id"])["inventory_pending"] and ag(TOK, "agent_poll", dict(beatD, digests=dg))[1].get("inventory_refresh") is True,
+       "Recolher de novo → inventory_refresh (uma vez)")
+    ok("inventory_refresh" not in ag(TOK, "agent_poll", dict(beatD, digests=dg))[1], "inventory_refresh não se repete")
+    r = ag(TOK, "agent_poll", dict(beatD, digests=dg, busy={"busy": True, "jobs": 1, "gpu_procs": 1, "per_gpu": {"0": {"procs": 1, "mem": 9000}},
+                                                         "reserved": {"gpus": [0, "x", 99], "cpus": 4, "mem_mb": 8192, "jobs": 1}}))
+    b = srv_of(admin, s1["id"])["runtime"]["busy"]
+    ok(b["reserved"] == {"gpus": [0], "cpus": 4, "mem_mb": 8192, "jobs": 1} and b["per_gpu"] == {"0": {"procs": 1, "mem": 9000}},
+       "recursos reservados e por GPU normalizados")
+
     call(admin, "revoke", {"id": s1["id"]})
     ok(ag(TOK, "agent_poll", beat)[0] == 401, "token revogado → 401")
     call(admin, "release_retire", {"id": RID})

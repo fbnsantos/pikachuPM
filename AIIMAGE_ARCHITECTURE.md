@@ -1,6 +1,6 @@
 # AI Image — arquitectura actual
 
-Estado em 2026-12-16 (agente 2.1.0 modular, esquema `AI_SCHEMA = '4'`). Funcionalidades e planos: [AIIMAGE_ROADMAP.md](AIIMAGE_ROADMAP.md).
+Estado em 2026-12-16 (agente 2.2.0 modular, esquema `AI_SCHEMA = '5'`). Funcionalidades e planos: [AIIMAGE_ROADMAP.md](AIIMAGE_ROADMAP.md).
 
 ## 1. Componentes
 
@@ -37,9 +37,11 @@ Entram nas releases (`ai_agent_files()`): `pk_aiimage_agent.py`, `pk_aiimage_wor
 | `pk_aiimage_agent.py` (bootstrap, ~590 linhas, só stdlib) | Caminhos, `agent.json`/`state.json` (com `flock`), emparelhamento (`pair`), HTTP mínimo, supervisor (arranque do filho, saúde, rollback), `adopt_self`, módulos embebidos (`BUNDLE`), carregamento dos módulos, CLI | supervisor (`--run`) e todos |
 | `pkagent_comm.py` | Heartbeat `agent_poll`, monta o corpo a partir dos outros módulos e despacha a resposta | filho (`--agent`) |
 | `pkagent_updates.py` | Ed25519 (RFC 8032), `verify_signed` (releases e pacotes), requisitos, download+sha256+compile, instalação atómica, `confirm_health`, adiamento/urgente | filho |
-| `pkagent_monitor.py` | Métricas (CPU por `/proc/stat`, load, memória, disco, `nvidia-smi`) | filho |
+| `pkagent_monitor.py` | Métricas por heartbeat (CPU por `/proc/stat`, load, memória, disco, GPUs via `pkagent_gpu`) | filho |
+| `pkagent_gpu.py` | GPUs NVIDIA: NVML por `ctypes` (sem processos) e `nvidia-smi` como alternativa: inventário, métricas, processos | filho / inventário |
+| `pkagent_inventory.py` | Inventário (CPU, RAM, armazenamento, SO, GPUs/VRAM/driver/CUDA, Docker/Podman, NVIDIA Container Toolkit, Apptainer, Python, venv/conda, frameworks), em cache 1 h | filho |
 | `pkagent_install.py` | systemd (utilizador/sistema), `--install/--uninstall/--status`, `KillMode=process`, correcção de serviços de utilizador antigos | CLI e filho |
-| `pkagent_tasks.py` | Trabalhos em processos próprios (duplo fork + `setsid` + processo monitor), estado em `jobs/`, ocupação, limpeza | worker / plugins |
+| `pkagent_tasks.py` | Trabalhos em processos próprios (duplo fork + `setsid` + processo monitor), estado em `jobs/`, reservas de recursos, recusa em manutenção, ocupação, limpeza | worker / plugins |
 | `pkagent_storage.py` | `data/{datasets,models,results,cache}`, ocupação (máx. 1 varrimento / 10 min, ≤ 200 000 ficheiros), limpeza de registos antigos | filho / worker |
 | `pkagent_models.py` | Registo local de modelos versionados (`data/models/<nome>/<versão>/model.json`) | worker / plugins |
 | `pkagent_packages.py` | Pacotes assinados do PK: validação, instalação atómica, activação, desactivação, `index.json` | filho |
@@ -57,7 +59,7 @@ Criado/migrado pela própria API quando `aiimg_settings.schema` ≠ `AI_SCHEMA` 
 
 | Tabela | Conteúdo |
 |---|---|
-| `aiimg_servers` | id, owner_id, name, notes, run_as, pair_code/pair_expires (uso único, 24 h), `token_hash` (sha256 do `pka_…`), hostname/os_info/agent_user/agent_version, `proto` (1 = agente 1.0, 2 = 2.x), `release_version`, `release_sha` (sha256 do manifesto em uso; NULL = sem assinatura), `metrics_json`, `runtime_json` (normalizados), `updates_paused`, `failed_version`, `clear_failed`, `clear_pkg_failed`, last_ip/last_seen/paired_at. Colunas antigas sem uso: `agent_sha`, `update_fail_sha`, `update_msg` |
+| `aiimg_servers` | id, owner_id, name, notes (descrição), `tags` (JSON, ≤ 20), `maintenance`/`maintenance_note`/`maintenance_since`, `inventory_json`/`inventory_sha`/`inventory_at`/`inventory_refresh`, `digests_json` (partes lentas que o PK tem), run_as, pair_code/pair_expires (uso único, 24 h), `token_hash` (sha256 do `pka_…`), hostname/os_info/agent_user/agent_version, `proto` (1 = agente 1.0, 2 = 2.x), `release_version`, `release_sha` (sha256 do manifesto em uso; NULL = sem assinatura), `metrics_json`, `runtime_json` (normalizados), `updates_paused`, `failed_version`, `clear_failed`, `clear_pkg_failed`, last_ip/last_seen/paired_at. Colunas antigas sem uso: `agent_sha`, `update_fail_sha`, `update_msg` |
 | `aiimg_releases` | version (única), `manifest` (texto exacto assinado), `manifest_sha`, `signature` (base64 Ed25519), status `draft/testing/approved/retired`, urgent, notes, `canary_server_id`, `test_ok`, `test_result`, `checks_json` (verificações obrigatórias), created_by/at, approved_by/at |
 | `aiimg_release_files` | (release_id, name) → sha256, content (MEDIUMBLOB, imutável) |
 | `aiimg_history` | server_id, `eid` (id do evento; único por servidor), at, type, version, from_version, detail. Máx. 500 por servidor (limpeza ocasional) |
@@ -149,6 +151,13 @@ assets/aiimage/packages/<nome>/package.json + ficheiros ──package_create─�
 
 **Plugins.** `fn(params: dict, ctx) -> dict`, sempre num trabalho próprio: `pk_aiimage_worker.py plugin <pacote>.<id> --params JSON` → `pkagent_tasks.launch([python, pkagent_plugins.py, exec, <job>])`. O processo do plugin acrescenta a pasta do pacote ao `sys.path` e chama a função; `ctx` = `job_id`, `workdir` (`data/results/<job>/`), `data_dir`, `log(msg)` (vai para `jobs/<job>.log`), `progress(pct, msg)` (no máx. 1 escrita / 2 s em `jobs/<job>.json`), `model_path(nome, versão)`. Resultado em `jobs/<job>.result.json`. O trabalho guarda `package_dir`, por isso continua a funcionar se o pacote for actualizado ou desactivado entretanto.
 
+### 4.8 Inventário, recursos e heartbeat pequeno (agente 2.2+)
+- **Inventário** (`pkagent_inventory.collect`): recolhido no arranque do agente, de hora a hora e quando o PK pede (`inventory_refresh`, botão "Recolher de novo"). Comandos externos (`docker info`, `nvcc`, `ldconfig -p`, `nvidia-ctk`…) só correm aí, com tempo limite de 5–8 s, nunca no heartbeat. Frameworks (torch, tensorflow, onnxruntime, …) são detectadas com `importlib.util.find_spec`, sem as importar.
+- **GPUs**: `pkagent_gpu.Gpu` usa a NVML (`libnvidia-ml.so.1` por `ctypes`, também a do WSL) — nome, UUID, VRAM, capacidade de computação, limite de potência, driver, versão CUDA máxima do driver, utilização, temperatura, potência, processos (`…GetComputeRunningProcesses_v2`, ou v1). Sem NVML usa `nvidia-smi` (um processo por chamada). Compatibilidade CUDA: versão máxima do driver vs toolkit (`nvcc`), `libcudart`/`libcudnn` (`ldconfig`), avisos quando o toolkit é mais recente que o driver.
+- **Recursos** — três níveis: *físicos* (inventário: núcleos, RAM, VRAM por GPU, discos); *disponíveis* (métricas a cada heartbeat: CPU %, RAM disponível, VRAM livre e utilização por GPU, disco livre, processos por GPU em `busy.per_gpu`); *reservados por tarefas* (`busy.reserved` = soma das reservas declaradas pelos trabalhos em curso: `pk_aiimage_worker.py run|plugin --gpus 0,1 --cpus 8 --mem 32G --vram 20G`). As reservas são contabilidade (não são limites do kernel); `--gpus` define `CUDA_VISIBLE_DEVICES`; o worker avisa se a GPU já está reservada por outro trabalho.
+- **Heartbeat delta**: as partes que mudam pouco (`packages`, `plugins`, `storage`, `models`, `install`, `inventory`) vão como `digests: {parte: sha256}` e completas só quando o digest muda. O PK guarda os digests (`digests_json`, `inventory_sha`) e responde `delta: true`; se não tiver o digest anunciado (BD restaurada, gravação falhada) responde `resend: [partes]`. Um PK antigo (sem `delta`) recebe tudo, como na 2.1; um agente 2.1 (sem a feature) continua a funcionar como antes. No teste: heartbeat ≈ 1,5 KB contra ≈ 3,7 KB com as partes lentas e o inventário (mais em servidores com muitas GPUs, discos e ambientes); essas partes só vão quando mudam.
+- **Manutenção** (`server_maintenance`): `maintenance: {on, note}` em cada resposta a agentes com a feature; o agente guarda-o no `state.json`; o worker recusa trabalhos novos (excepto `--force`, que fica registado no trabalho como `forced`); o PK não oferece releases nem pacotes; os trabalhos em curso continuam. Eventos do PK `maintenance` / `maint_off`.
+
 ### 4.7 Execução independente
 Os trabalhos (comandos, treino, plugins) nunca são filhos do agente: `launch()` faz duplo fork + `setsid`; um processo monitor pequeno espera pelo comando e regista o estado final. O serviço usa `KillMode=process`: `systemctl restart/stop` só termina o supervisor (que termina o filho do agente); os trabalhos continuam. O filho do agente termina se o supervisor morrer (não fica órfão a duplicar heartbeats). Serviços de utilizador antigos são corrigidos no arranque (`check_unit`); os de sistema aparecem em Installations como "trabalhos param com o serviço" até serem reinstalados.
 
@@ -189,9 +198,20 @@ Todos os pedidos do agente: `POST <api>?action=<acção>`, corpo JSON, `User-Age
               "areas": {"datasets": {"bytes": 0, "files": 0, "complete": true}, "models": {…}, "results": {…}, "cache": {…}},
               "scanned_at": 1765880100},
   "models": {"count": 1, "items": [{"name": "yolo", "version": "1", "framework": "onnx", "size": 12345, "created": 1765880100}]},
-  "install": {"mode": "user|system|none", "kill_mode": "process|control-group|null", "systemd": true}
+  "install": {"mode": "user|system|none", "kill_mode": "process|control-group|null", "systemd": true},
+
+  "features": ["packages", "plugins", "delta", "inventory", "maintenance", "reserve"],   // ── a partir da 2.2 ──
+  "digests": {"packages": "<sha256>", "plugins": "…", "storage": "…", "models": "…", "install": "…", "inventory": "…"},
+  "inventory": {"schema": 1, "cpu": {…}, "memory": {…}, "storage": {"filesystems": […]}, "os": {…},
+                "gpu": {"source": "nvml|nvidia-smi|null", "count": 2, "driver": "550.54.14", "devices": [{"index": 0, "name": "…", "uuid": "…",
+                        "vram_mb": 24564, "compute_cap": "8.9", "power_limit_w": 450}]},
+                "cuda": {"driver_max": "12.4", "toolkit": "12.6", "runtime_libs": ["12"], "cudnn": ["9"], "usable": true, "notes": […]},
+                "containers": {"docker": {"version", "daemon", "runtimes", "gpu"}, "podman"?, "nvidia_toolkit": {"ctk", "cli", "runtime", "cdi"}, "apptainer"?},
+                "python": {"agent": {"version", "pip", "venv", "frameworks"}, "interpreters": ["3.10"], "conda": "24.7.1", "envs": [{"type", "name", "python"}]}},
+  "maintenance": false
 }
 ```
+Na 2.2 `busy` traz também `per_gpu: {"0": {"procs", "mem"}}` e `reserved: {gpus, cpus, mem_mb, vram_mb, jobs}`; `jobs[].reserve`; `metrics.gpus[].power_w`. Com `delta`, as partes lentas (e o `inventory`) só aparecem quando o digest muda.
 Os trabalhos (`jobs[]`) da 2.1 trazem também `kind: "plugin"|…`, `plugin` (id) e `progress {pct, msg}`.
 Unidades: memória/disco em bytes, `mem_used`/`mem_total` das GPUs em MiB, `temp` em °C, tempos em segundos Unix. `status_only: 1` (`--status`) não altera o estado no PK nem recebe ofertas.
 
@@ -204,7 +224,8 @@ Resposta:
  "release": {"version": "2.0.2", "manifest": "<texto JSON assinado>", "signature": "<base64 64 bytes>", "urgent": false}}
 ```
 `clear_failed` e `release` são opcionais. O agente remove do `state.json` os eventos em `ack_events`.
-Para agentes com a feature `packages` (sem pausas): `"packages_wanted": ["imgtools"]`, `"packages": [{"name": "imgtools", "version": "1.0.0", "manifest": "<texto assinado>", "signature": "<base64>"}]` e, opcional, `"clear_pkg_failed": true`.
+Agentes 2.2: `"delta": true`, `"resend": ["inventory"]` (opcional), `"maintenance": {"on": false, "note": ""}`, `"inventory_refresh": true` (opcional).
+Para agentes com a feature `packages` (sem pausas nem manutenção): `"packages_wanted": ["imgtools"]`, `"packages": [{"name": "imgtools", "version": "1.0.0", "manifest": "<texto assinado>", "signature": "<base64>"}]` e, opcional, `"clear_pkg_failed": true`.
 
 ### `agent_poll` — agente 1.0 (sem `proto`)
 Pedido: `{"hostname", "os", "user", "version": "1.0", "template_sha", "metrics", "update_error"?}`
@@ -253,7 +274,7 @@ Gerado por `ai_build_manifest()`. `requires` vem das constantes `REQUIRES_PYTHON
 | `~/.local/share/pk-aiimage/packages/<nome>/<versão>/`, `…/<nome>/current`, `packages/index.json` | pacotes instalados, versão activa, estado (`version`, `sha`, `previous`, `active`, `failed{v: motivo}`) |
 | `~/.local/share/pk-aiimage/data/{datasets,models,results,cache}/` | dados; `models/<nome>/<versão>/model.json`; `results/<job>/` (saída dos plugins) |
 | `~/.local/share/pk-aiimage/current` | symlink → `releases/<actual>` (caminho estável do worker) |
-| `~/.local/share/pk-aiimage/jobs/<id>.json` / `.log` / `.params.json` / `.result.json` | `{id, name, kind, cmd, cwd, status: starting|running|done|failed, pid, monitor_pid, started, ended, exit_code, worker, plugin?, package?, package_version?, package_dir?, progress?}` |
+| `~/.local/share/pk-aiimage/jobs/<id>.json` / `.log` / `.params.json` / `.result.json` | `{id, name, kind, cmd, cwd, status: starting|running|done|failed, pid, monitor_pid, started, ended, exit_code, worker, reserve{gpus,cpus,mem_mb,vram_mb}, forced, plugin?, package?, package_version?, package_dir?, progress?}` |
 | `~/.config/systemd/user/` ou `/etc/systemd/system/pk-aiimage-agent.service` | serviço (`Restart=always`, `RestartPreventExitStatus=3`, `KillMode=process`) |
 
 Variáveis para testes: `PK_AIIMAGE_CONFIG_DIR`, `PK_AIIMAGE_INSTALL_DIR`.
@@ -267,6 +288,9 @@ Variáveis para testes: `PK_AIIMAGE_CONFIG_DIR`, `PK_AIIMAGE_INSTALL_DIR`.
 - Como adicionar módulos: `CLAUDE.md` (secção AI Image).
 
 Compatibilidade verificada: a navegação antiga (página única) foi substituída; não restam listeners globais além do de copiar (`[data-copy]`, limitado a `#aiimg`/`#aiModal`) e um único timer de polling, que pára quando o PK troca de separador (o elemento sai do DOM). As ligações entre módulos usam `#/…` (sem recarregar o PK).
+
+### 7.0a Servers
+Cartões com estado operacional (disponível / ocupado / manutenção / offline), descrição, tags (clicáveis para filtrar), resumo das capacidades (núcleos, RAM, GPUs×VRAM, CUDA, Docker+GPU) e barras de disponibilidade (uso actual a azul, reservado a roxo); procura por nome/GPU/SO/tag. Detalhe: capacidades completas (CPU, RAM, SO, driver NVIDIA e fonte NVML/nvidia-smi, CUDA e avisos, Docker, NVIDIA Container Toolkit, Python, ambientes, frameworks, tabela de GPUs, sistemas de ficheiros), disponibilidade por GPU (processos, reserva), "Recolher de novo", modo de manutenção com motivo, nome/descrição/tags/utilizador do serviço.
 
 ### 7.0 Agent Updates
 Releases (versão, estado, **verificações** ✓ n/n com o detalhe de cada uma ao passar o rato, teste no canário, notas, acções Testar em…/Aprovar/Retirar), Pacotes (idem) e Servidores: **Instalada** (`release_version`, "sem assinatura" se veio do instalador), **Disponível** (alvo deste servidor; se não houver, a última aprovada com o motivo: suspenso, falhou, incompatível…), **Estado** (actualizado / a actualizar / a verificar / adiada (ocupado) / falhou / suspenso + pacotes), **Última actualização / erro** (`last_ok` / `last_error` de `ai_last_events`: último `healthy|installed|adopted|pkginstalled` e último `failed|rollback|pkgfailed|crash`, a vermelho se for mais recente que o sucesso), Histórico completo, Tentar de novo, Repetir pacotes, Suspender/Retomar.
@@ -307,6 +331,7 @@ Custo: leitura de 3–4 ficheiros pequenos de `/proc` + um JSON de ≤ ~7 KB (< 
 5. **HTTP sem TLS** é aceite (com aviso); não há fixação do certificado do PK.
 6. **Escala**: `list` (a cada 20 s por browser aberto) faz ~3 consultas por servidor (`ai_target`) e lê todas as releases; adequado para dezenas de servidores, não centenas.
 7. **systemd**: com `KillMode=process` (2.1) os trabalhos sobrevivem a `systemctl restart/stop`, mas ficam no cgroup do serviço (limites de memória/CPU do serviço aplicam-se-lhes). Se forem precisos limites próprios, usar `systemd-run --user --scope` no `pkagent_tasks.launch`.
+8a. **NVML sem teste automático**: o caminho `ctypes` só corre com driver NVIDIA real; os testes cobrem o `nvidia-smi`. Qualquer função da NVML que falhe é ignorada (campo vazio) e, sem NVML, usa-se o `nvidia-smi`.
 8. **Pacotes**: não têm canário nem rollback automático (um plugin partido só falha os seus trabalhos; retira-se a versão no PK). Correm com o utilizador do agente: um pacote aprovado é código executado nos servidores — a mesma confiança que uma release.
 9. **Serviços de sistema antigos** (`/etc/systemd/system`, instalados com a 2.0) mantêm `KillMode=control-group` até serem reinstalados com sudo: aí parar o serviço termina os trabalhos lançados a partir dele.
 10. **Manutenção**: o código de emparelhamento está repetido em `api/shell.php`, `api/broker.php` e `api/aiimage.php`; colunas antigas (`agent_sha`, `update_fail_sha`, `update_msg`) ficam por compatibilidade.
@@ -316,7 +341,7 @@ Custo: leitura de 3–4 ficheiros pequenos de `/proc` + um JSON de ≤ ~7 KB (< 
 
 | Teste | O que usa | Corre sem MySQL |
 |---|---|---|
-| `tests/aiimage/test_agent_e2e.py` | processos reais: 1.0 → 2.1 e 2.0.0 → 2.1, actualizações/rollback, pacotes, plugin, reconstrução pelo supervisor estável; PK simulado com o contrato de §5; manifestos, módulos embebidos e assinaturas do PHP real (`sign_helper.php`) | sim (≈ 5 min) |
+| `tests/aiimage/test_agent_e2e.py` | processos reais (com um `nvidia-smi` falso para o inventário de GPU; a NVML não é testada sem GPU): 1.0 → 2.1 e 2.0.0 → 2.1, actualizações/rollback, pacotes, plugin, reconstrução pelo supervisor estável; PK simulado com o contrato de §5; manifestos, módulos embebidos e assinaturas do PHP real (`sign_helper.php`) | sim (≈ 5 min) |
 | `tests/aiimage/test_api_integration.py` | `api/aiimage.php` real servido por `php -S` com uma BD de teste MySQL/MariaDB (releases, pacotes, normalização, permissões, canal 1.0) + agente real instalado pelo instalador da API, que recebe a release e um pacote | não — precisa de `PK_TEST_DB_*`, `pdo_mysql`, `sodium` |
 | `tests/aiimage/test_release_checks.php` | `ai_release_checks`/`ai_package_checks`/`ai_stored_problem`/`ai_compat_problem` com cópias dos ficheiros reais: aceita os actuais e recusa ficheiros em edição, cortados, com conflitos, sem placeholders, com erro de sintaxe/import/selftest, adulterados na BD | sim |
 | `tests/aiimage/test_pk_stats.php` | `ai_pk_stats()` com um `/proc` simulado (médias, rede, cache, reinício) e com o `/proc` real | sim |

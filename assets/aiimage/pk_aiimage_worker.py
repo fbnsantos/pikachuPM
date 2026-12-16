@@ -8,7 +8,9 @@ actualizar ou reiniciar o agente não o interrompe. O registo fica em ~/.local/s
 e o agente reporta-o ao PK; enquanto houver trabalhos (ou processos na GPU) as actualizações normais esperam.
 
 Uso (caminho estável: ~/.local/share/pk-aiimage/current/pk_aiimage_worker.py):
-  pk_aiimage_worker.py run --name treino [--kind train|infer|other] [--cwd DIR] -- python train.py --epochs 10
+  pk_aiimage_worker.py run --name treino [--kind train|infer|other] [--cwd DIR] [--gpus 0,1] [--cpus 8] [--mem 32G] [--vram 20G] [--force] -- python train.py
+      --gpus/--cpus/--mem/--vram: recursos reservados (aparecem no PK; --gpus limita CUDA_VISIBLE_DEVICES)
+      --force: arrancar mesmo com o servidor em modo de manutenção
   pk_aiimage_worker.py list | logs ID [-f] | stop ID | result ID
   pk_aiimage_worker.py plugins
   pk_aiimage_worker.py plugin imgtools.image_stats --params '{"path": "/dados/imagens"}'   (ou --params @ficheiro.json)
@@ -29,16 +31,41 @@ import pkagent_tasks                # noqa: E402
 VERSION = boot.VERSION
 
 
+def mb(v):
+    """'32G', '512M', '1.5T' ou MB → MB."""
+    if v in (None, ""):
+        return None
+    m = {"k": 1.0 / 1024, "m": 1, "g": 1024, "t": 1048576}
+    s = str(v).strip().lower().rstrip("b").rstrip("i")
+    return int(float(s[:-1]) * m[s[-1]]) if s and s[-1] in m else int(float(s))
+
+
+def reserve_of(a):
+    try:
+        return pkagent_tasks.norm_reserve({"gpus": a.gpus, "cpus": a.cpus, "mem_mb": mb(a.mem), "vram_mb": mb(a.vram)})
+    except ValueError as e:
+        sys.exit("Reserva inválida: %s" % e)
+
+
 def cmd_run(a):
     if not a.cmd:
         sys.exit("Falta o comando: … run --name X -- comando args")
     cmd = a.cmd[1:] if a.cmd[0] == "--" else a.cmd
-    jid = pkagent_tasks.launch(cmd, a.name, a.kind, a.cwd, foreground=a.foreground)
+    res = reserve_of(a)
+    for w in pkagent_tasks.conflicts(res):
+        print("aviso:", w, file=sys.stderr)
+    try:
+        jid = pkagent_tasks.launch(cmd, a.name, a.kind, a.cwd, foreground=a.foreground, reserve=res, force=a.force)
+    except pkagent_tasks.Maintenance as e:
+        sys.exit(str(e))
     if not a.foreground:
         print(jid)
 
 
 def cmd_list(_a):
+    mt = pkagent_tasks.maintenance()
+    if mt.get("on"):
+        print("** servidor em modo de manutenção%s **" % (": " + mt["note"] if mt.get("note") else ""))
     for j in pkagent_tasks.all_jobs():
         prog = j.get("progress") or {}
         print("%-26s %-8s %-6s %-22s %s%s" % (j["id"], j["status"], j.get("kind") or "", j["name"][:22],
@@ -95,9 +122,11 @@ def cmd_plugin(a):
         except (OSError, ValueError) as e:
             sys.exit("--params inválido: %s" % e)
     try:
-        jid = pkagent_plugins.run(a.id, params, a.name, a.foreground)
+        jid = pkagent_plugins.run(a.id, params, a.name, a.foreground, reserve=reserve_of(a), force=a.force)
     except KeyError as e:
         sys.exit(str(e).strip("'\""))
+    except pkagent_tasks.Maintenance as e:
+        sys.exit(str(e))
     if not a.foreground:
         print(jid)
 
@@ -115,6 +144,14 @@ def cmd_models(a):
                                               sum(f["size"] for f in m["files"]) / 1048576.0))
 
 
+def res_args(p):
+    p.add_argument("--gpus", help="GPUs reservadas, ex: 0,1")
+    p.add_argument("--cpus", type=float, help="CPUs reservadas")
+    p.add_argument("--mem", help="RAM reservada, ex: 32G")
+    p.add_argument("--vram", help="VRAM reservada (total), ex: 20G")
+    p.add_argument("--force", action="store_true", help="arrancar mesmo em modo de manutenção")
+
+
 def main():
     ap = argparse.ArgumentParser(description="PK AI image worker v" + VERSION)
     sub = ap.add_subparsers(dest="op")
@@ -123,6 +160,8 @@ def main():
     r.add_argument("--kind", choices=["train", "infer", "other"], default="other")
     r.add_argument("--cwd")
     r.add_argument("--foreground", action="store_true", help="não se desliga do terminal")
+    for p in (r,):
+        res_args(p)
     r.add_argument("cmd", nargs=argparse.REMAINDER)
     sub.add_parser("list")
     lg = sub.add_parser("logs")
@@ -136,6 +175,7 @@ def main():
     pl.add_argument("--params", help="JSON ou @ficheiro.json")
     pl.add_argument("--name")
     pl.add_argument("--foreground", action="store_true")
+    res_args(pl)
     mo = sub.add_parser("models")
     ms = mo.add_subparsers(dest="mop")
     ms.add_parser("list")

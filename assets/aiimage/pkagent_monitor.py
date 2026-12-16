@@ -1,12 +1,12 @@
 # -*- coding: utf-8 -*-
 """Monitorização barata do servidor: /proc (CPU por diferença de /proc/stat, load, memória), disco e
-GPUs NVIDIA (nvidia-smi, só se existir). Sem dependências externas."""
+GPUs NVIDIA (pkagent_gpu: NVML, ou nvidia-smi se não houver NVML). Sem dependências externas."""
 import os
 import platform
 import shutil
-import subprocess
 
 import pk_aiimage_agent as boot
+import pkagent_gpu
 
 
 def _num(x):
@@ -19,7 +19,7 @@ def _num(x):
 class Metrics:
     def __init__(self):
         self.prev = None
-        self.has_nvsmi = shutil.which("nvidia-smi") is not None
+        self.gpu = pkagent_gpu.Gpu()   # NVML se existir (sem processos por heartbeat), senão nvidia-smi
 
     def cpu_pct(self):
         try:
@@ -53,27 +53,11 @@ class Metrics:
         except OSError:
             return None
 
-    def _nvsmi(self, query, kind="gpu"):
-        if not self.has_nvsmi:
-            return None
-        try:
-            r = subprocess.run(["nvidia-smi", "--query-%s=%s" % (kind, query), "--format=csv,noheader,nounits"],
-                               stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, universal_newlines=True, timeout=10)
-        except (OSError, subprocess.SubprocessError):
-            return None
-        return [[x.strip() for x in line.split(",")] for line in r.stdout.strip().splitlines() if line.strip()]
-
     def gpus(self):
-        rows = self._nvsmi("name,utilization.gpu,memory.used,memory.total,temperature.gpu")
-        if rows is None:
-            return None
-        return [{"name": p[0][:80], "util": _num(p[1]), "mem_used": _num(p[2]), "mem_total": _num(p[3]), "temp": _num(p[4])}
-                for p in rows if len(p) >= 5]
+        return self.gpu.dynamic()
 
     def gpu_procs(self):
-        rows = self._nvsmi("pid,process_name,used_memory", "compute-apps")
-        return [{"pid": int(p[0]) if p[0].isdigit() else None, "name": os.path.basename(p[1])[:60], "mem": _num(p[2])}
-                for p in (rows or []) if len(p) >= 3]
+        return self.gpu.procs()
 
     def collect(self):
         try:

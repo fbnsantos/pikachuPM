@@ -498,7 +498,7 @@ try {
 
 // ── Schema ───────────────────────────────────────────────────────
 // Só corre quando AI_SCHEMA muda (sobe-o ao alterar tabelas/colunas abaixo); o normal é uma consulta por pedido.
-const AI_SCHEMA = '4';
+const AI_SCHEMA = '5';
 $aiSchemaOk = false;
 try { $aiSchemaOk = $pdo->query("SELECT v FROM aiimg_settings WHERE k='schema'")->fetchColumn() === AI_SCHEMA; } catch (PDOException $e) {}
 if (!$aiSchemaOk) {
@@ -535,6 +535,15 @@ foreach ([
     'failed_version'  => "VARCHAR(32) NULL",          // não oferecer esta versão (falhou neste servidor)
     'clear_failed'    => "VARCHAR(32) NULL",          // "Tentar de novo": diz ao agente para esquecer a falha
     'clear_pkg_failed'=> "TINYINT(1) NOT NULL DEFAULT 0",   // idem para pacotes
+    'tags'            => "VARCHAR(700) NULL",         // JSON ["gpu", "lab"]
+    'maintenance'     => "TINYINT(1) NOT NULL DEFAULT 0",   // modo de manutenção: sem trabalhos novos nem actualizações automáticas
+    'maintenance_note'=> "VARCHAR(200) NULL",
+    'maintenance_since'=> "DATETIME NULL",
+    'inventory_json'  => "MEDIUMTEXT NULL",           // inventário completo (normalizado), só reenviado quando muda
+    'inventory_sha'   => "CHAR(64) NULL",             // digest calculado pelo agente
+    'inventory_at'    => "DATETIME NULL",
+    'inventory_refresh'=> "TINYINT(1) NOT NULL DEFAULT 0",  // pedir ao agente que recolha de novo
+    'digests_json'    => "TEXT NULL",                 // digests das partes lentas do runtime que o PK tem
 ] as $col => $def) {
     $st = $pdo->prepare("SELECT 1 FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='aiimg_servers' AND COLUMN_NAME=?");
     $st->execute([$col]);
@@ -660,6 +669,7 @@ function ai_releases(PDO $pdo, ?array $status = null): array {
 function ai_target(PDO $pdo, array $s): array {
     if (ai_setting($pdo, 'updates_paused') === '1') return [null, 'actualizações suspensas (global)'];
     if ((int)$s['updates_paused']) return [null, 'actualizações suspensas neste servidor'];
+    if ((int)($s['maintenance'] ?? 0)) return [null, 'servidor em manutenção'];
     $st = $pdo->prepare("SELECT * FROM aiimg_releases WHERE status='testing' AND canary_server_id=? LIMIT 1");
     $st->execute([$s['id']]);
     $r = $st->fetch();
@@ -714,6 +724,19 @@ function ai_pkg_targets(PDO $pdo): array {
     ksort($out);
     return $out;
 }
+function ai_tags($t): ?string {   // "gpu, lab" ou ["gpu","lab"] → JSON (máx. 20, 30 caracteres cada)
+    if ($t === null) return null;
+    $list = is_array($t) ? $t : preg_split('/[,;]+/', (string)$t);
+    $out = [];
+    foreach ($list as $x) {
+        $x = trim(preg_replace('/\s+/u', ' ', (string)$x));
+        if ($x === '') continue;
+        if (!preg_match('/^[\p{L}\p{N} _.:\/+#-]{1,30}$/u', $x)) ai_err(400, "Tag inválida: $x (letras, números, espaço e _ . : / + # -; máx. 30)");
+        $out[mb_strtolower($x)] = $x;
+    }
+    if (count($out) > 20) ai_err(400, 'No máximo 20 tags');
+    return json_encode(array_values($out), JSON_UNESCAPED_UNICODE);
+}
 function ai_valid_user(?string $u): ?string {
     $u = trim((string)$u);
     if ($u === '') return null;
@@ -743,11 +766,35 @@ function ai_norm_metrics($m): ?array {
         'disk'    => $kv($m['disk'] ?? null, ['total', 'free']),
         'gpus'    => is_array($m['gpus'] ?? null) ? array_map(fn($g) => is_array($g) ? ['name' => ai_s($g['name'] ?? '', 80),
                         'util' => ai_n($g['util'] ?? null, 0, 100), 'mem_used' => ai_n($g['mem_used'] ?? null, 0),
-                        'mem_total' => ai_n($g['mem_total'] ?? null, 0), 'temp' => ai_n($g['temp'] ?? null, -50, 200)] : null,
+                        'mem_total' => ai_n($g['mem_total'] ?? null, 0), 'temp' => ai_n($g['temp'] ?? null, -50, 200),
+                        'power_w' => ai_n($g['power_w'] ?? null, 0, 5000)] : null,
                         array_slice(array_values($m['gpus']), 0, 16)) : null,
         'python'  => ai_ver($m['python'] ?? null),
         'uptime'  => ai_n($m['uptime'] ?? null, 0),
     ];
+}
+const AI_FEATURES = ['packages', 'plugins', 'delta', 'inventory', 'maintenance', 'reserve'];
+const AI_SLOW = ['packages', 'plugins', 'storage', 'models', 'install'];   // + inventory (coluna própria)
+function ai_norm_reserve($r): ?array {
+    if (!is_array($r) || !$r) return null;
+    $g = is_array($r['gpus'] ?? null) ? array_values(array_unique(array_map('intval', array_filter(array_slice($r['gpus'], 0, 64), fn($x) => is_numeric($x) && $x >= 0 && $x < 64)))) : [];
+    $out = array_filter(['gpus' => $g, 'cpus' => ai_n($r['cpus'] ?? null, 0, 100000), 'mem_mb' => ai_n($r['mem_mb'] ?? null, 0), 'vram_mb' => ai_n($r['vram_mb'] ?? null, 0)],
+                        fn($v) => $v !== null && $v !== []);
+    return $out ?: null;
+}
+// Inventário: árvore genérica com limites (chaves simples, textos curtos sem <> nem controlo, listas curtas, profundidade 6)
+function ai_norm_tree($v, int $depth = 0) {
+    if (is_bool($v) || $v === null) return $v;
+    if (is_int($v) || is_float($v)) return is_finite((float)$v) ? $v : null;
+    if (is_string($v)) return ai_s($v, 200) ?? '';
+    if (!is_array($v) || $depth > 6) return null;
+    $out = [];
+    $list = array_keys($v) === range(0, count($v) - 1);
+    foreach (array_slice($v, 0, $list ? 64 : 80, true) as $k => $x) {
+        if (!$list && !preg_match('/^[A-Za-z0-9_.\-]{1,40}$/', (string)$k)) continue;
+        $out[$k] = ai_norm_tree($x, $depth + 1);
+    }
+    return $list ? array_values($out) : $out;
 }
 function ai_norm_runtime(array $in): array {
     $b = is_array($in['busy'] ?? null) ? $in['busy'] : [];
@@ -761,12 +808,13 @@ function ai_norm_runtime(array $in): array {
                    'progress' => is_array($j['progress'] ?? null) ? ['pct' => ai_n($j['progress']['pct'] ?? null, 0, 100), 'msg' => ai_s($j['progress']['msg'] ?? '', 120)] : null,
                    'status' => in_array($j['status'] ?? '', ['starting', 'running', 'done', 'failed', 'lost'], true) ? $j['status'] : 'lost',
                    'pid' => ai_n($j['pid'] ?? null, 0), 'started' => ai_n($j['started'] ?? null, 0), 'ended' => ai_n($j['ended'] ?? null, 0),
-                   'exit_code' => ai_n($j['exit_code'] ?? null, -1000, 1000)];
+                   'exit_code' => ai_n($j['exit_code'] ?? null, -1000, 1000), 'reserve' => ai_norm_reserve($j['reserve'] ?? null)];
     }
     $pk = [];
     foreach (array_slice(is_array($in['packages'] ?? null) ? $in['packages'] : [], 0, 50, true) as $n => $e) {
         if (!is_string($n) || !preg_match(AI_PKG_NAME, $n) || !is_array($e)) continue;
         $pk[$n] = ['version' => ai_ver($e['version'] ?? null), 'active' => !empty($e['active']),
+                   'sha' => preg_match('/^[0-9a-f]{64}$/', (string)($e['sha'] ?? '')) ? $e['sha'] : null,
                    'failed' => array_values(array_filter(array_map('ai_ver', array_slice(is_array($e['failed'] ?? null) ? $e['failed'] : [], 0, 10))))];
     }
     $plugins = [];
@@ -786,8 +834,11 @@ function ai_norm_runtime(array $in): array {
         if (is_array($m)) $models[] = ['name' => ai_s($m['name'] ?? '', 64, '/[^\w.\-]/'), 'version' => ai_s($m['version'] ?? '', 64, '/[^\w.\-]/'),
                                        'framework' => ai_s($m['framework'] ?? '', 40), 'size' => ai_n($m['size'] ?? null, 0), 'created' => ai_n($m['created'] ?? null, 0)];
     $ins = is_array($in['install'] ?? null) ? $in['install'] : [];
+    $perGpu = [];
+    foreach (array_slice(is_array($b['per_gpu'] ?? null) ? $b['per_gpu'] : [], 0, 16, true) as $i => $g)
+        if (is_numeric($i) && is_array($g)) $perGpu[(string)(int)$i] = ['procs' => (int)ai_n($g['procs'] ?? 0, 0), 'mem' => ai_n($g['mem'] ?? null, 0)];
     return [
-        'features' => array_values(array_intersect(['packages', 'plugins'], is_array($in['features'] ?? null) ? $in['features'] : [])),
+        'features' => array_values(array_intersect(AI_FEATURES, is_array($in['features'] ?? null) ? $in['features'] : [])),
         'packages' => $pk ?: null, 'plugins' => $plugins,
         'storage' => $sto ? ['disk' => is_array($sto['disk'] ?? null) ? ['total' => ai_n($sto['disk']['total'] ?? null, 0), 'free' => ai_n($sto['disk']['free'] ?? null, 0)] : null,
                              'areas' => $areas] : null,
@@ -795,7 +846,8 @@ function ai_norm_runtime(array $in): array {
         'install' => $ins ? ['mode' => in_array($ins['mode'] ?? '', ['user', 'system', 'none'], true) ? $ins['mode'] : null,
                              'kill_mode' => in_array($ins['kill_mode'] ?? '', ['process', 'control-group'], true) ? $ins['kill_mode'] : null,
                              'systemd' => !empty($ins['systemd'])] : null,
-        'busy' => ['busy' => !empty($b['busy']), 'jobs' => (int)ai_n($b['jobs'] ?? 0, 0), 'gpu_procs' => (int)ai_n($b['gpu_procs'] ?? 0, 0)],
+        'busy' => ['busy' => !empty($b['busy']), 'jobs' => (int)ai_n($b['jobs'] ?? 0, 0), 'gpu_procs' => (int)ai_n($b['gpu_procs'] ?? 0, 0),
+                   'per_gpu' => $perGpu ?: null, 'reserved' => is_array($b['reserved'] ?? null) ? (ai_norm_reserve($b['reserved']) ?? []) + ['jobs' => (int)ai_n($b['reserved']['jobs'] ?? 0, 0)] : null],
         'jobs' => $jobs,
         'release' => ['current' => ai_ver($r['current'] ?? null), 'previous' => ai_ver($r['previous'] ?? null), 'pending' => ai_ver($r['pending'] ?? null),
                       'deferred' => ai_ver($r['deferred'] ?? null),
@@ -931,16 +983,55 @@ if (str_starts_with($action, 'agent_')) {
         ai_history($pdo, $sid, 'failed', $target['version'], $ver, 'agente ' . $ver . ': ' . ai_str($in['update_error'], 200));
         $canary->execute([0, 'falhou: ' . ai_str($in['update_error'], 200), $target['version'], $sid]);
     }
-    $runtime = !empty($in['status_only']) ? null : ai_clean_json(ai_norm_runtime($in), 60000);
+    $feat = is_array($in['features'] ?? null) ? $in['features'] : [];
+    $delta = in_array('delta', $feat, true) && empty($in['status_only']);
+    $dig = [];
+    foreach (is_array($in['digests'] ?? null) ? $in['digests'] : [] as $k => $v)
+        if (in_array($k, array_merge(AI_SLOW, ['inventory']), true) && is_string($v) && preg_match('/^[0-9a-f]{64}$/', $v)) $dig[$k] = $v;
+    $have = $s['digests_json'] ? (json_decode($s['digests_json'], true) ?: []) : [];
+    $resend = [];
+    $runtime = null;
+    if (empty($in['status_only'])) {
+        $rt = ai_norm_runtime($in);
+        if ($delta) {   // partes lentas que não vieram: mantém as guardadas (o digest diz se ainda são as actuais)
+            $old = $s['runtime_json'] ? (json_decode($s['runtime_json'], true) ?: []) : [];
+            foreach (AI_SLOW as $k) {
+                if (array_key_exists($k, $in)) { if (isset($dig[$k])) $have[$k] = $dig[$k]; continue; }
+                $rt[$k] = $old[$k] ?? null;
+                if (isset($dig[$k]) && ($have[$k] ?? null) !== $dig[$k]) $resend[] = $k;
+            }
+        }
+        $runtime = ai_clean_json($rt, 60000);
+        if ($runtime === null) { $resend = array_values(array_unique(array_merge($resend, AI_SLOW))); $have = array_diff_key($have, array_flip(AI_SLOW)); }
+    }
+    // inventário: só vem quando muda (ou a pedido); guarda-se à parte
+    if (is_array($in['inventory'] ?? null) && empty($in['status_only'])) {
+        $inv = ai_clean_json(ai_norm_tree($in['inventory']), 120000);
+        if ($inv !== null) {
+            $isha = $dig['inventory'] ?? hash('sha256', $inv);
+            $pdo->prepare("UPDATE aiimg_servers SET inventory_json=?, inventory_sha=?, inventory_at=NOW() WHERE id=?")->execute([$inv, $isha, $sid]);
+            $s['inventory_sha'] = $isha;
+        }
+    } elseif ($delta && isset($dig['inventory']) && $dig['inventory'] !== $s['inventory_sha']) {
+        $resend[] = 'inventory';
+    }
     if (random_int(1, 50) === 1) ai_prune_history($pdo, $sid);
     $pdo->prepare("UPDATE aiimg_servers SET last_seen=NOW(), last_ip=?, proto=?, agent_version=COALESCE(NULLIF(?,''), agent_version),
                    release_version=?, release_sha=?, metrics_json=COALESCE(?, metrics_json), runtime_json=COALESCE(?, runtime_json), failed_version=?,
+                   digests_json=COALESCE(?, digests_json),
                    hostname=COALESCE(NULLIF(?,''), hostname), os_info=COALESCE(NULLIF(?,''), os_info), agent_user=COALESCE(NULLIF(?,''), agent_user) WHERE id=?")
         ->execute([$_SERVER['REMOTE_ADDR'] ?? null, $proto, $ver, $relVer, $relSha,
-                   ai_clean_json(ai_norm_metrics($in['metrics'] ?? null)), $runtime, $failed,
+                   ai_clean_json(ai_norm_metrics($in['metrics'] ?? null)), $runtime, $failed, $delta ? json_encode((object)$have) : null,
                    ai_str($in['hostname'] ?? '', 255), ai_str($in['os'] ?? '', 255), ai_str($in['user'] ?? '', 100), $sid]);
 
     $res = ['ok' => true, 'interval' => AI_BEAT_SECS, 'ack_events' => $ack];
+    if ($delta) { $res['delta'] = true; if ($resend) $res['resend'] = array_values(array_unique($resend)); }
+    if (in_array('maintenance', $feat, true))
+        $res['maintenance'] = ['on' => (bool)(int)$s['maintenance'], 'note' => (string)($s['maintenance_note'] ?? '')];
+    if ((int)$s['inventory_refresh'] && in_array('inventory', $feat, true)) {
+        $res['inventory_refresh'] = true;
+        $pdo->prepare("UPDATE aiimg_servers SET inventory_refresh=0 WHERE id=?")->execute([$sid]);
+    }
     if ($s['clear_failed']) {
         $res['clear_failed'] = $s['clear_failed'];
         $pdo->prepare("UPDATE aiimg_servers SET clear_failed=NULL WHERE id=?")->execute([$sid]);
@@ -956,14 +1047,17 @@ if (str_starts_with($action, 'agent_')) {
             $res['update'] = ['version' => $target['version'], 'sha256' => hash('sha256', $script)];
         }
     }
-    // pacotes (só para agentes que os conhecem; suspensões aplicam-se também)
-    $feat = is_array($in['features'] ?? null) ? $in['features'] : [];
-    if (in_array('packages', $feat, true) && empty($in['status_only']) && ai_setting($pdo, 'updates_paused') !== '1' && !(int)$s['updates_paused']) {
+    // pacotes (só para agentes que os conhecem; suspensões e manutenção aplicam-se também)
+    if (in_array('packages', $feat, true) && empty($in['status_only']) && ai_setting($pdo, 'updates_paused') !== '1' && !(int)$s['updates_paused'] && !(int)$s['maintenance']) {
         if ((int)$s['clear_pkg_failed']) {
             $res['clear_pkg_failed'] = true;
             $pdo->prepare("UPDATE aiimg_servers SET clear_pkg_failed=0 WHERE id=?")->execute([$sid]);
         }
-        $have = is_array($in['packages'] ?? null) ? $in['packages'] : [];
+        $have = is_array($in['packages'] ?? null) ? $in['packages'] : null;
+        if ($have === null) {   // modo delta: o agente não reenviou os pacotes → os guardados (com sha)
+            $rtp = $runtime ? json_decode($runtime, true) : ($s['runtime_json'] ? json_decode($s['runtime_json'], true) : []);
+            $have = is_array($rtp['packages'] ?? null) ? $rtp['packages'] : [];
+        }
         $res['packages'] = [];
         $res['packages_wanted'] = [];
         foreach (ai_pkg_targets($pdo) as $name => $p) {
@@ -1045,6 +1139,10 @@ function ai_public(PDO $pdo, array $s, int $uid, array $names, bool $isAdmin, ?a
         'updates_paused' => (bool)$s['updates_paused'], 'failed_version' => $s['failed_version'],
         'metrics' => $s['metrics_json'] ? json_decode($s['metrics_json'], true) : null, 'runtime' => $rt,
         'last_ip' => $s['last_ip'], 'last_seen' => $s['last_seen'], 'paired_at' => $s['paired_at'],
+        'tags' => $s['tags'] ? (json_decode($s['tags'], true) ?: []) : [],
+        'maintenance' => (bool)(int)$s['maintenance'], 'maintenance_note' => (string)($s['maintenance_note'] ?? ''), 'maintenance_since' => $s['maintenance_since'],
+        'inventory' => $s['inventory_json'] ? json_decode($s['inventory_json'], true) : null, 'inventory_at' => $s['inventory_at'],
+        'inventory_pending' => (bool)(int)$s['inventory_refresh'],
     ];
     if ($manage && $s['pair_code']) {
         $url = ai_base_url() . '?action=installer&code=' . rawurlencode($s['pair_code']);
@@ -1265,8 +1363,8 @@ switch ($action) {
         $POST();
         $name = trim((string)($in['name'] ?? ''));
         if ($name === '') ai_err(400, 'Dá um nome ao servidor');
-        $pdo->prepare("INSERT INTO aiimg_servers (owner_id, name, notes, run_as) VALUES (?, ?, ?, ?)")
-            ->execute([$uid, ai_str($name, 120), ai_str($in['notes'] ?? '', 20000), ai_valid_user($in['run_as'] ?? '')]);
+        $pdo->prepare("INSERT INTO aiimg_servers (owner_id, name, notes, run_as, tags) VALUES (?, ?, ?, ?, ?)")
+            ->execute([$uid, ai_str($name, 120), ai_str($in['notes'] ?? '', 20000), ai_valid_user($in['run_as'] ?? ''), ai_tags($in['tags'] ?? null)]);
         $id = (int)$pdo->lastInsertId();
         ai_new_pair_code($pdo, $id);
         ai_json(['server' => ai_public($pdo, ai_server($pdo, $id, $uid, $isAdmin), $uid, ai_names($pdo), $isAdmin)]);
@@ -1276,9 +1374,27 @@ switch ($action) {
         $s = ai_server($pdo, (int)($in['id'] ?? 0), $uid, $isAdmin);
         $name = trim((string)($in['name'] ?? $s['name']));
         if ($name === '') ai_err(400, 'Nome vazio');
-        $pdo->prepare("UPDATE aiimg_servers SET name=?, notes=?, run_as=? WHERE id=?")
+        $pdo->prepare("UPDATE aiimg_servers SET name=?, notes=?, run_as=?, tags=? WHERE id=?")
             ->execute([ai_str($name, 120), ai_str($in['notes'] ?? $s['notes'], 20000),
-                       array_key_exists('run_as', $in) ? ai_valid_user($in['run_as']) : $s['run_as'], $s['id']]);
+                       array_key_exists('run_as', $in) ? ai_valid_user($in['run_as']) : $s['run_as'],
+                       array_key_exists('tags', $in) ? ai_tags($in['tags']) : $s['tags'], $s['id']]);
+        ai_json(['ok' => true]);
+    }
+    case 'server_maintenance': {   // sem trabalhos novos no servidor nem actualizações automáticas
+        $POST();
+        $s = ai_server($pdo, (int)($in['id'] ?? 0), $uid, $isAdmin);
+        $on = !empty($in['on']) ? 1 : 0;
+        $note = ai_str(preg_replace('/[\x00-\x1f<>]/u', '', (string)($in['note'] ?? '')), 200);
+        $pdo->prepare("UPDATE aiimg_servers SET maintenance=?, maintenance_note=?, maintenance_since=" . ($on ? "COALESCE(IF(maintenance=1, maintenance_since, NULL), NOW())" : "NULL") . " WHERE id=?")
+            ->execute([$on, $on ? $note : null, $s['id']]);
+        if ($on !== (int)$s['maintenance'] || $on)
+            ai_history($pdo, (int)$s['id'], $on ? 'maintenance' : 'maint_off', null, null, $on ? 'modo de manutenção' . ($note !== '' ? ": $note" : '') : 'fim da manutenção');
+        ai_json(['ok' => true]);
+    }
+    case 'inventory_refresh': {
+        $POST();
+        $s = ai_server($pdo, (int)($in['id'] ?? 0), $uid, $isAdmin);
+        $pdo->prepare("UPDATE aiimg_servers SET inventory_refresh=1 WHERE id=?")->execute([$s['id']]);
         ai_json(['ok' => true]);
     }
     case 'repair': {

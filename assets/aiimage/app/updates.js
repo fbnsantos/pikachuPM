@@ -5,13 +5,15 @@
   const ST = {draft: ['secondary', 'rascunho'], testing: ['info', 'em teste'], approved: ['success', 'aprovada'], retired: ['dark', 'retirada']};
   const EV = {installed: 'instalada', healthy: 'saudável', rollback: 'rollback', failed: 'falhou', deferred: 'adiada', adopted: 'registada',
               paired: 'emparelhado', test: 'em teste', paused: 'suspenso', resumed: 'retomado', retry: 'nova tentativa', revoked: 'revogado', crash: 'terminou',
-              pkginstalled: 'pacote instalado', pkgfailed: 'pacote falhou', pkgremoved: 'pacote desactivado'};
+              pkginstalled: 'pacote instalado', pkgfailed: 'pacote falhou', pkgremoved: 'pacote desactivado',
+              maintenance: 'manutenção', maint_off: 'fim da manutenção'};
   const EVC = {healthy: 'success', rollback: 'danger', failed: 'danger', deferred: 'warning', installed: 'info', crash: 'danger',
                pkginstalled: 'info', pkgfailed: 'danger', pkgremoved: 'secondary'};
   const PST = {draft: ['secondary', 'rascunho'], approved: ['success', 'aprovado'], retired: ['dark', 'retirado']};
 
   function srvState(s) {
     if (!s.paired) return '<span class="ai-meta">por emparelhar</span>';
+    if (s.maintenance) return '<span class="badge bg-warning text-dark"><i class="bi bi-cone-striped"></i> em manutenção</span>';
     if (s.updates_paused) return '<span class="badge bg-secondary"><i class="bi bi-pause-fill"></i> suspenso</span>';
     if (s.proto < 2) return `<span class="badge bg-secondary" title="O agente 1.x migra para a release alvo pelo canal antigo (mantém o emparelhamento)">agente antigo</span> <span class="ai-meta">${s.target_version ? 'migra para v' + esc(s.target_version) + ' quando ligar' : esc(s.target_why)}</span>`;
     if (s.failed_version) return `<span class="badge bg-danger">v${esc(s.failed_version)} falhou</span>`;

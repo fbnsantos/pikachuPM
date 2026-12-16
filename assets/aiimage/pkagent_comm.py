@@ -3,12 +3,19 @@
 
 Corre no processo filho do supervisor (--agent). Não executa trabalho pesado: isso é do pkagent_tasks,
 em processos próprios. Uma excepção aqui nunca derruba o agente (contaria como crash → rollback).
+
+Heartbeat pequeno: métricas, ocupação, trabalhos, release e eventos vão sempre; as partes que mudam pouco
+(SLOW: pacotes, plugins, armazenamento, modelos, instalação, inventário) vão só como digest
+("digests": {parte: sha256}) e completas apenas quando o digest muda ou o PK as pede ("resend"). Um PK
+que não responda "delta" recebe tudo em todos os heartbeats (compatível com PKs antigos).
 """
 import os
 import threading
 
 import pk_aiimage_agent as boot
+import pkagent_gpu
 import pkagent_install
+import pkagent_inventory
 import pkagent_models
 import pkagent_monitor
 import pkagent_packages
@@ -17,7 +24,9 @@ import pkagent_storage
 import pkagent_tasks
 import pkagent_updates
 
-MODULE_VERSION = "1"
+MODULE_VERSION = "2"
+FEATURES = ["delta", "inventory", "maintenance", "reserve"]
+SLOW = ("packages", "plugins", "storage", "models", "install", "inventory")
 
 
 class Api:
@@ -34,17 +43,53 @@ class Agent:
         self.cfg = cfg
         self.api = Api(cfg["api_url"], cfg["token"])
         self.metrics = pkagent_monitor.Metrics()
+        self.inventory = pkagent_inventory.Inventory(self.metrics.gpu)
         self.stop = threading.Event()
+        self.delta = False     # o PK aceita digests em vez das partes completas
+        self.sent = {}         # parte → digest que o PK já tem
+
+    def slow_parts(self):
+        inv, isha = self.inventory.get()
+        parts = {"packages": pkagent_packages.report(), "plugins": pkagent_plugins.report(), "storage": pkagent_storage.report(),
+                 "models": pkagent_models.report(), "install": pkagent_install.report(), "inventory": inv}
+        dig = {k: (isha if k == "inventory" else pkagent_inventory.digest(v)) for k, v in parts.items()}
+        return parts, dig
 
     def body(self, st, busy):
-        return dict(boot.host_info(), features=boot.FEATURES, metrics=self.metrics.collect(), busy=busy,
-                    jobs=pkagent_tasks.list_jobs(),
-                    release={"current": st.get("current"), "current_sha": st.get("current_sha"),
-                             "previous": st.get("previous"), "pending": (st.get("pending") or {}).get("version"),
-                             "failed": sorted(st["failed"].keys()), "deferred": st.get("deferred")},
-                    packages=pkagent_packages.report(), plugins=pkagent_plugins.report(),
-                    storage=pkagent_storage.report(), models=pkagent_models.report(),
-                    install=pkagent_install.report(), events=st["events"][-50:])
+        b = dict(boot.host_info(), features=list(boot.FEATURES) + FEATURES, metrics=self.metrics.collect(), busy=busy,
+                 jobs=pkagent_tasks.list_jobs(),
+                 release={"current": st.get("current"), "current_sha": st.get("current_sha"),
+                          "previous": st.get("previous"), "pending": (st.get("pending") or {}).get("version"),
+                          "failed": sorted(st["failed"].keys()), "deferred": st.get("deferred")},
+                 events=st["events"][-50:], maintenance=bool((st.get("maintenance") or {}).get("on")))
+        parts, dig = self.slow_parts()
+        b["digests"] = dig
+        for k, v in parts.items():
+            if not self.delta or self.sent.get(k) != dig[k]:
+                b[k] = v
+        return b
+
+    def after(self, b, r):
+        """Regista o que o PK passou a ter (só se ele confirmar o modo delta) e o que pediu de novo."""
+        self.delta = bool(r.get("delta"))
+        if not self.delta:
+            self.sent = {}
+            return
+        for k in SLOW:
+            if k in b:
+                self.sent[k] = b["digests"][k]
+        for k in r.get("resend") or []:
+            self.sent.pop(k, None)
+        if r.get("inventory_refresh"):
+            self.inventory.get(force=True)
+            self.sent.pop("inventory", None)
+        mt = r.get("maintenance")
+        if isinstance(mt, dict):
+            new = {"on": bool(mt.get("on")), "note": str(mt.get("note") or "")[:200]}
+            if (boot.load_state().get("maintenance") or {"on": False, "note": ""}) != new:
+                with boot.state_tx() as s:
+                    s["maintenance"] = new
+                boot.log("Modo de manutenção %s no PK%s" % ("activado" if new["on"] else "desactivado", ": " + new["note"] if new["note"] else ""))
 
     def handle(self, r, busy):
         ack = set(r.get("ack_events") or [])
@@ -78,9 +123,11 @@ class Agent:
             try:
                 st = boot.load_state()
                 busy = pkagent_tasks.busy_info(self.metrics)
-                r = self.api.post("agent_poll", self.body(st, busy))
+                b = self.body(st, busy)
+                r = self.api.post("agent_poll", b)
                 backoff = 5
                 interval = max(10, min(300, int(r.get("interval") or 30)))
+                self.after(b, r)
                 self.handle(r, busy)
                 pkagent_storage.housekeeping()
             except boot.Revoked as e:
@@ -103,6 +150,6 @@ def status_ping(cfg):
 def selftest():
     """Chamado por pk_aiimage_agent.py --selftest: cada módulo verifica-se a si próprio."""
     for m in (pkagent_updates, pkagent_monitor, pkagent_tasks, pkagent_storage, pkagent_models,
-              pkagent_packages, pkagent_plugins, pkagent_install):
+              pkagent_packages, pkagent_plugins, pkagent_install, pkagent_inventory, pkagent_gpu):
         if hasattr(m, "selftest"):
             m.selftest()

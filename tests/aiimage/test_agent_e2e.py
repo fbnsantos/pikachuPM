@@ -94,12 +94,13 @@ ok(all(upd.re.match(upd.FLAT_NAME, n) for n in AGENT_FILES), "nomes dos ficheiro
 # ── PK simulado (contrato de agent_poll / agent_release_file / agent_update / agent_package_file) ──
 S = {}
 PUB = None
+SLOW = ("packages", "plugins", "storage", "models", "install", "inventory")
 
 
 def reset():
     S.clear()
     S.update(target=None, failed=None, history=[], proto=None, release_sha=None, clear=None, rel={}, body={},
-             pkgs={}, clear_pkg=False)
+             pkgs={}, clear_pkg=False, slow={}, dig={}, raw=[], maint=None, refresh=False)
 
 
 def fill(t):
@@ -135,6 +136,17 @@ class H(http.server.BaseHTTPRequestHandler):
         if act == "agent_update":
             return self.send(200, fill(t).encode(), True)
         proto, rel = b.get("proto", 1), b.get("release") or {}
+        feats = b.get("features") or []
+        delta = "delta" in feats and not b.get("status_only")
+        resend = []
+        if delta:   # como o PK: partes lentas guardadas; pede as que faltam (digest diferente)
+            S["raw"].append((len(json.dumps(b)), sorted(k for k in SLOW if k in b)))
+            for k in SLOW:
+                if k in b:
+                    S["slow"][k], S["dig"][k] = b[k], (b.get("digests") or {}).get(k)
+                elif (b.get("digests") or {}).get(k) != S["dig"].get(k):
+                    resend.append(k)
+            b = dict(b, **{k: v for k, v in S["slow"].items() if k not in b})
         S["proto"], S["release_sha"], S["rel"], S["body"] = proto, rel.get("current_sha"), rel, b
         ack = []
         for e in b.get("events", []):
@@ -149,6 +161,14 @@ class H(http.server.BaseHTTPRequestHandler):
         if proto < 2 and b.get("update_error"):
             S["failed"] = t["version"]
         res = {"ok": True, "interval": 10, "ack_events": ack}
+        if delta:
+            res["delta"] = True
+            if resend:
+                res["resend"] = resend
+        if "maintenance" in feats and S["maint"] is not None:
+            res["maintenance"] = S["maint"]
+        if S["refresh"] and "inventory" in feats:
+            res["inventory_refresh"], S["refresh"] = True, False
         if S["clear"]:
             res["clear_failed"], S["clear"] = S["clear"], None
         if t and t["version"] != S["failed"]:
@@ -180,6 +200,20 @@ types = lambda: [(h["type"], h["version"]) for h in S["history"]]
 msha = lambda r: hashlib.sha256(r["manifest"].encode()).hexdigest()
 
 
+NVSMI = os.path.join(T, "fake-nvidia-smi")
+open(NVSMI, "w").write("""#!/bin/sh
+case "$1" in
+  "") echo "| NVIDIA-SMI 550.54.14    Driver Version: 550.54.14    CUDA Version: 12.4 |" ;;
+  --query-gpu=driver_version) echo "550.54.14" ;;
+  --query-gpu=index,name,uuid,memory.total,compute_cap,power.limit) echo "0, NVIDIA RTX 4090, GPU-1a2b3c, 24564, 8.9, 450.00" ;;
+  --query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw) echo "NVIDIA RTX 4090, 37, 1200, 24564, 55, 120.50" ;;
+  --query-compute-apps=*) ;;
+  *) exit 6 ;;
+esac
+""")
+os.chmod(NVSMI, 0o755)
+
+
 class Env:
     def __init__(self, name):
         self.home = os.path.join(T, name)
@@ -188,7 +222,7 @@ class Env:
         os.makedirs(self.cfgd)
         os.makedirs(self.inst)
         self.env = dict(os.environ, HOME=self.home, PK_AIIMAGE_CONFIG_DIR=self.cfgd, PK_AIIMAGE_INSTALL_DIR=self.inst,
-                        PYTHONDONTWRITEBYTECODE="1")
+                        PYTHONDONTWRITEBYTECODE="1", PK_AIIMAGE_NO_NVML="1", PK_AIIMAGE_NVSMI=NVSMI)
         self.stable = os.path.join(self.inst, "pk_aiimage_agent.py")
         self.logp = os.path.join(T, name + ".log")
         self.proc = None
@@ -286,6 +320,53 @@ try:
     S["clear"] = "2.90.4"
     E.wait(lambda: "2.90.4" not in E.state()["failed"], 30, "clear_failed (Tentar de novo) limpa a falha no agente")
     E.wait(lambda: S["release_sha"] == msha(S["target"]), 60, "2.90.5 instalada")
+
+    # inventário + heartbeat delta
+    E.wait(lambda: len(S["raw"]) >= 3 and not S["raw"][-1][1], 30, "heartbeat delta: partes lentas só como digest")
+    full = max(n for n, k in S["raw"] if "inventory" in k)
+    small = S["raw"][-1][0]
+    ok(small < full / 2 and small < 6000, "heartbeat pequeno: %d bytes (com inventário e partes lentas: %d)" % (small, full))
+    iv = S["slow"].get("inventory") or {}
+    g = iv.get("gpu") or {}
+    ok(iv.get("cpu", {}).get("logical") and iv.get("memory", {}).get("total") and iv.get("os", {}).get("kernel")
+       and iv.get("python", {}).get("agent", {}).get("version"), "inventário: CPU, RAM, SO, Python")
+    ok(g.get("source") == "nvidia-smi" and g.get("driver") == "550.54.14" and (g.get("devices") or [{}])[0].get("name") == "NVIDIA RTX 4090"
+       and g["devices"][0].get("compute_cap") == "8.9" and g["devices"][0].get("vram_mb") == 24564, "inventário GPU (nvidia-smi sem NVML): %s" % g.get("devices"))
+    ok((iv.get("cuda") or {}).get("driver_max") == "12.4" and iv["cuda"].get("usable"), "CUDA suportado pelo driver: 12.4")
+    ok("containers" in iv and "storage" in iv and isinstance(iv["storage"].get("filesystems"), list), "inventário: contentores e armazenamento")
+    mg = (S["body"].get("metrics") or {}).get("gpus") or [{}]
+    ok(mg[0].get("util") == 37 and mg[0].get("power_w") == 120.5, "métricas da GPU no heartbeat (utilização, potência)")
+    S["dig"].pop("inventory")
+    n0 = len(S["raw"])
+    E.wait(lambda: any("inventory" in k for _, k in S["raw"][n0:]), 30, "PK sem o inventário → resend → agente reenvia-o")
+    n0 = len(S["raw"])
+    E.wait(lambda: len(S["raw"]) > n0 + 1 and not S["raw"][-1][1], 30, "depois volta aos heartbeats pequenos")
+    S["refresh"] = True
+    n0 = len(S["raw"])
+    E.wait(lambda: any("inventory" in k for _, k in S["raw"][n0:]), 30, "inventory_refresh: recolhe e envia de novo")
+
+    # modo de manutenção + reservas
+    S["maint"] = {"on": True, "note": "troca de disco"}
+    E.wait(lambda: (E.state().get("maintenance") or {}).get("on"), 30, "modo de manutenção chega ao agente")
+    r = E.worker("run", "--name", "x", "--", "true")
+    ok(r.returncode != 0 and "manutenção" in r.stdout and "troca de disco" in r.stdout, "worker recusa trabalhos novos em manutenção")
+    E.wait(lambda: S["body"].get("maintenance") is True, 30, "agente reporta a manutenção no heartbeat seguinte")
+    ok("manutenção" in E.worker("list").stdout, "worker list mostra a manutenção")
+    r = E.worker("run", "--force", "--name", "reserva", "--gpus", "0", "--cpus", "2", "--mem", "1G", "--vram", "4G", "--",
+                 "sh", "-c", "echo cvd=$CUDA_VISIBLE_DEVICES; sleep 40")
+    rj = r.stdout.strip().splitlines()[-1] if r.returncode == 0 and r.stdout.strip() else "?"
+    ok(r.returncode == 0, "--force arranca mesmo em manutenção")
+    E.wait(lambda: (S["body"].get("busy") or {}).get("reserved", {}).get("gpus") == [0], 30, "reserva reportada no heartbeat")
+    rv = S["body"]["busy"]["reserved"]
+    ok((rv.get("cpus"), rv.get("mem_mb"), rv.get("vram_mb"), rv.get("jobs")) == (2.0, 1024, 4096, 1), "reservado: 2 CPU, 1 GB RAM, 4 GB VRAM, 1 trabalho")
+    ok("cvd=0" in E.worker("logs", rj).stdout, "--gpus limita CUDA_VISIBLE_DEVICES")
+    ok(json.load(open(os.path.join(E.inst, "jobs", rj + ".json"))).get("forced") is True, "trabalho forçado em manutenção fica marcado")
+    w = E.worker("run", "--force", "--gpus", "0", "--name", "y", "--", "true")
+    ok("já reservada" in w.stdout, "aviso: GPU já reservada por outro trabalho")
+    E.worker("stop", rj)
+    S["maint"] = {"on": False, "note": ""}
+    E.wait(lambda: not (E.state().get("maintenance") or {}).get("on"), 30, "fim da manutenção chega ao agente")
+    E.wait(lambda: not (S["body"].get("busy") or {}).get("reserved", {}).get("jobs"), 30, "trabalho terminado → reserva libertada")
 
     # pacotes + plugins
     S["pkgs"] = {"imgtools": mkpkg()}

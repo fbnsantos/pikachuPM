@@ -19,9 +19,9 @@
       ${jobs.length ? `<div class="table-responsive"><table class="table table-sm align-middle">
         <thead><tr><th>Trabalho</th><th>Servidor</th><th>Estado</th><th>Início</th><th>Duração</th><th>Código</th></tr></thead><tbody>
         ${jobs.map(j => { const [c, t] = ST[j.status] || ['light', j.status]; return `<tr>
-          <td><span class="badge bg-light text-dark border">${esc(j.kind || 'other')}</span> ${esc(j.name)}<div class="ai-meta"><code>${esc(j.id)}</code></div></td>
+          <td><span class="badge bg-light text-dark border">${esc(j.kind || 'other')}</span> ${esc(j.name)}<div class="ai-meta"><code>${esc(j.id)}</code>${j.plugin ? ` · plugin <code>${esc(j.plugin)}</code>` : ''}</div></td>
           <td>${esc(j.server)}${j.online ? '' : ' <span class="ai-meta">(offline)</span>'}</td>
-          <td><span class="badge bg-${c}">${t}</span></td>
+          <td><span class="badge bg-${c}">${t}</span>${j.status === 'running' && j.progress?.pct != null ? `<div class="ai-meta">${j.progress.pct}% ${esc(j.progress.msg || '')}</div>${A.bar(j.progress.pct)}` : ''}</td>
           <td class="small">${j.started ? new Date(j.started * 1000).toLocaleString('pt-PT') : ''}</td>
           <td class="small">${j.started ? A.dur((j.ended || Date.now() / 1000) - j.started) : ''}</td>
           <td class="small">${j.exit_code ?? ''}</td></tr>`; }).join('')}</tbody></table></div>`
@@ -29,7 +29,8 @@
       <div class="ai-stat mt-3"><div class="fw-semibold">Lançar um trabalho num servidor</div>
         <div class="ai-meta">Ainda não se lançam trabalhos a partir do PK (ver <a href="#/training">Training</a>). No servidor, com o utilizador do agente:</div>
         ${A.cmdBlock('Treino', `python3 ${worker} run --name treino-modelo --kind train --cwd ~/projecto -- python train.py`)}
-        ${A.cmdBlock('Ver trabalhos / saída / parar', `python3 ${worker} list ; python3 ${worker} logs ID -f ; python3 ${worker} stop ID`)}</div>`;
+        ${A.cmdBlock('Plugin de um pacote (ex.: imgtools)', `python3 ${worker} plugins ; python3 ${worker} plugin imgtools.image_stats --params '{"path": "/dados/imagens"}'`)}
+        ${A.cmdBlock('Ver trabalhos / saída / resultado / parar', `python3 ${worker} list ; python3 ${worker} logs ID -f ; python3 ${worker} result ID ; python3 ${worker} stop ID`)}</div>`;
   }
 
   A.register('jobs', {render, onData, destroy() { el = null; }});

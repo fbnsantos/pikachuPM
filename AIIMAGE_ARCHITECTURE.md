@@ -1,6 +1,6 @@
 # AI Image — arquitectura actual
 
-Estado em 2026-12-16 (agente 2.0.0, esquema `AI_SCHEMA = '2'`). Funcionalidades e planos: [AIIMAGE_ROADMAP.md](AIIMAGE_ROADMAP.md).
+Estado em 2026-12-16 (agente 2.1.0 modular, esquema `AI_SCHEMA = '3'`). Funcionalidades e planos: [AIIMAGE_ROADMAP.md](AIIMAGE_ROADMAP.md).
 
 ## 1. Componentes
 
@@ -22,12 +22,34 @@ Browser (PK, sessão PHP)                    Servidor do PK (PHP + MySQL)       
 | Núcleo UI | `assets/aiimage/app/core.js` | Router por hash, carregamento a pedido dos módulos, `AIIMG.data` (polling 20 s), helpers |
 | Módulos UI | `assets/aiimage/app/{overview,servers,installations,jobs,updates}.js` | Um ficheiro por secção; os outros 12 são placeholders gerados pelo core |
 | API | `api/aiimage.php` | Emparelhamento, heartbeat, releases, histórico, acções web |
-| Agente | `assets/aiimage/pk_aiimage_agent.py` | Supervisor + agente de comunicação (stdlib, Python ≥ 3.6) |
-| Worker | `assets/aiimage/pk_aiimage_worker.py` | Executa treino/inferência em processos próprios |
+| Agente | `assets/aiimage/pk_aiimage_agent.py` + `pkagent_*.py` | Bootstrap/supervisor + módulos (§1.1; stdlib, Python ≥ 3.6) |
+| Worker | `assets/aiimage/pk_aiimage_worker.py` | Linha de comandos: trabalhos, plugins, modelos |
+| Pacotes | `assets/aiimage/packages/<nome>/` | Módulos Python adicionais distribuídos pelo PK (§4.6); exemplo `imgtools` |
 | Recursos do PK | `ai_pk_stats()` / `ai_pk_tick()` em `api/aiimage.php` | Ver §7.1 |
 | Testes | `tests/aiimage/` | Ver §9 |
 
-Só `AI_FILES = ['pk_aiimage_agent.py', 'pk_aiimage_worker.py']` entram nas releases; `assets/aiimage/app/` é só da UI.
+Entram nas releases (`ai_agent_files()`): `pk_aiimage_agent.py`, `pk_aiimage_worker.py` e todos os `pkagent_*.py`. `assets/aiimage/app/` é só da UI; `assets/aiimage/packages/` vai por pacotes.
+
+### 1.1 Agente modular (2.1)
+
+| Módulo | Responsabilidade | Corre em |
+|---|---|---|
+| `pk_aiimage_agent.py` (bootstrap, ~590 linhas, só stdlib) | Caminhos, `agent.json`/`state.json` (com `flock`), emparelhamento (`pair`), HTTP mínimo, supervisor (arranque do filho, saúde, rollback), `adopt_self`, módulos embebidos (`BUNDLE`), carregamento dos módulos, CLI | supervisor (`--run`) e todos |
+| `pkagent_comm.py` | Heartbeat `agent_poll`, monta o corpo a partir dos outros módulos e despacha a resposta | filho (`--agent`) |
+| `pkagent_updates.py` | Ed25519 (RFC 8032), `verify_signed` (releases e pacotes), requisitos, download+sha256+compile, instalação atómica, `confirm_health`, adiamento/urgente | filho |
+| `pkagent_monitor.py` | Métricas (CPU por `/proc/stat`, load, memória, disco, `nvidia-smi`) | filho |
+| `pkagent_install.py` | systemd (utilizador/sistema), `--install/--uninstall/--status`, `KillMode=process`, correcção de serviços de utilizador antigos | CLI e filho |
+| `pkagent_tasks.py` | Trabalhos em processos próprios (duplo fork + `setsid` + processo monitor), estado em `jobs/`, ocupação, limpeza | worker / plugins |
+| `pkagent_storage.py` | `data/{datasets,models,results,cache}`, ocupação (máx. 1 varrimento / 10 min, ≤ 200 000 ficheiros), limpeza de registos antigos | filho / worker |
+| `pkagent_models.py` | Registo local de modelos versionados (`data/models/<nome>/<versão>/model.json`) | worker / plugins |
+| `pkagent_packages.py` | Pacotes assinados do PK: validação, instalação atómica, activação, desactivação, `index.json` | filho |
+| `pkagent_plugins.py` | Descoberta de plugins nos pacotes activos, lançamento como trabalho, processo `exec` do plugin | worker / processo do trabalho |
+
+Regras: só a biblioteca padrão, sem dependências de IA; os módulos importam o bootstrap (`import pk_aiimage_agent as boot`); nenhum trabalho pesado corre no processo do agente.
+
+**Bootstrap autónomo.** O supervisor estável (`~/.local/share/pk-aiimage/pk_aiimage_agent.py`) tem sempre os módulos embebidos na linha `BUNDLE = "…"` (base64 de JSON `{nome: base64}`): o instalador vem assim do PK (`__PK_BUNDLE__`), e `confirm_health` reescreve-o com os módulos da release confirmada. Se `releases/` desaparecer, o supervisor reconstrói a release com esses módulos (`adopted`) e o PK volta a enviar a assinada.
+
+**Compatibilidade.** Os nomes dos ficheiros da release não têm `/` (a 2.0 recusa-os), por isso um agente 2.0.0 instala a 2.1 pelo seu próprio mecanismo; o filho já é a 2.1 e promove o supervisor. Os agentes 1.0 migram pelo `agent_update` (script com os módulos embebidos). O `state.json` e o `agent.json` não mudaram de formato; rollback 2.1 → 2.0 funciona (a 2.0 continua em `releases/`).
 
 ## 2. Modelo de dados (MySQL)
 
@@ -35,10 +57,12 @@ Criado/migrado pela própria API quando `aiimg_settings.schema` ≠ `AI_SCHEMA` 
 
 | Tabela | Conteúdo |
 |---|---|
-| `aiimg_servers` | id, owner_id, name, notes, run_as, pair_code/pair_expires (uso único, 24 h), `token_hash` (sha256 do `pka_…`), hostname/os_info/agent_user/agent_version, `proto` (1 = agente 1.0, 2 = 2.x), `release_version`, `release_sha` (sha256 do manifesto em uso; NULL = sem assinatura), `metrics_json`, `runtime_json` (normalizados), `updates_paused`, `failed_version`, `clear_failed`, last_ip/last_seen/paired_at. Colunas antigas sem uso: `agent_sha`, `update_fail_sha`, `update_msg` |
+| `aiimg_servers` | id, owner_id, name, notes, run_as, pair_code/pair_expires (uso único, 24 h), `token_hash` (sha256 do `pka_…`), hostname/os_info/agent_user/agent_version, `proto` (1 = agente 1.0, 2 = 2.x), `release_version`, `release_sha` (sha256 do manifesto em uso; NULL = sem assinatura), `metrics_json`, `runtime_json` (normalizados), `updates_paused`, `failed_version`, `clear_failed`, `clear_pkg_failed`, last_ip/last_seen/paired_at. Colunas antigas sem uso: `agent_sha`, `update_fail_sha`, `update_msg` |
 | `aiimg_releases` | version (única), `manifest` (texto exacto assinado), `manifest_sha`, `signature` (base64 Ed25519), status `draft/testing/approved/retired`, urgent, notes, `canary_server_id`, `test_ok`, `test_result`, created_by/at, approved_by/at |
 | `aiimg_release_files` | (release_id, name) → sha256, content (MEDIUMBLOB, imutável) |
 | `aiimg_history` | server_id, `eid` (id do evento; único por servidor), at, type, version, from_version, detail. Máx. 500 por servidor (limpeza ocasional) |
+| `aiimg_packages` | name, version (únicos juntos), `manifest` (texto assinado), `manifest_sha`, `signature`, status `draft/approved/retired`, notes, created_by/at, approved_by/at |
+| `aiimg_package_files` | (package_id, name) → sha256, content (MEDIUMBLOB, máx. 16 MB por ficheiro). `name` pode ter subpastas |
 | `aiimg_settings` | `schema`, `updates_paused` (pausa global) |
 
 Também lê `admin_users` (administradores) e `user_tokens` (nomes).
@@ -55,7 +79,7 @@ Também lê `admin_users` (administradores) e `user_tokens` (nomes).
 
 ### 4.1 Emparelhamento
 1. Web `create` → servidor com `pair_code`.
-2. No servidor: `curl '<api>?action=installer&code=…' -o pk_aiimage_agent.py && python3 pk_aiimage_agent.py --install` (ou `sudo … --install --user NOME`). O instalador é o agente da última release aprovada (ou do disco, se não houver) com `__PK_API_URL__`, `__PK_PAIR_CODE__`, `__PK_DEVICE__`, `__PK_RUN_AS__`, `__PK_PUBKEY__` preenchidos.
+2. No servidor: `curl '<api>?action=installer&code=…' -o pk_aiimage_agent.py && python3 pk_aiimage_agent.py --install` (ou `sudo … --install --user NOME`). O instalador é o bootstrap da última release aprovada (ou do disco, se não houver) com `__PK_API_URL__`, `__PK_PAIR_CODE__`, `__PK_DEVICE__`, `__PK_RUN_AS__`, `__PK_PUBKEY__` e `__PK_BUNDLE__` (os outros ficheiros da release) preenchidos — continua a ser um só ficheiro.
 3. `pair` troca o código por um token. O agente grava `~/.config/pk-aiimage/agent.json` (0600), regista-se como release actual (`adopted`, sem assinatura) e cria o serviço systemd `pk-aiimage-agent` (`ExecStart=… ~/.local/share/pk-aiimage/pk_aiimage_agent.py --run`).
 4. No 1.º heartbeat o PK oferece a release assinada; o agente reinstala-a pelo processo normal (§4.3).
 
@@ -93,7 +117,22 @@ oferta ─▶ ocupado e não urgente? ─sim─▶ deferred (evento uma vez; ten
 `failed[v]` não é tentada outra vez até a resposta trazer `clear_failed: v` ("Tentar de novo"). Os processos do worker nunca são terminados: não são filhos do agente.
 
 ### 4.5 Compatibilidade com o agente 1.0
-O 1.0 não envia `proto`. O PK responde com `update {version, sha256}` (sha256 do script gerado); o 1.0 descarrega `agent_update`, confere sha256 + `compile()`, substitui-se e faz `execv … --run`. A 2.x arranca como supervisor, regista-se (`adopted`) com o mesmo `agent.json` (token mantido), fixa a chave pública embebida no script e o PK reenvia-lhe a release assinada. Se o 1.0 reportar `update_error`, essa versão fica `failed_version`.
+O 1.0 não envia `proto`. O PK responde com `update {version, sha256}` (sha256 do script gerado, com os módulos embebidos); o 1.0 descarrega `agent_update`, confere sha256 + `compile()`, substitui-se e faz `execv … --run`. A 2.x arranca como supervisor, regista-se (`adopted`) com o mesmo `agent.json` (token mantido), fixa a chave pública embebida no script e o PK reenvia-lhe a release assinada. Se o 1.0 reportar `update_error`, essa versão fica `failed_version`.
+
+### 4.6 Pacotes e plugins (agente 2.1+)
+```
+assets/aiimage/packages/<nome>/package.json + ficheiros ──package_create──▶ draft ──package_approve──▶ approved ──package_retire──▶ retired
+```
+- `package.json`: `{"name", "version", "description", "requires": {"python", "agent", "platform", "min_free_mb", "commands"}, "plugins": {"<id>": {"module", "function", "kind": "train|infer", "description"}}}`. Ficheiros: tudo na pasta excepto `package.json`, `__pycache__/`, `*.pyc` e ocultos; até 5 níveis de subpastas.
+- `package_create` (admin) exige versão maior que as existentes desse nome; o manifesto é assinado com a mesma chave das releases.
+- A cada heartbeat de um agente com a feature `packages` (e sem pausa global/do servidor), o PK envia `packages_wanted` (nomes com versão aprovada) e as ofertas da **última versão aprovada** de cada nome que o agente não tem activa com o mesmo `manifest_sha` e que não falhou lá.
+- O agente valida (assinatura, `product: pk-aiimage-package`, nome/versão, requisitos, sha256/tamanho/sintaxe), instala em `packages/<nome>/<versão>/` (atómico), muda o symlink `current` **sem reiniciar** e guarda a versão anterior (e qualquer versão usada por um trabalho em curso). Nome fora de `packages_wanted` → desactivado (`current` removido).
+- Eventos: `pkginstalled`, `pkgfailed`, `pkgremoved` (`version` = versão do pacote, `detail` começa por `<nome>:`). "Repetir pacotes" (`retry_update {packages: true}`) → `clear_pkg_failed`.
+
+**Plugins.** `fn(params: dict, ctx) -> dict`, sempre num trabalho próprio: `pk_aiimage_worker.py plugin <pacote>.<id> --params JSON` → `pkagent_tasks.launch([python, pkagent_plugins.py, exec, <job>])`. O processo do plugin acrescenta a pasta do pacote ao `sys.path` e chama a função; `ctx` = `job_id`, `workdir` (`data/results/<job>/`), `data_dir`, `log(msg)` (vai para `jobs/<job>.log`), `progress(pct, msg)` (no máx. 1 escrita / 2 s em `jobs/<job>.json`), `model_path(nome, versão)`. Resultado em `jobs/<job>.result.json`. O trabalho guarda `package_dir`, por isso continua a funcionar se o pacote for actualizado ou desactivado entretanto.
+
+### 4.7 Execução independente
+Os trabalhos (comandos, treino, plugins) nunca são filhos do agente: `launch()` faz duplo fork + `setsid`; um processo monitor pequeno espera pelo comando e regista o estado final. O serviço usa `KillMode=process`: `systemctl restart/stop` só termina o supervisor (que termina o filho do agente); os trabalhos continuam. O filho do agente termina se o supervisor morrer (não fica órfão a duplicar heartbeats). Serviços de utilizador antigos são corrigidos no arranque (`check_unit`); os de sistema aparecem em Installations como "trabalhos param com o serviço" até serem reinstalados.
 
 ## 5. Contratos PK ↔ agente
 
@@ -123,9 +162,19 @@ Todos os pedidos do agente: `POST <api>?action=<acção>`, corpo JSON, `User-Age
   "release": {"current": "2.0.0", "current_sha": "<sha256 do manifesto|null>", "previous": "1.9.0",
               "pending": null, "failed": ["2.0.1"], "deferred": null},
   "events": [{"id": "<16 hex>", "at": 1765880100, "type": "healthy", "version": "2.0.0", "from": "1.9.0", "detail": "…"}],
-  "status_only": 0
+  "status_only": 0,
+
+  "features": ["packages", "plugins"],                                         // ── a partir da 2.1 ──
+  "packages": {"imgtools": {"version": "1.0.0", "sha": "<sha256 do manifesto>", "active": true, "failed": ["0.9.0"]}},
+  "plugins": [{"id": "imgtools.image_stats", "package": "imgtools", "version": "1.0.0", "kind": "infer", "description": "…"}],
+  "storage": {"disk": {"total": 1e12, "free": 4e11},
+              "areas": {"datasets": {"bytes": 0, "files": 0, "complete": true}, "models": {…}, "results": {…}, "cache": {…}},
+              "scanned_at": 1765880100},
+  "models": {"count": 1, "items": [{"name": "yolo", "version": "1", "framework": "onnx", "size": 12345, "created": 1765880100}]},
+  "install": {"mode": "user|system|none", "kill_mode": "process|control-group|null", "systemd": true}
 }
 ```
+Os trabalhos (`jobs[]`) da 2.1 trazem também `kind: "plugin"|…`, `plugin` (id) e `progress {pct, msg}`.
 Unidades: memória/disco em bytes, `mem_used`/`mem_total` das GPUs em MiB, `temp` em °C, tempos em segundos Unix. `status_only: 1` (`--status`) não altera o estado no PK nem recebe ofertas.
 
 Tipos de evento do agente: `adopted`, `installed`, `healthy`, `deferred`, `failed`, `rollback` (`version` = para onde voltou, `from` = a que falhou), `crash`. O PK acrescenta os seus: `paired`, `test`, `paused`, `resumed`, `retry`, `revoked`. Eventos repetidos (mesmo `id`) são confirmados mas não têm efeito.
@@ -137,6 +186,7 @@ Resposta:
  "release": {"version": "2.0.2", "manifest": "<texto JSON assinado>", "signature": "<base64 64 bytes>", "urgent": false}}
 ```
 `clear_failed` e `release` são opcionais. O agente remove do `state.json` os eventos em `ack_events`.
+Para agentes com a feature `packages` (sem pausas): `"packages_wanted": ["imgtools"]`, `"packages": [{"name": "imgtools", "version": "1.0.0", "manifest": "<texto assinado>", "signature": "<base64>"}]` e, opcional, `"clear_pkg_failed": true`.
 
 ### `agent_poll` — agente 1.0 (sem `proto`)
 Pedido: `{"hostname", "os", "user", "version": "1.0", "template_sha", "metrics", "update_error"?}`
@@ -144,6 +194,18 @@ Resposta: `{"ok": true, "interval": 30, "ack_events": [], "update": {"version": 
 
 ### `agent_release_file`
 `{"version": "2.0.2", "name": "pk_aiimage_worker.py"}` → `200 application/octet-stream` (bytes exactos do manifesto) · `404` se a release não estiver `testing`/`approved` ou o ficheiro não existir.
+
+### `agent_package_file` (2.1+)
+`{"name": "imgtools", "version": "1.0.0", "file": "imgtools.py"}` → `200 application/octet-stream` · `404` se o pacote não estiver `approved` ou o ficheiro não existir.
+
+### Manifesto de pacote (texto assinado)
+```json
+{"product": "pk-aiimage-package", "schema": 1, "name": "imgtools", "version": "1.0.0", "description": "…",
+ "created_at": "…", "files": [{"name": "imgtools.py", "sha256": "…", "size": 4100}],
+ "requires": {"python": "3.6", "agent": "2.1.0", "min_free_mb": 5},
+ "plugins": {"image_stats": {"module": "imgtools", "function": "image_stats", "kind": "infer", "description": "…"}}}
+```
+Gerado por `ai_build_package_manifest()`.
 
 ### `agent_update` (só 1.0)
 `{}` → `200 text/x-python` + header `X-PK-Agent-Sha256` · `409` sem alvo.
@@ -153,7 +215,8 @@ Resposta: `{"ok": true, "interval": 30, "ack_events": [], "update": {"version": 
 {"product": "pk-aiimage-agent", "schema": 1, "version": "2.0.2", "entry": "pk_aiimage_agent.py",
  "created_at": "2026-12-16T21:58:16+00:00",
  "files": [{"name": "pk_aiimage_agent.py", "sha256": "…", "size": 43912},
-           {"name": "pk_aiimage_worker.py", "sha256": "…", "size": 6120}],
+           {"name": "pk_aiimage_worker.py", "sha256": "…", "size": 6120},
+           {"name": "pkagent_comm.py", "sha256": "…", "size": 4200}, "… (um por módulo)"],
  "requires": {"python": "3.6", "platform": "linux", "min_free_mb": 50}}
 ```
 Gerado por `ai_build_manifest()`. `requires` vem das constantes `REQUIRES_PYTHON`, `REQUIRES_PLATFORM`, `REQUIRES_FREE_MB` do agente; o agente aceita também `requires.commands` (lista de executáveis). Assinatura = Ed25519 sobre os bytes UTF-8 do texto exacto.
@@ -167,11 +230,13 @@ Gerado por `ai_build_manifest()`. `requires` vem das constantes `REQUIRES_PYTHON
 |---|---|
 | `~/.config/pk-aiimage/agent.json` (0600) | `api_url`, `token`, `server_id`, `name`, `pair_code_used`, `release_pubkey` |
 | `~/.config/pk-aiimage/state.json` (+ `state.lock`) | `current`, `current_sha`, `previous`, `pending{version,sha,started,tries}`, `failed{versão: motivo}`, `deferred`, `events[]` (≤100), `crashes[]` |
-| `~/.local/share/pk-aiimage/pk_aiimage_agent.py` | supervisor estável (o que o systemd arranca) |
-| `~/.local/share/pk-aiimage/releases/<v>/` | ficheiros da release + `manifest.json` + `manifest.sig` (guarda actual, anterior e pendente) |
+| `~/.local/share/pk-aiimage/pk_aiimage_agent.py` | supervisor estável (o que o systemd arranca), com os módulos embebidos |
+| `~/.local/share/pk-aiimage/releases/<v>/` | bootstrap + `pkagent_*.py` + worker + `manifest.json` + `manifest.sig` (guarda actual, anterior e pendente) |
+| `~/.local/share/pk-aiimage/packages/<nome>/<versão>/`, `…/<nome>/current`, `packages/index.json` | pacotes instalados, versão activa, estado (`version`, `sha`, `previous`, `active`, `failed{v: motivo}`) |
+| `~/.local/share/pk-aiimage/data/{datasets,models,results,cache}/` | dados; `models/<nome>/<versão>/model.json`; `results/<job>/` (saída dos plugins) |
 | `~/.local/share/pk-aiimage/current` | symlink → `releases/<actual>` (caminho estável do worker) |
-| `~/.local/share/pk-aiimage/jobs/<id>.json` / `.log` | `{id, name, kind, cmd, cwd, status: starting|running|done|failed, pid, monitor_pid, started, ended, exit_code, worker}` |
-| `~/.config/systemd/user/` ou `/etc/systemd/system/pk-aiimage-agent.service` | serviço (`Restart=always`, `RestartPreventExitStatus=3`) |
+| `~/.local/share/pk-aiimage/jobs/<id>.json` / `.log` / `.params.json` / `.result.json` | `{id, name, kind, cmd, cwd, status: starting|running|done|failed, pid, monitor_pid, started, ended, exit_code, worker, plugin?, package?, package_version?, package_dir?, progress?}` |
+| `~/.config/systemd/user/` ou `/etc/systemd/system/pk-aiimage-agent.service` | serviço (`Restart=always`, `RestartPreventExitStatus=3`, `KillMode=process`) |
 
 Variáveis para testes: `PK_AIIMAGE_CONFIG_DIR`, `PK_AIIMAGE_INSTALL_DIR`.
 
@@ -220,16 +285,18 @@ Custo: leitura de 3–4 ficheiros pequenos de `/proc` + um JSON de ≤ ~7 KB (< 
 4. **Downgrade**: retirar uma release faz os servidores voltarem à aprovada anterior (intencional); não há bloqueio de versões antigas além do estado `retired`.
 5. **HTTP sem TLS** é aceite (com aviso); não há fixação do certificado do PK.
 6. **Escala**: `list` (a cada 20 s por browser aberto) faz ~3 consultas por servidor (`ai_target`) e lê todas as releases; adequado para dezenas de servidores, não centenas.
-7. **systemd**: `systemctl restart pk-aiimage-agent` termina processos lançados *pelo* serviço; os trabalhos do worker lançados num terminal ficam fora dele. Se no futuro o agente lançar trabalhos, deve usar `systemd-run --user --scope` ou equivalente.
-8. **Manutenção**: o código de emparelhamento está repetido em `api/shell.php`, `api/broker.php` e `api/aiimage.php`; colunas antigas (`agent_sha`, `update_fail_sha`, `update_msg`) ficam por compatibilidade.
-9. **UI**: erros do polling (ex.: sessão expirada) não aparecem; só a acção seguinte mostra o erro.
+7. **systemd**: com `KillMode=process` (2.1) os trabalhos sobrevivem a `systemctl restart/stop`, mas ficam no cgroup do serviço (limites de memória/CPU do serviço aplicam-se-lhes). Se forem precisos limites próprios, usar `systemd-run --user --scope` no `pkagent_tasks.launch`.
+8. **Pacotes**: não têm canário nem rollback automático (um plugin partido só falha os seus trabalhos; retira-se a versão no PK). Correm com o utilizador do agente: um pacote aprovado é código executado nos servidores — a mesma confiança que uma release.
+9. **Serviços de sistema antigos** (`/etc/systemd/system`, instalados com a 2.0) mantêm `KillMode=control-group` até serem reinstalados com sudo: aí parar o serviço termina os trabalhos lançados a partir dele.
+10. **Manutenção**: o código de emparelhamento está repetido em `api/shell.php`, `api/broker.php` e `api/aiimage.php`; colunas antigas (`agent_sha`, `update_fail_sha`, `update_msg`) ficam por compatibilidade.
+11. **UI**: erros do polling (ex.: sessão expirada) não aparecem; só a acção seguinte mostra o erro.
 
 ## 9. Testes
 
 | Teste | O que usa | Corre sem MySQL |
 |---|---|---|
-| `tests/aiimage/test_agent_e2e.py` | processos reais do agente 1.0 → 2.x + worker; PK simulado com o contrato de §5; assinaturas do PHP real (`sign_helper.php` → `ai_build_manifest`/`ai_sign`) | sim (≈ 4 min) |
-| `tests/aiimage/test_api_integration.py` | `api/aiimage.php` real servido por `php -S` com uma BD de teste MySQL/MariaDB + agente real instalado pelo instalador da API | não — precisa de `PK_TEST_DB_*`, `pdo_mysql`, `sodium` |
+| `tests/aiimage/test_agent_e2e.py` | processos reais: 1.0 → 2.1 e 2.0.0 → 2.1, actualizações/rollback, pacotes, plugin, reconstrução pelo supervisor estável; PK simulado com o contrato de §5; manifestos, módulos embebidos e assinaturas do PHP real (`sign_helper.php`) | sim (≈ 5 min) |
+| `tests/aiimage/test_api_integration.py` | `api/aiimage.php` real servido por `php -S` com uma BD de teste MySQL/MariaDB (releases, pacotes, normalização, permissões, canal 1.0) + agente real instalado pelo instalador da API, que recebe a release e um pacote | não — precisa de `PK_TEST_DB_*`, `pdo_mysql`, `sodium` |
 | `tests/aiimage/test_pk_stats.php` | `ai_pk_stats()` com um `/proc` simulado (médias, rede, cache, reinício) e com o `/proc` real | sim |
 | `tests/aiimage/ui_harness.py` | `tabs/aiimage.php` + módulos com API simulada, servido em 127.0.0.1 para testar no browser | sim (manual) |
 | `tests/aiimage/run_all.sh` | lint + os dois primeiros (o da API é saltado, código 77, sem BD) | — |

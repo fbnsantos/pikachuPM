@@ -38,17 +38,19 @@ mods = subprocess.run(["php", "-m"], stdout=subprocess.PIPE, universal_newlines=
 if "pdo_mysql" not in mods or "sodium" not in mods:
     skip("o php-cli precisa de pdo_mysql e sodium.")
 
-spec = importlib.util.spec_from_file_location("agent", os.path.join(REPO, "assets", "aiimage", "pk_aiimage_agent.py"))
-agent = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(agent)
+sys.path.insert(0, os.path.join(REPO, "assets", "aiimage"))
+import pk_aiimage_agent as agent   # noqa: E402
+import pkagent_updates as upd      # noqa: E402
 
 # ── webroot temporário ──
 W = tempfile.mkdtemp(prefix="aiimg-api-")
 os.makedirs(os.path.join(W, "api"))
 os.makedirs(os.path.join(W, "assets", "aiimage"))
 shutil.copy(os.path.join(REPO, "api", "aiimage.php"), os.path.join(W, "api"))
-for n in ("pk_aiimage_agent.py", "pk_aiimage_worker.py"):
-    shutil.copy(os.path.join(REPO, "assets", "aiimage", n), os.path.join(W, "assets", "aiimage"))
+for n in os.listdir(os.path.join(REPO, "assets", "aiimage")):
+    if n.endswith(".py"):
+        shutil.copy(os.path.join(REPO, "assets", "aiimage", n), os.path.join(W, "assets", "aiimage"))
+shutil.copytree(os.path.join(REPO, "assets", "aiimage", "packages"), os.path.join(W, "assets", "aiimage", "packages"))
 SK = subprocess.check_output(["php", "-r", "echo base64_encode(sodium_crypto_sign_secretkey(sodium_crypto_sign_keypair()));"]).decode()
 q = lambda v: "'" + v.replace("\\", "\\\\").replace("'", "\\'") + "'"
 open(os.path.join(W, "config.php"), "w").write("<?php\n$db_host=%s; $db_name=%s; $db_user=%s; $db_pass=%s;\ndefine('PK_AIIMAGE_SIGNING_KEY', %s);\n"
@@ -132,6 +134,10 @@ try:
     lst = call(admin, "list")[1]
     ok(c == 200 and isinstance(inst, bytes) and ('PAIR_CODE = "%s"' % code).encode() in inst and b"__PK_PUBKEY__" not in inst,
        "instalador com código, URL e chave pública preenchidos")
+    bm = __import__("re").search(rb'^BUNDLE = "([^"]*)"', inst, __import__("re").M)
+    mods = sorted(json.loads(base64.b64decode(bm.group(1)))) if bm else []
+    ok("pkagent_comm.py" in mods and "pk_aiimage_worker.py" in mods and "pk_aiimage_agent.py" not in mods,
+       "instalador traz os módulos embebidos (%d)" % len(mods))
     ok(call(ANON, "installer", params={"code": "errado"})[0] == 404, "instalador com código errado → 404")
     ok(call(ANON, "pair", {"code": "errado"}, header=False)[0] == 404, "pair com código errado → 404")
     c, p, _ = call(ANON, "pair", {"code": code, "hostname": "gpu01", "os": "Linux", "user": "ai", "version": "2.0.0", "proto": 2}, header=False)
@@ -165,14 +171,14 @@ try:
     r = ag(TOK, "agent_poll", beat)[1]
     off = r.get("release")
     ok(off and off["version"] == V, "canário recebe a oferta")
-    ok(agent.ed25519_verify(base64.b64decode(PUB), off["manifest"].encode(), base64.b64decode(off["signature"])), "assinatura da API verifica no agente")
+    ok(upd.ed25519_verify(base64.b64decode(PUB), off["manifest"].encode(), base64.b64decode(off["signature"])), "assinatura da API verifica no agente")
     MSHA = hashlib.sha256(off["manifest"].encode()).hexdigest()
     man = json.loads(off["manifest"])
     for f in man["files"]:
         c, data, _ = ag(TOK, "agent_release_file", {"version": V, "name": f["name"]})
         ok(c == 200 and hashlib.sha256(data).hexdigest() == f["sha256"] and len(data) == f["size"], "ficheiro %s confere com o manifesto" % f["name"])
     ok(ag(TOK, "agent_release_file", {"version": V, "name": "../config.php"})[0] == 404, "agent_release_file só serve ficheiros da release")
-    ok(agent.verify_offer(off, PUB)[1] == MSHA, "verify_offer do agente aceita a oferta da API")
+    ok(upd.verify_offer(off, PUB)[1] == MSHA, "verify_offer do agente aceita a oferta da API")
 
     ev = {"id": "a1b2c3d4e5f60708", "at": int(time.time()), "type": "healthy", "version": V, "from": "1.0", "detail": "ok"}
     r = ag(TOK, "agent_poll", dict(beat, events=[ev], release={"current": V, "current_sha": MSHA}))[1]
@@ -184,6 +190,46 @@ try:
     ok(len(call(ana, "history", params={"id": s1["id"]})[1]["history"]) == n1, "evento reenviado não duplica (e outro utilizador lê o histórico)")
 
     ok(call(admin, "release_approve", {"id": RID})[0] == 200, "aprovar (teste ok)")
+    ok(len(man["files"]) >= 10 and all(__import__("re").match(upd.FLAT_NAME, f["name"]) for f in man["files"]),
+       "release com bootstrap + módulos (%d ficheiros, nomes aceites pela 2.0)" % len(man["files"]))
+
+    # pacotes
+    beatP = dict(beat, features=["packages", "plugins"], release={"current": V, "current_sha": MSHA})
+    ok(call(ana, "package_create", {"name": "imgtools"})[0] == 403, "não-admin não cria pacotes")
+    ok(call(admin, "package_create", {"name": "../x"})[0] == 400, "nome de pacote inválido → 400")
+    c, j, _ = call(admin, "package_create", {"name": "imgtools", "notes": "1.º"})
+    ok(c == 200 and j["version"] == "1.0.0", "criar pacote imgtools 1.0.0 a partir do disco")
+    PID = j["id"]
+    ok(call(admin, "package_create", {"name": "imgtools"})[0] == 409, "versão de pacote repetida → 409")
+    r = ag(TOK, "agent_poll", beatP)[1]
+    ok(r.get("packages") == [] and r.get("packages_wanted") == [], "rascunho de pacote não é oferecido")
+    ok(call(admin, "package_approve", {"id": PID})[0] == 200, "aprovar pacote")
+    ok("packages" not in ag(TOK, "agent_poll", beat)[1], "agente sem feature 'packages' (2.0) não recebe pacotes")
+    r = ag(TOK, "agent_poll", beatP)[1]
+    po = (r.get("packages") or [None])[0]
+    ok(po and po["name"] == "imgtools" and r["packages_wanted"] == ["imgtools"], "pacote aprovado oferecido")
+    pm, psha = upd.verify_signed(po["manifest"], po["signature"], PUB, "pk-aiimage-package", upd.PATH_NAME)
+    ok(pm["plugins"]["image_stats"]["function"] == "image_stats", "manifesto do pacote assinado, com plugins")
+    for f in pm["files"]:
+        c, data, _ = ag(TOK, "agent_package_file", {"name": "imgtools", "version": "1.0.0", "file": f["name"]})
+        ok(c == 200 and hashlib.sha256(data).hexdigest() == f["sha256"], "ficheiro do pacote %s confere" % f["name"])
+    ok(ag(TOK, "agent_package_file", {"name": "imgtools", "version": "9.9", "file": "imgtools.py"})[0] == 404, "versão inexistente → 404")
+    have = {"imgtools": {"version": "1.0.0", "sha": psha, "active": True, "failed": []}}
+    r = ag(TOK, "agent_poll", dict(beatP, packages=have, plugins=[{"id": "imgtools.image_stats", "version": "1.0.0", "kind": "infer",
+                                                                  "description": "<b>x</b>"}, {"id": "../mau"}]))[1]
+    ok(r["packages"] == [], "pacote já instalado → sem oferta")
+    rt = srv_of(admin, s1["id"])["runtime"]
+    ok(rt["packages"]["imgtools"]["active"] and [p["id"] for p in rt["plugins"]] == ["imgtools.image_stats"]
+       and "<" not in rt["plugins"][0]["description"], "pacotes/plugins reportados e normalizados")
+    failedP = {"imgtools": {"version": None, "sha": None, "active": False, "failed": ["1.0.0"]}}
+    ok(ag(TOK, "agent_poll", dict(beatP, packages=failedP))[1]["packages"] == [], "versão de pacote falhada não é oferecida")
+    call(admin, "retry_update", {"id": s1["id"], "packages": True})
+    r = ag(TOK, "agent_poll", dict(beatP, packages=failedP))[1]
+    ok(r.get("clear_pkg_failed") and r["packages"], "Repetir pacotes → clear_pkg_failed + oferta")
+    call(admin, "package_retire", {"id": PID})
+    r = ag(TOK, "agent_poll", dict(beatP, packages=have))[1]
+    ok(r["packages_wanted"] == [] and r["packages"] == [], "pacote retirado → deixa de ser desejado")
+    call(admin, "package_retire", {"id": PID})
     fev = {"id": "b1b2c3d4e5f60708", "at": int(time.time()), "type": "failed", "version": V, "from": "2.0.0", "detail": "x"}
     ag(TOK, "agent_poll", dict(beat, events=[fev]))
     ok(srv_of(admin, s1["id"])["failed_version"] == V and "release" not in ag(TOK, "agent_poll", beat)[1], "versão falhada não é oferecida")
@@ -205,8 +251,8 @@ try:
     r = ag(TOK2, "agent_poll", {"version": "1.0", "template_sha": "a" * 64, "metrics": {}})[1]
     ok(r.get("update", {}).get("version") == V, "agente 1.0 recebe update pelo canal antigo")
     c, script, hdr = ag(TOK2, "agent_update", {})
-    ok(c == 200 and hashlib.sha256(script).hexdigest() == r["update"]["sha256"] == hdr["X-PK-Agent-Sha256"] and PUB.encode() in script,
-       "agent_update: sha256 confere e traz a chave pública")
+    ok(c == 200 and hashlib.sha256(script).hexdigest() == r["update"]["sha256"] == hdr["X-PK-Agent-Sha256"] and PUB.encode() in script
+       and b"__PK_BUNDLE__" not in script, "agent_update: sha256 confere e traz a chave pública e os módulos")
     ag(TOK2, "agent_poll", {"version": "1.0", "update_error": "teste"})
     ok(srv_of(admin, s2["id"])["failed_version"] == V, "update_error do 1.0 → versão marcada falhada")
 
@@ -221,7 +267,13 @@ try:
     os.makedirs(home)
     instp = os.path.join(home, "pk_aiimage_agent.py")
     urllib.request.urlretrieve(s3["installer_url"], instp)
-    env = dict(os.environ, HOME=home)
+    env = dict(os.environ, HOME=home, PYTHONDONTWRITEBYTECODE="1")
+
+    # (a versão 1.0.0 já existe e está retirada: cria-se uma 1.0.1 no webroot para o agente real a receber)
+    pj = os.path.join(W, "assets", "aiimage", "packages", "imgtools", "package.json")
+    pm = json.load(open(pj)); pm["version"] = "1.0.1"; json.dump(pm, open(pj, "w"))
+    PID2 = call(admin, "package_create", {"name": "imgtools"})[1]["id"]
+    call(admin, "package_approve", {"id": PID2})
     logp = os.path.join(W, "agent.log")
     proc = subprocess.Popen([sys.executable, instp], env=env, stdout=open(logp, "w"), stderr=subprocess.STDOUT)
     t0 = time.time()
@@ -233,6 +285,12 @@ try:
     ok(st.get("up_to_date") and st.get("signed"), "agente real: emparelhou, recebeu a release assinada e confirmou (%ds)" % (time.time() - t0))
     h = [e["type"] for e in call(admin, "history", params={"id": s3["id"]})[1]["history"]]
     ok("paired" in h and "healthy" in h and "installed" in h, "histórico do agente real: %s" % h)
+    t0 = time.time()
+    while time.time() - t0 < 60 and not ((srv_of(admin, s3["id"]).get("runtime") or {}).get("plugins")):
+        time.sleep(1)
+    rt = srv_of(admin, s3["id"]).get("runtime") or {}
+    ok([p["id"] for p in rt.get("plugins") or []] == ["imgtools.image_stats"] and rt["packages"]["imgtools"]["version"] == "1.0.1",
+       "agente real instalou o pacote imgtools 1.0.1 e reporta o plugin")
     if FAILS:
         print(open(logp).read()[-2000:])
 

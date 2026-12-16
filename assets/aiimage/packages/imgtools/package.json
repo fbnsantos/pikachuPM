@@ -1,0 +1,14 @@
+{
+  "name": "imgtools",
+  "version": "1.0.0",
+  "description": "Ferramentas de imagem sem dependências externas (estatísticas de uma pasta de imagens).",
+  "requires": {"python": "3.6", "agent": "2.1.0", "min_free_mb": 5},
+  "plugins": {
+    "image_stats": {
+      "module": "imgtools",
+      "function": "image_stats",
+      "kind": "infer",
+      "description": "Conta imagens por formato e resume dimensões (PNG, JPEG, GIF, BMP, WebP) de uma pasta"
+    }
+  }
+}

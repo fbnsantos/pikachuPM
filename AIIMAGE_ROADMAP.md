@@ -23,6 +23,11 @@ Arquitectura e contratos: [AIIMAGE_ARCHITECTURE.md](AIIMAGE_ARCHITECTURE.md). Es
 - [x] Verificação de saúde, rollback automático, versões falhadas não repetidas
 - [x] Actualização adiada durante treino/inferência; modo urgente sem terminar processos
 - [x] Supervisor / agente de comunicação / worker separados
+- [x] **Agente modular (2.1)**: bootstrap pequeno (emparelhamento, supervisor, rollback) + módulos `pkagent_comm`, `updates`, `monitor`, `install`, `tasks`, `storage`, `models`, `packages`, `plugins`; instalador continua a ser um só ficheiro (módulos embebidos); compatível com agentes 1.0 e 2.0 instalados
+- [x] **Pacotes Python versionados e assinados** distribuídos pelo PK (Agent Updates → Pacotes), instalados sem reiniciar o agente; pacote de exemplo `imgtools`
+- [x] **Plugins de processamento** (`fn(params, ctx)`) a correr sempre como trabalhos independentes, com progresso e resultado
+- [x] Registo local de modelos e pastas de dados (`data/`), ocupação reportada ao PK
+- [x] Trabalhos sobrevivem a reinícios do serviço (`KillMode=process`; serviços de utilizador antigos corrigidos sozinhos)
 - [x] Migração automática dos agentes 1.0 mantendo o emparelhamento
 - [x] Testes de integração (agente ponta a ponta; API real com MySQL de teste; simulador da UI)
 
@@ -44,12 +49,14 @@ Arquitectura e contratos: [AIIMAGE_ARCHITECTURE.md](AIIMAGE_ARCHITECTURE.md). Es
 | Settings | preferências da aplicação | — |
 
 ### Próximos passos técnicos
-1. **Lançar trabalhos a partir do PK** (base de Training/Pipelines): fila de trabalhos no PK, entregue no heartbeat; o agente chama o worker (de preferência com `systemd-run --user --scope`, para o trabalho sobreviver a um reinício do serviço); saída por blocos para o PK.
-2. **Assinatura fora do PK**: chave privada offline; o PK só guarda o manifesto e a assinatura (riscos 1 e 2 da arquitectura).
-3. **Rotação de chave**: manifesto com `next_pubkey` assinado pela chave actual.
-4. Mostrar na UI quando o polling falha (sessão expirada, PK sem BD).
-5. Juntar o emparelhamento comum de Shell remota / MQTT & WebRTC / AI Image numa biblioteca.
-6. Remover as colunas antigas da 1.0 quando não houver agentes 1.0.
+1. **Lançar trabalhos e plugins a partir do PK** (base de Training/Pipelines): fila no PK entregue no heartbeat → `pkagent_plugins.run()` / `pkagent_tasks.launch()` (já existem e já correm à parte); saída e resultados por blocos para o PK.
+2. **Pacotes**: teste num servidor (canário) antes de aprovar, como nas releases; dependências entre pacotes; mostrar o resultado dos plugins no PK.
+3. **Modelos**: sincronizar o registo local com o Storage (S3) do PK.
+4. **Assinatura fora do PK**: chave privada offline; o PK só guarda o manifesto e a assinatura (riscos 1 e 2 da arquitectura).
+5. **Rotação de chave**: manifesto com `next_pubkey` assinado pela chave actual.
+6. Mostrar na UI quando o polling falha (sessão expirada, PK sem BD).
+7. Juntar o emparelhamento comum de Shell remota / MQTT & WebRTC / AI Image numa biblioteca.
+8. Remover as colunas antigas da 1.0 quando não houver agentes 1.0.
 
 ## Precisa de validação num servidor real
 
@@ -59,7 +66,9 @@ Nada disto foi testado fora de WSL com PK simulado:
 - [ ] A API em produção: versão do MySQL/MariaDB (ENUM, `INSERT IGNORE`, `REPLACE`), extensão **sodium** no PHP, permissão de escrita em `files/aiimage/`, cópia de segurança da chave.
 - [ ] Apache/nginx + PHP-FPM a passar `Authorization` ou `X-PK-Agent-Token`, HTTPS com certificado real e `X-Forwarded-Proto` atrás de proxy (o URL do instalador vem de `HTTP_HOST` + `SCRIPT_NAME`).
 - [ ] Instalação com systemd: serviço de utilizador (com `loginctl enable-linger`), serviço de sistema com `--user`/`--create-user`, arranque depois de reboot, `--uninstall`.
-- [ ] Migração de um agente 1.0 **já instalado como serviço** para a 2.x (o teste cobre o processo, não o systemd).
+- [ ] Migração de agentes 1.0 e 2.0.0 **já instalados como serviço** para a 2.1 modular (o teste cobre os processos, não o systemd): confirmar que o supervisor estável passa a ter os módulos embebidos e que o serviço de utilizador recebe `KillMode=process`.
+- [ ] Serviço de sistema reinstalado com `sudo … --install --user …` (KillMode=process) e um treino longo a sobreviver a `systemctl restart pk-aiimage-agent`.
+- [ ] Criar/aprovar o pacote `imgtools` no PK real (pastas `assets/aiimage/packages/` legíveis pelo PHP, tamanho em `aiimg_package_files`) e correr o plugin num servidor com imagens reais.
 - [ ] `nvidia-smi` em máquinas reais: várias GPUs, MIG, drivers sem `temperature.gpu`, processos de outros utilizadores em `--query-compute-apps`, máquinas sem GPU.
 - [ ] Treino longo real durante uma actualização normal (adia) e urgente (não interrompe); trabalhos do worker lançados por SSH num servidor com serviço de sistema.
 - [ ] Rede instável / PK em baixo nos 5 min a seguir a uma actualização (deve reverter e recuperar com "Tentar de novo").

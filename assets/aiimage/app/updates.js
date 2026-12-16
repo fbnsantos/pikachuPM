@@ -4,8 +4,11 @@
   let el = null;
   const ST = {draft: ['secondary', 'rascunho'], testing: ['info', 'em teste'], approved: ['success', 'aprovada'], retired: ['dark', 'retirada']};
   const EV = {installed: 'instalada', healthy: 'saudável', rollback: 'rollback', failed: 'falhou', deferred: 'adiada', adopted: 'registada',
-              paired: 'emparelhado', test: 'em teste', paused: 'suspenso', resumed: 'retomado', retry: 'nova tentativa', revoked: 'revogado', crash: 'terminou'};
-  const EVC = {healthy: 'success', rollback: 'danger', failed: 'danger', deferred: 'warning', installed: 'info', crash: 'danger'};
+              paired: 'emparelhado', test: 'em teste', paused: 'suspenso', resumed: 'retomado', retry: 'nova tentativa', revoked: 'revogado', crash: 'terminou',
+              pkginstalled: 'pacote instalado', pkgfailed: 'pacote falhou', pkgremoved: 'pacote desactivado'};
+  const EVC = {healthy: 'success', rollback: 'danger', failed: 'danger', deferred: 'warning', installed: 'info', crash: 'danger',
+               pkginstalled: 'info', pkgfailed: 'danger', pkgremoved: 'secondary'};
+  const PST = {draft: ['secondary', 'rascunho'], approved: ['success', 'aprovado'], retired: ['dark', 'retirado']};
 
   function srvState(s) {
     if (!s.paired) return '<span class="ai-meta">por emparelhar</span>';
@@ -58,6 +61,8 @@
             <td class="text-end text-nowrap">${admin ? actions(r, paired) : ''}</td></tr>`;
         }).join('')}</tbody></table></div>` : '<div class="ai-empty mb-3">Ainda não há releases. Os agentes só se actualizam a partir de releases aprovadas.</div>'}
 
+      ${packagesHtml(d, admin)}
+
       <h6 class="mt-3">Servidores</h6>
       ${paired.length ? `<div class="table-responsive"><table class="table table-sm align-middle">
         <thead><tr><th>Servidor</th><th>Em uso</th><th>Alvo</th><th>Estado</th><th></th></tr></thead><tbody>
@@ -65,13 +70,40 @@
           <td><span class="ai-dot ${A.stateOf(s)[0]}"></span> ${esc(s.name)}</td>
           <td>v${esc(s.release_version || s.agent_version || '?')}${s.proto >= 2 && !s.signed ? ' <span class="ai-meta" title="Instalada pelo instalador/migração; o PK envia a versão assinada">(sem assinatura)</span>' : ''}</td>
           <td>${s.target_version ? 'v' + esc(s.target_version) : '—'}</td>
-          <td>${srvState(s)}</td>
+          <td>${srvState(s)}${pkgState(s)}</td>
           <td class="text-end text-nowrap">
             <button class="btn btn-sm btn-link" data-act="history" data-id="${s.id}"><i class="bi bi-clock-history"></i> Histórico</button>
             ${s.can_manage && s.failed_version ? `<button class="btn btn-sm btn-outline-warning" data-act="retry" data-id="${s.id}">Tentar de novo</button>` : ''}
+            ${s.can_manage && pkgFailed(s).length ? `<button class="btn btn-sm btn-outline-warning" data-act="retrypkg" data-id="${s.id}">Repetir pacotes</button>` : ''}
             ${s.can_manage ? `<button class="btn btn-sm btn-outline-secondary" data-act="pause" data-id="${s.id}" data-p="${s.updates_paused ? 0 : 1}">${s.updates_paused ? '<i class="bi bi-play-fill"></i> Retomar' : '<i class="bi bi-pause-fill"></i> Suspender'}</button>` : ''}
           </td></tr>`).join('')}</tbody></table></div>` : '<div class="ai-meta">Sem servidores emparelhados.</div>'}
       <div class="ai-meta mt-2">Uma actualização normal espera que terminem os trabalhos do worker e os processos na GPU; uma release <em>urgente</em> instala na mesma, sem terminar esses processos (só o agente de comunicação reinicia).</div>`;
+  }
+  const pkgFailed = s => Object.entries(s.runtime?.packages || {}).filter(([, e]) => e.failed?.length).map(([n, e]) => n + ' ' + e.failed.join(', '));
+  function pkgState(s) {
+    const p = s.runtime?.packages;
+    if (s.proto < 2 || !(s.runtime?.features || []).includes('packages')) return '';
+    const act = Object.entries(p || {}).filter(([, e]) => e.active).map(([n, e]) => `${esc(n)} ${esc(e.version || '')}`);
+    const f = pkgFailed(s);
+    return `<div class="ai-meta">pacotes: ${act.length ? act.join(', ') : 'nenhum'}${f.length ? ` · <span class="text-danger">falharam: ${esc(f.join('; '))}</span>` : ''}</div>`;
+  }
+  function packagesHtml(d, admin) {
+    const P = d.packages || [], disk = d.disk_packages || [];
+    const newDisk = disk.filter(p => p.valid && p.is_new);
+    return `<h6 class="mt-3">Pacotes <span class="ai-meta fw-normal">— módulos Python adicionais (plugins de processamento) para agentes 2.1+, assinados com a mesma chave; instalam-se sem reiniciar o agente</span></h6>
+      ${admin && newDisk.length ? `<div class="mb-2">${newDisk.map(p => `<button class="btn btn-sm btn-primary me-1" data-act="pkgcreate" data-name="${esc(p.name)}"><i class="bi bi-plus-lg"></i> Criar pacote ${esc(p.name)} v${esc(p.version)}</button>`).join('')}</div>` : ''}
+      ${disk.filter(p => !p.valid).map(p => `<div class="text-danger small">assets/aiimage/packages/${esc(p.name)}/package.json inválido</div>`).join('')}
+      ${P.length ? `<div class="table-responsive"><table class="table table-sm align-middle">
+        <thead><tr><th>Pacote</th><th>Estado</th><th>Plugins</th><th>Requisitos</th><th>Criado</th><th></th></tr></thead><tbody>
+        ${P.map(p => { const [c, t] = PST[p.status] || ['light', p.status]; return `<tr>
+          <td><strong>${esc(p.name)}</strong> v${esc(p.version)}<div class="ai-meta">${esc(p.description)} · ${p.files} ficheiro(s), ${(p.size / 1024).toFixed(0)} KB · <code title="sha256 do manifesto">${esc(p.sha.slice(0, 12))}</code></div></td>
+          <td><span class="badge bg-${c}">${t}</span>${p.approved_at ? `<div class="ai-meta">${esc(p.approved_at)} · ${esc(p.approved_by || '')}</div>` : ''}</td>
+          <td class="small">${p.plugins.map(x => `<code>${esc(p.name)}.${esc(x)}</code>`).join('<br>') || '—'}</td>
+          <td class="small">${Object.entries(p.requires || {}).map(([k, v]) => `${esc(k)} ${esc(Array.isArray(v) ? v.join(' ') : v)}`).join('<br>')}</td>
+          <td class="small">${esc(p.created_at)}<div class="ai-meta">${esc(p.created_by)}</div></td>
+          <td class="text-end text-nowrap">${admin ? (p.status === 'draft' ? `<button class="btn btn-sm btn-success" data-act="pkgapprove" data-id="${p.id}"><i class="bi bi-check2"></i> Aprovar</button> ` : '')
+            + (p.status !== 'retired' ? `<button class="btn btn-sm btn-outline-dark" data-act="pkgretire" data-id="${p.id}">Retirar</button>` : '') : ''}</td></tr>`; }).join('')}
+        </tbody></table></div>` : `<div class="ai-meta mb-2">Sem pacotes. Um pacote é uma pasta <code>assets/aiimage/packages/&lt;nome&gt;/</code> com <code>package.json</code> (ver AIIMAGE_ARCHITECTURE.md).</div>`}`;
   }
   function actions(r, paired) {
     const out = [];
@@ -139,6 +171,18 @@
           await A.api('release_retire', {id}); break;
         case 'history': history(id); return;
         case 'retry': await A.api('retry_update', {id}); break;
+        case 'retrypkg': await A.api('retry_update', {id, packages: true}); break;
+        case 'pkgcreate': {
+          const notes = prompt('Notas do pacote ' + b.dataset.name + ' (o que muda):', '');
+          if (notes === null) return;
+          await A.api('package_create', {name: b.dataset.name, notes}); break;
+        }
+        case 'pkgapprove':
+          if (!confirm('Aprovar este pacote? É instalado em todos os servidores com agente 2.1+ (excepto os suspensos). A versão anterior do mesmo pacote deixa de ser oferecida.')) return;
+          await A.api('package_approve', {id}); break;
+        case 'pkgretire':
+          if (!confirm('Retirar este pacote? Se for a única versão aprovada, o pacote é desactivado nos servidores (os trabalhos em curso continuam).')) return;
+          await A.api('package_retire', {id}); break;
         case 'pause': await A.api('server_pause', {id, paused: b.dataset.p === '1'}); break;
         default: return;
       }

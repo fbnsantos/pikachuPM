@@ -1,18 +1,19 @@
 #!/usr/bin/env python3
 """
-Integração do agente AI Image (sem MySQL): processos reais do agente (supervisor + filho + worker) contra um
-PK simulado que implementa o contrato de AIIMAGE_ARCHITECTURE.md. Manifestos e assinaturas são gerados pelo
-código PHP real (tests/aiimage/sign_helper.php → api/aiimage.php: ai_build_manifest/ai_sign).
+Integração do agente AI Image (sem MySQL): processos reais do agente (supervisor + filho + worker + plugins)
+contra um PK simulado que implementa o contrato de AIIMAGE_ARCHITECTURE.md. Manifestos, assinaturas e módulos
+embebidos são gerados pelo código PHP real (tests/aiimage/sign_helper.php → api/aiimage.php).
 
-Requisitos: Linux (ou WSL), python3 ≥ 3.6, php-cli com sodium, git não é preciso.
-Uso:  python3 tests/aiimage/test_agent_e2e.py        (≈ 3–4 min; código de saída 0 = tudo ok)
+Requisitos: Linux (ou WSL), python3 ≥ 3.6, php-cli com sodium.
+Uso:  python3 tests/aiimage/test_agent_e2e.py        (≈ 5 min; código de saída 0 = tudo ok)
 
-Cobre: assinatura PHP→Python (vários textos, adulteração), migração 1.0→2.x mantendo o token, release assinada
-instalada e confirmada, manifesto adulterado, manifesto assinado mas mal formado (agente não cai), actualização,
-promoção do supervisor, rollback automático, não repetir versão falhada, "tentar de novo" (clear_failed),
-adiamento com trabalho em curso, urgente sem matar o trabalho, worker (run/list/logs/stop), paragem com SIGTERM.
+Fase A (agente 1.0 instalado): migração 1.0 → 2.1 (instalador com módulos embebidos, mesmo token), release
+assinada, manifesto adulterado / assinado mas mal formado, actualização, promoção do supervisor, rollback,
+"Tentar de novo", adiamento com trabalho em curso, urgente sem o matar, worker, pacotes (instalar, adulterado,
+retirar), plugin como trabalho independente, reconstrução da release a partir do supervisor estável.
+Fase B (agente 2.0.0 instalado): actualização 2.0.0 → 2.1 modular pelo mecanismo da 2.0.
 """
-import base64, hashlib, http.server, importlib.util, json, os, shutil, signal, subprocess, sys, tempfile, threading, time
+import base64, hashlib, http.server, json, os, shutil, signal, struct, subprocess, sys, tempfile, threading, time
 
 sys.dont_write_bytecode = True   # não deixar __pycache__ em assets/
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -20,8 +21,11 @@ REPO = os.path.abspath(os.path.join(HERE, "..", ".."))
 API = os.path.join(REPO, "api", "aiimage.php")
 ASSETS = os.path.join(REPO, "assets", "aiimage")
 V1 = os.path.join(HERE, "fixtures", "pk_aiimage_agent_v1.py")
-FILES = ("pk_aiimage_agent.py", "pk_aiimage_worker.py")
+V20 = os.path.join(HERE, "fixtures", "v2_0")
 FAILS = []
+sys.path.insert(0, ASSETS)
+import pk_aiimage_agent as agent   # noqa: E402
+import pkagent_updates as upd      # noqa: E402
 
 
 def ok(cond, msg):
@@ -38,49 +42,70 @@ def php(*args, stdin=None):
 
 os.environ["SK"] = php("-r", "echo base64_encode(sodium_crypto_sign_secretkey(sodium_crypto_sign_keypair()));")
 T = tempfile.mkdtemp(prefix="aiimg-e2e-")
-
-# módulo do agente (para usar a verificação Ed25519 dele)
-spec = importlib.util.spec_from_file_location("agent", os.path.join(ASSETS, "pk_aiimage_agent.py"))
-agent = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(agent)
-
-
-def sign_raw(text):
-    return json.loads(php(HERE + "/sign_helper.php", API, "raw", stdin=text))
+helper = lambda *a, **k: json.loads(php(HERE + "/sign_helper.php", API, *a, **k))
+sign_raw = lambda text: helper("raw", stdin=text)
+AGENT_FILES = sorted(n for n in os.listdir(ASSETS) if n.endswith(".py"))
 
 
 def mkrel(ver, patch=None):
     d = os.path.join(T, "src-" + ver)
     os.makedirs(d)
-    for n in FILES:
+    for n in AGENT_FILES:
         c = open(os.path.join(ASSETS, n)).read()
         if n == "pk_aiimage_agent.py":
             c = c.replace('VERSION = "%s"' % agent.VERSION, 'VERSION = "%s"' % ver, 1)
-            if patch:
-                c = patch(c)
+        if patch and n in patch:
+            c = patch[n](c)
         open(os.path.join(d, n), "w").write(c)
-    j = json.loads(php(HERE + "/sign_helper.php", API, "release", d))
-    j["files"] = {n: open(os.path.join(d, n), "rb").read() for n in FILES}
+    j = helper("release", d)
+    j["files"] = {n: open(os.path.join(d, n), "rb").read() for n in j["names"]}
+    j["bundle"] = helper("bundle", d)["bundle"]
     j["urgent"] = False
+    return j
+
+
+def mkpkg(version=None, tamper=False):
+    d = os.path.join(T, "pkgsrc-%s-%s" % (version, tamper))
+    shutil.copytree(os.path.join(ASSETS, "packages"), os.path.join(d, "packages"))
+    if version:
+        pj = os.path.join(d, "packages", "imgtools", "package.json")
+        m = json.load(open(pj))
+        m["version"] = version
+        json.dump(m, open(pj, "w"))
+    j = helper("package", d, "imgtools")
+    j["files"] = {n: base64.b64decode(c) for n, c in j["files"].items()}
+    if tamper:
+        j["files"]["imgtools.py"] += b"\n# alterado\n"
     return j
 
 
 # ── 1. assinatura PHP (sodium) → verificação Python (RFC 8032) ──
 r = sign_raw('{"version":"9.9.9","texto":"olá ✓"}')
 pub, sig = base64.b64decode(r["pubkey"]), base64.b64decode(r["signature"])
-ok(agent.ed25519_verify(pub, r["manifest"].encode(), sig), "assinatura do PHP verifica no agente")
-ok(not agent.ed25519_verify(pub, r["manifest"].encode() + b" ", sig), "texto alterado → assinatura rejeitada")
-ok(not agent.ed25519_verify(pub, r["manifest"].encode(), sig[:-1] + bytes([sig[-1] ^ 1])), "assinatura alterada → rejeitada")
-ok(subprocess.run([sys.executable, os.path.join(ASSETS, "pk_aiimage_agent.py"), "--selftest"], stdout=subprocess.PIPE).returncode == 0, "--selftest")
+ok(upd.ed25519_verify(pub, r["manifest"].encode(), sig), "assinatura do PHP verifica no agente")
+ok(not upd.ed25519_verify(pub, r["manifest"].encode() + b" ", sig), "texto alterado → assinatura rejeitada")
+ok(not upd.ed25519_verify(pub, r["manifest"].encode(), sig[:-1] + bytes([sig[-1] ^ 1])), "assinatura alterada → rejeitada")
+ok(subprocess.run([sys.executable, os.path.join(ASSETS, "pk_aiimage_agent.py"), "--selftest"], stdout=subprocess.PIPE,
+                  env=dict(os.environ, PYTHONDONTWRITEBYTECODE="1")).returncode == 0,
+   "--selftest (bootstrap + todos os módulos)")
+ok(len(open(os.path.join(ASSETS, "pk_aiimage_agent.py")).read().splitlines()) < 650, "bootstrap pequeno")
+ok(all(upd.re.match(upd.FLAT_NAME, n) for n in AGENT_FILES), "nomes dos ficheiros da release aceites por agentes 2.0")
 
-# ── PK simulado (contrato de agent_poll / agent_release_file / agent_update) ──
-S = {"target": None, "failed": None, "history": [], "proto": None, "release_sha": None, "clear": None}
+# ── PK simulado (contrato de agent_poll / agent_release_file / agent_update / agent_package_file) ──
+S = {}
 PUB = None
 
 
-def fill(code):
-    return (code.replace("__PK_API_URL__", URL).replace("__PK_PAIR_CODE__", "").replace("__PK_DEVICE__", "lab")
-            .replace("__PK_RUN_AS__", "").replace("__PK_PUBKEY__", PUB))
+def reset():
+    S.clear()
+    S.update(target=None, failed=None, history=[], proto=None, release_sha=None, clear=None, rel={}, body={},
+             pkgs={}, clear_pkg=False)
+
+
+def fill(t):
+    return (t["files"]["pk_aiimage_agent.py"].decode().replace("__PK_API_URL__", URL).replace("__PK_PAIR_CODE__", "")
+            .replace("__PK_DEVICE__", "lab").replace("__PK_RUN_AS__", "").replace("__PK_PUBKEY__", PUB)
+            .replace("__PK_BUNDLE__", t["bundle"]))
 
 
 class H(http.server.BaseHTTPRequestHandler):
@@ -102,10 +127,15 @@ class H(http.server.BaseHTTPRequestHandler):
             if t and b.get("version") == t["version"] and b.get("name") in t["files"]:
                 return self.send(200, t["files"][b["name"]], True)
             return self.send(404, {"error": "não encontrado"})
+        if act == "agent_package_file":
+            p = S["pkgs"].get(b.get("name"))
+            if p and p["version"] == b.get("version") and b.get("file") in p["files"]:
+                return self.send(200, p["files"][b["file"]], True)
+            return self.send(404, {"error": "não encontrado"})
         if act == "agent_update":
-            return self.send(200, fill(t["files"]["pk_aiimage_agent.py"].decode()).encode(), True)
+            return self.send(200, fill(t).encode(), True)
         proto, rel = b.get("proto", 1), b.get("release") or {}
-        S["proto"], S["release_sha"], S["rel"] = proto, rel.get("current_sha"), rel
+        S["proto"], S["release_sha"], S["rel"], S["body"] = proto, rel.get("current_sha"), rel, b
         ack = []
         for e in b.get("events", []):
             ack.append(e["id"])
@@ -127,7 +157,16 @@ class H(http.server.BaseHTTPRequestHandler):
                 if msha != rel.get("current_sha") and rel.get("pending") != t["version"]:
                     res["release"] = {k: t[k] for k in ("version", "manifest", "signature", "urgent")}
             elif b.get("version") != t["version"]:
-                res["update"] = {"version": t["version"], "sha256": hashlib.sha256(fill(t["files"]["pk_aiimage_agent.py"].decode()).encode()).hexdigest()}
+                res["update"] = {"version": t["version"], "sha256": hashlib.sha256(fill(t).encode()).hexdigest()}
+        if "packages" in (b.get("features") or []):
+            have = b.get("packages") or {}
+            if S["clear_pkg"]:
+                res["clear_pkg_failed"], S["clear_pkg"] = True, False
+            res["packages_wanted"] = sorted(S["pkgs"])
+            res["packages"] = [dict(name=n, **{k: p[k] for k in ("manifest", "signature", "version")}) for n, p in sorted(S["pkgs"].items())
+                               if not ((have.get(n) or {}).get("sha") == hashlib.sha256(p["manifest"].encode()).hexdigest()
+                                       and (have.get(n) or {}).get("active"))
+                               and (p["version"] not in (have.get(n) or {}).get("failed", []) or res.get("clear_pkg_failed"))]
         self.send(200, res)
 
 
@@ -135,108 +174,209 @@ srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
 URL = "http://127.0.0.1:%d/api/aiimage.php" % srv.server_address[1]
 threading.Thread(target=srv.serve_forever, daemon=True).start()
 
-home = os.path.join(T, "home")
-cfgd = os.path.join(home, ".config", "pk-aiimage")
-inst = os.path.join(home, ".local", "share", "pk-aiimage")
-os.makedirs(cfgd)
-os.makedirs(inst)
-env = dict(os.environ, HOME=home, PK_AIIMAGE_CONFIG_DIR=cfgd, PK_AIIMAGE_INSTALL_DIR=inst)
 base = mkrel(agent.VERSION)
 PUB = base["pubkey"]
-json.dump({"api_url": URL, "token": "pka_x", "server_id": 1, "name": "lab"}, open(os.path.join(cfgd, "agent.json"), "w"))
-stable = os.path.join(inst, "pk_aiimage_agent.py")
-open(stable, "w").write(open(V1).read().replace("__PK_API_URL__", URL).replace("__PK_PAIR_CODE__", "")
-                        .replace("__PK_DEVICE__", "lab").replace("__PK_RUN_AS__", "").replace("__PK_TEMPLATE_SHA__", "a" * 64))
-logp = os.path.join(T, "agent.log")
-proc = subprocess.Popen([sys.executable, stable, "--run"], env=env, stdout=open(logp, "w"), stderr=subprocess.STDOUT)
 types = lambda: [(h["type"], h["version"]) for h in S["history"]]
 msha = lambda r: hashlib.sha256(r["manifest"].encode()).hexdigest()
-state = lambda: json.load(open(os.path.join(cfgd, "state.json")))
 
 
-def wait(cond, secs, msg):
-    t0 = time.time()
-    while time.time() - t0 < secs:
-        if cond():
-            return ok(True, msg + " (%ds)" % (time.time() - t0))
-        if proc.poll() is not None:
-            break
-        time.sleep(0.5)
-    ok(False, msg)
-    print(open(logp).read()[-3000:])
-    return False
+class Env:
+    def __init__(self, name):
+        self.home = os.path.join(T, name)
+        self.cfgd = os.path.join(self.home, ".config", "pk-aiimage")
+        self.inst = os.path.join(self.home, ".local", "share", "pk-aiimage")
+        os.makedirs(self.cfgd)
+        os.makedirs(self.inst)
+        self.env = dict(os.environ, HOME=self.home, PK_AIIMAGE_CONFIG_DIR=self.cfgd, PK_AIIMAGE_INSTALL_DIR=self.inst,
+                        PYTHONDONTWRITEBYTECODE="1")
+        self.stable = os.path.join(self.inst, "pk_aiimage_agent.py")
+        self.logp = os.path.join(T, name + ".log")
+        self.proc = None
+        json.dump({"api_url": URL, "token": "pka_x", "server_id": 1, "name": "lab"}, open(os.path.join(self.cfgd, "agent.json"), "w"))
+
+    def start(self):
+        self.proc = subprocess.Popen([sys.executable, self.stable, "--run"], env=self.env, stdout=open(self.logp, "a"),
+                                     stderr=subprocess.STDOUT)
+
+    def stop(self):
+        if not self.proc or self.proc.poll() is not None:
+            return True
+        self.proc.send_signal(signal.SIGTERM)
+        try:
+            self.proc.wait(20)
+            return True
+        except subprocess.TimeoutExpired:
+            self.proc.kill()
+            return False
+
+    def state(self):
+        return json.load(open(os.path.join(self.cfgd, "state.json")))
+
+    def worker(self, *a):
+        return subprocess.run([sys.executable, os.path.join(self.inst, "current", "pk_aiimage_worker.py")] + list(a), env=self.env,
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True)
+
+    def wait(self, cond, secs, msg):
+        t0 = time.time()
+        while time.time() - t0 < secs:
+            try:
+                if cond():
+                    return ok(True, msg + " (%ds)" % (time.time() - t0))
+            except (OSError, ValueError, KeyError, TypeError):
+                pass
+            if self.proc.poll() is not None:
+                break
+            time.sleep(0.5)
+        ok(False, msg)
+        print(open(self.logp).read()[-3000:])
+        return False
 
 
-def worker(*a):
-    return subprocess.run([sys.executable, os.path.join(inst, "current", "pk_aiimage_worker.py")] + list(a), env=env,
-                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True)
+def fill_v(src):
+    return (src.replace("__PK_API_URL__", URL).replace("__PK_PAIR_CODE__", "").replace("__PK_DEVICE__", "lab")
+            .replace("__PK_RUN_AS__", "").replace("__PK_TEMPLATE_SHA__", "a" * 64).replace("__PK_PUBKEY__", PUB))
 
 
+E = None
 try:
+    # ════════ Fase A: agente 1.0 instalado ════════
+    reset()
+    E = Env("homeA")
+    open(E.stable, "w").write(fill_v(open(V1).read()))
+    E.start()
     S["target"] = base
-    wait(lambda: S["proto"] == 2, 40, "agente 1.0 migrou para 2.x pelo canal antigo (mesmo token)")
-    wait(lambda: S["release_sha"] == msha(base), 60, "release assinada instalada e confirmada")
+    E.wait(lambda: S["proto"] == 2, 40, "agente 1.0 migrou para 2.1 pelo canal antigo (mesmo token)")
+    E.wait(lambda: S["release_sha"] == msha(base), 60, "release assinada instalada e confirmada")
     ok(("adopted", agent.VERSION) in types() and ("healthy", agent.VERSION) in types(), "histórico: adopted + healthy")
-    ok(json.load(open(os.path.join(cfgd, "agent.json"))).get("release_pubkey") == PUB, "chave pública fixada no agent.json")
-    ok(os.path.exists(os.path.join(inst, "current", "pk_aiimage_worker.py")), "current → release com worker")
+    ok(json.load(open(os.path.join(E.cfgd, "agent.json"))).get("release_pubkey") == PUB, "chave pública fixada no agent.json")
+    cur = os.path.realpath(os.path.join(E.inst, "current"))
+    ok(sorted(n for n in os.listdir(cur) if n.endswith(".py")) == AGENT_FILES, "release com bootstrap + %d módulos + worker" % (len(AGENT_FILES) - 2))
+    ok("packages" in S["body"].get("features", []) and isinstance(S["body"].get("storage"), dict)
+       and S["body"].get("install", {}).get("mode") == "none", "heartbeat modular: features, storage, install")
+    ok(not agent.placeholder(agent.re.search(r'^BUNDLE = "([^"]*)"', open(E.stable).read(), agent.re.M).group(1)),
+       "supervisor estável traz os módulos embebidos")
 
     tam = mkrel("2.90.1")
     tam = dict(tam, manifest=tam["manifest"].replace('"schema":1', '"schema":2'))
     S["target"] = tam
-    wait(lambda: ("failed", "2.90.1") in types(), 40, "manifesto adulterado rejeitado")
+    E.wait(lambda: ("failed", "2.90.1") in types(), 40, "manifesto adulterado rejeitado")
 
     m = json.loads(mkrel("2.90.2")["manifest"])
     for f in m["files"]:
         f.pop("size")
     bad = sign_raw(json.dumps(m))
     S["target"] = {"version": "2.90.2", "manifest": bad["manifest"], "signature": bad["signature"], "urgent": False, "files": {}}
-    wait(lambda: ("failed", "2.90.2") in types(), 40, "manifesto assinado mas mal formado → rejeitado")
-    ok(proc.poll() is None and state()["current"] == agent.VERSION and not state().get("crashes"), "agente não caiu nem fez rollback")
+    E.wait(lambda: ("failed", "2.90.2") in types(), 40, "manifesto assinado mas mal formado → rejeitado")
+    ok(E.proc.poll() is None and E.state()["current"] == agent.VERSION and not E.state().get("crashes"), "agente não caiu nem fez rollback")
 
     good = mkrel("2.90.3")
     S["target"] = good
-    wait(lambda: S["release_sha"] == msha(good), 60, "2.90.3 instalada e saudável")
-    ok('VERSION = "2.90.3"' in open(stable).read(), "supervisor estável promovido")
+    E.wait(lambda: S["release_sha"] == msha(good), 60, "2.90.3 instalada e saudável")
+    ok('VERSION = "2.90.3"' in open(E.stable).read(), "supervisor estável promovido")
 
-    broken = mkrel("2.90.4", lambda c: c.replace('        log("Agente v%s ligado a %s" % (VERSION, self.api.url))', "        raise SystemExit(9)"))
+    broken = mkrel("2.90.4", {"pkagent_comm.py": lambda c: c.replace(
+        '        boot.log("Agente v%s ligado a %s" % (boot.VERSION, self.api.url))', "        raise SystemExit(9)")})
     S["target"] = broken
-    wait(lambda: ("rollback", "2.90.3") in types(), 90, "2.90.4 não arranca → rollback para 2.90.3")
-    ok(state()["current"] == "2.90.3" and "2.90.4" in state()["failed"], "2.90.4 marcada falhada no agente")
-    S["failed"] = None   # o PK deixa de a bloquear, mas o agente ainda a tem como falhada
+    E.wait(lambda: ("rollback", "2.90.3") in types(), 90, "2.90.4 (módulo partido) não arranca → rollback para 2.90.3")
+    ok(E.state()["current"] == "2.90.3" and "2.90.4" in E.state()["failed"], "2.90.4 marcada falhada no agente")
+    S["failed"] = None
     time.sleep(12)
-    ok(state()["current"] == "2.90.3" and state()["pending"] is None, "não repete a versão falhada")
+    ok(E.state()["current"] == "2.90.3" and E.state()["pending"] is None, "não repete a versão falhada")
     S["target"] = mkrel("2.90.5")
     S["clear"] = "2.90.4"
-    wait(lambda: "2.90.4" not in state()["failed"], 30, "clear_failed (Tentar de novo) limpa a falha no agente")
+    E.wait(lambda: "2.90.4" not in E.state()["failed"], 30, "clear_failed (Tentar de novo) limpa a falha no agente")
+    E.wait(lambda: S["release_sha"] == msha(S["target"]), 60, "2.90.5 instalada")
 
-    os.makedirs(os.path.join(inst, "jobs"), exist_ok=True)
-    r = worker("run", "--name", "treino", "--kind", "train", "--", "sh", "-c", "echo ola-worker; sleep 600")
+    # pacotes + plugins
+    S["pkgs"] = {"imgtools": mkpkg()}
+    E.wait(lambda: (S["body"].get("packages") or {}).get("imgtools", {}).get("active"), 40, "pacote imgtools instalado (sem reiniciar o agente)")
+    ok(("pkginstalled", "1.0.0") in types() and E.state()["current"] == "2.90.5", "evento pkginstalled; release não mudou")
+    E.wait(lambda: [p["id"] for p in S["body"].get("plugins", [])] == ["imgtools.image_stats"], 20, "plugin imgtools.image_stats reportado ao PK")
+    imgs = os.path.join(T, "imgs")
+    os.makedirs(os.path.join(imgs, "sub"))
+    open(os.path.join(imgs, "a.png"), "wb").write(b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR" + struct.pack(">II", 640, 480) + b"\x08\x02" + b"\0" * 20)
+    open(os.path.join(imgs, "b.gif"), "wb").write(b"GIF89a" + struct.pack("<HH", 32, 16) + b"\0" * 20)
+    open(os.path.join(imgs, "sub", "c.jpg"), "wb").write(b"\xff\xd8\xff\xc0\x00\x11\x08" + struct.pack(">HH", 200, 300) + b"\x03" + b"\0" * 12)
+    open(os.path.join(imgs, "sub", "d.bmp"), "wb").write(b"BM" + b"\0" * 16 + struct.pack("<ii", 100, -50) + b"\0" * 10)
+    open(os.path.join(imgs, "e.png"), "wb").write(b"lixo")
+    out = E.worker("plugin", "imgtools.image_stats", "--params", json.dumps({"path": imgs})).stdout.strip()
+    jid = out.splitlines()[-1] if out else "?"
+    E.wait(lambda: E.worker("result", jid).returncode == 0, 20, "plugin correu como trabalho independente (%s)" % jid)
+    try:
+        res = json.loads(E.worker("result", jid).stdout)
+    except ValueError:
+        res = {}
+    ok(res.get("images") == 5 and res.get("unreadable") == 1 and res.get("formats") == {"png": 1, "gif": 1, "jpeg": 1, "bmp": 1}
+       and res.get("width", {}).get("max") == 640 and res.get("height", {}).get("min") == 16,
+       "resultado do plugin: %s" % {k: res.get(k) for k in ("images", "formats", "width", "height")})
+    try:
+        job = json.load(open(os.path.join(E.inst, "jobs", jid + ".json")))
+    except (OSError, ValueError):
+        job = {}
+    ok(job.get("status") == "done" and job.get("kind") == "infer" and (job.get("progress") or {}).get("pct") == 100
+       and job.get("package_version") == "1.0.0", "registo do trabalho: done, progresso 100%, versão do pacote")
+    ok(job.get("monitor_pid") not in (None, E.proc.pid), "o trabalho não é filho do agente")
+
+    S["pkgs"] = {"imgtools": mkpkg("1.0.1", tamper=True)}
+    E.wait(lambda: ("pkgfailed", "1.0.1") in types(), 40, "pacote adulterado (sha256) rejeitado")
+    ok((S["body"]["packages"]["imgtools"]["version"], S["body"]["packages"]["imgtools"]["active"]) == ("1.0.0", True), "continua activa a 1.0.0")
+    S["pkgs"] = {"imgtools": mkpkg("1.0.2")}
+    E.wait(lambda: S["body"]["packages"]["imgtools"]["version"] == "1.0.2", 40, "pacote 1.0.2 instalado")
+    ok(sorted(os.listdir(os.path.join(E.inst, "packages", "imgtools"))) == ["1.0.0", "1.0.2", "current"], "guarda a versão actual e a anterior")
+    S["pkgs"] = {}
+    E.wait(lambda: not S["body"]["packages"]["imgtools"]["active"], 30, "pacote retirado no PK → desactivado")
+    ok(S["body"].get("plugins") == [] and ("pkgremoved", "1.0.2") in types(), "plugin deixou de estar disponível")
+
+    # trabalho em curso: adia; urgente instala sem o matar
+    r = E.worker("run", "--name", "treino", "--kind", "train", "--", "sh", "-c", "echo ola-worker; sleep 600")
     jid = r.stdout.strip()
     time.sleep(1)
-    lst = worker("list").stdout
+    lst = E.worker("list").stdout
     ok(jid in lst and "running" in lst, "worker: trabalho em curso (%s)" % jid)
     S["target"] = mkrel("2.90.6")
-    wait(lambda: ("deferred", "2.90.6") in types(), 40, "actualização adiada com trabalho em curso")
+    E.wait(lambda: ("deferred", "2.90.6") in types(), 40, "actualização adiada com trabalho em curso")
     time.sleep(12)
-    ok(state()["current"] != "2.90.6", "não instalou enquanto ocupado")
+    ok(E.state()["current"] != "2.90.6", "não instalou enquanto ocupado")
     S["target"]["urgent"] = True
-    wait(lambda: S["release_sha"] == msha(S["target"]), 60, "urgente: instalada")
-    job = json.load(open(os.path.join(inst, "jobs", jid + ".json")))
+    E.wait(lambda: S["release_sha"] == msha(S["target"]), 60, "urgente: instalada")
+    job = json.load(open(os.path.join(E.inst, "jobs", jid + ".json")))
     ok(job["status"] == "running" and agent.pid_alive(job["pid"]), "o trabalho não foi interrompido pela actualização")
-    ok("ola-worker" in worker("logs", jid).stdout, "worker logs")
-    worker("stop", jid)
+    ok("ola-worker" in E.worker("logs", jid).stdout, "worker logs")
+
+    # reconstrução: releases/ apagada → o supervisor estável extrai os módulos embebidos
+    ok(E.stop(), "supervisor pára com SIGTERM")
+    ok(agent.pid_alive(job["pid"]), "o trabalho sobrevive à paragem do agente")
+    shutil.rmtree(os.path.join(E.inst, "releases"))
+    os.unlink(os.path.join(E.inst, "current"))
+    n0 = len(S["history"])
+    E.start()
+    E.wait(lambda: any(h["type"] == "adopted" for h in S["history"][n0:]) and S["release_sha"] == msha(S["target"]), 60,
+           "releases/ apagada: supervisor estável reconstrói e volta a receber a release assinada")
+    E.worker("stop", jid)
     time.sleep(1.5)
-    ok(json.load(open(os.path.join(inst, "jobs", jid + ".json")))["status"] == "failed", "worker stop → estado final registado")
-    print("histórico:", types())
+    ok(json.load(open(os.path.join(E.inst, "jobs", jid + ".json")))["status"] == "failed", "worker stop → estado final registado")
+    print("histórico A:", types())
+    ok(E.stop(), "supervisor pára com SIGTERM")
+
+    # ════════ Fase B: agente 2.0.0 instalado → 2.1 modular ════════
+    reset()
+    E = Env("homeB")
+    open(E.stable, "w").write(fill_v(open(os.path.join(V20, "pk_aiimage_agent.py")).read()))
+    shutil.copy(os.path.join(V20, "pk_aiimage_worker.py"), os.path.join(E.inst, "pk_aiimage_worker.py"))
+    E.start()
+    E.wait(lambda: ("adopted", "2.0.0") in types(), 30, "agente 2.0.0 (monolítico) a correr")
+    ok("features" not in S["body"], "2.0.0 não anuncia features (o PK não lhe envia pacotes)")
+    S["target"] = base
+    E.wait(lambda: S["release_sha"] == msha(base), 90, "2.0.0 instalou a 2.1 modular pelo seu próprio mecanismo")
+    ok(("installed", agent.VERSION) in types() and ("healthy", agent.VERSION) in types(), "histórico B: installed + healthy")
+    E.wait(lambda: 'VERSION = "%s"' % agent.VERSION in open(E.stable).read() and "packages" in S["body"].get("features", []), 30,
+           "supervisor estável passou a ser o bootstrap 2.1 (com módulos embebidos)")
+    print("histórico B:", types())
+    ok(E.stop(), "supervisor pára com SIGTERM")
 finally:
-    proc.send_signal(signal.SIGTERM)
-    try:
-        proc.wait(20)
-        ok(True, "supervisor pára com SIGTERM")
-    except subprocess.TimeoutExpired:
-        proc.kill()
-        ok(False, "supervisor pára com SIGTERM")
-    subprocess.run(["pkill", "-f", inst])
+    if E:
+        E.stop()
+    subprocess.run(["pkill", "-f", T])
     shutil.rmtree(T, ignore_errors=True)
 
 print("\n%d falha(s)" % len(FAILS))

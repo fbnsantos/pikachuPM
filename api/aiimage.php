@@ -1,28 +1,35 @@
 <?php
-// api/aiimage.php — AI image (Infraestrutura): servidores/computadores emparelhados com um agente Python.
+// api/aiimage.php — AI image (Infraestrutura): servidores emparelhados com um agente Python + releases do agente.
 //
-// Emparelhamento igual à Shell remota: "Novo servidor" → pair_code de uso único (24 h) → o instalador
-// (?action=installer&code=…) troca-o por um token permanente `pka_…` (só o sha256 fica na BD).
+// Emparelhamento (igual à Shell remota): pair_code de uso único (24 h) → token `pka_…` (só o sha256 fica na BD).
 //
-// Actualização automática: o agente envia em cada heartbeat o sha256 do modelo com que foi gerado
-// (TEMPLATE_SHA). Quando assets/aiimage/pk_aiimage_agent.py muda no PK, o sha deixa de bater certo e a
-// resposta traz `update` → o agente descarrega `agent_update`, confere sha256 + compile(), guarda .bak e
-// reinicia-se. Se falhar, esse sha fica em `update_fail_sha` e não se tenta de novo até o modelo mudar
-// (ou alguém carregar em "Tentar de novo").
-//
-// CPU do servidor do PK: `pk_cpu` lê /proc/loadavg (média 1/5/15 min, mantida pelo kernel — custo ~0).
+// Releases (substitui a actualização "sempre que o ficheiro muda" da 1.0):
+//   • "Criar release" lê assets/aiimage/*.py, exige VERSION nova (maior que todas), guarda o conteúdo na BD
+//     (imutável) e um manifesto JSON {product, version, files[{name,sha256,size}], entry, requires} assinado
+//     com Ed25519 (sodium). Chave privada: constante PK_AIIMAGE_SIGNING_KEY (config.php) ou files/aiimage/signing.php
+//     (gerada na 1.ª utilização, fora do git). A chave pública vai no instalador e no `pair`; o agente fixa-a.
+//   • Estados: draft → testing (num servidor escolhido = canário) → approved (todos) → retired.
+//     Aprovar exige teste ok no canário (ou "aprovar sem teste", admin). Retirar faz os servidores voltarem à
+//     aprovada anterior. Pausa global (aiimg_settings.updates_paused) e por servidor (updates_paused).
+//   • O agente valida assinatura, requisitos, sha256, sintaxe e --selftest; instala atómico, verifica saúde e faz
+//     rollback sozinho. Reporta eventos (installed/healthy/rollback/failed/deferred/adopted) → aiimg_history.
+//   • Compatibilidade: agentes 1.0 (sem `proto`) recebem a release alvo pelo canal antigo (sha256 do script
+//     gerado); ao arrancar, a 2.x regista-se e o PK reenvia-lhe a release assinada.
 //
 // Autenticação: web só com sessão PHP; POST exige header X-PK-AIImage: 1. Agente: Bearer <token>.
-// Todos os utilizadores do tab vêem todos os servidores; editar/re-emparelhar/revogar/apagar = dono ou admin.
+// Servidores: todos vêem; gerir = dono ou admin. Releases e pausa global: só admins.
 
 header('X-Content-Type-Options: nosniff');
 header('Cache-Control: no-store');
 date_default_timezone_set('Europe/Lisbon');
 
-const AI_ONLINE_SECS = 90;     // heartbeat do agente a cada 30 s
+const AI_ONLINE_SECS = 90;
 const AI_BEAT_SECS   = 30;
 const AI_PAIR_HOURS  = 24;
-const AI_TEMPLATE    = __DIR__ . '/../assets/aiimage/pk_aiimage_agent.py';
+const AI_ASSETS      = __DIR__ . '/../assets/aiimage/';
+const AI_ENTRY       = 'pk_aiimage_agent.py';
+const AI_FILES       = ['pk_aiimage_agent.py', 'pk_aiimage_worker.py'];
+const AI_PRODUCT     = 'pk-aiimage-agent';
 
 function ai_err(int $code, string $msg): void {
     http_response_code($code);
@@ -41,13 +48,14 @@ function ai_body(): array {
 }
 function ai_hash(string $t): string { return hash('sha256', $t); }
 function ai_rand(int $bytes): string { return rtrim(strtr(base64_encode(random_bytes($bytes)), '+/', '-_'), '='); }
+function ai_str($v, int $n): string { return mb_substr((string)$v, 0, $n); }
 
 // ── CPU do servidor do PK (barato: só lê /proc) ──────────────────
 function ai_cpu_count(): int {
     static $n = null;
     if ($n !== null) return $n;
     $n = 0;
-    $on = @file_get_contents('/sys/devices/system/cpu/online');   // ex: "0-7" ou "0-3,6"
+    $on = @file_get_contents('/sys/devices/system/cpu/online');
     if ($on !== false) {
         foreach (explode(',', trim($on)) as $r) {
             $p = explode('-', $r);
@@ -73,6 +81,38 @@ function ai_pk_cpu(): ?array {
             'pct' => [$pct($la[0]), $pct($la[1]), $pct($la[2])], 'mem' => $mem, 'at' => date('Y-m-d H:i:s')];
 }
 
+// ── Assinatura das releases (Ed25519 / sodium) ───────────────────
+function ai_keypair(): string {   // 96 bytes (sk 64 + pk 32)
+    static $kp = null;
+    if ($kp !== null) return $kp;
+    if (!function_exists('sodium_crypto_sign_detached')) ai_err(500, 'A extensão sodium do PHP é necessária para assinar releases');
+    if (defined('PK_AIIMAGE_SIGNING_KEY') && PK_AIIMAGE_SIGNING_KEY) {
+        $sk = base64_decode(PK_AIIMAGE_SIGNING_KEY, true);
+        if (!$sk || strlen($sk) !== SODIUM_CRYPTO_SIGN_SECRETKEYBYTES) ai_err(500, 'PK_AIIMAGE_SIGNING_KEY inválida (base64 de 64 bytes)');
+        return $kp = $sk . sodium_crypto_sign_publickey_from_secretkey($sk);
+    }
+    $f = __DIR__ . '/../files/aiimage/signing.php';
+    if (!is_file($f)) {
+        @mkdir(dirname($f), 0700, true);
+        $k = base64_encode(sodium_crypto_sign_secretkey(sodium_crypto_sign_keypair()));
+        if (@file_put_contents($f, "<?php\n// Chave privada Ed25519 das releases do agente AI image. Guarda uma cópia: se se perder,\n// os agentes só aceitam releases novas depois de re-emparelhados.\nreturn '$k';\n", LOCK_EX) === false)
+            ai_err(500, 'Não foi possível criar ' . $f);
+        @chmod($f, 0600);
+    }
+    $sk = base64_decode((string)(include $f), true);
+    if (!$sk || strlen($sk) !== SODIUM_CRYPTO_SIGN_SECRETKEYBYTES) ai_err(500, 'Chave inválida em ' . $f);
+    return $kp = $sk . sodium_crypto_sign_publickey_from_secretkey($sk);
+}
+function ai_pubkey(): string { return base64_encode(substr(ai_keypair(), 64)); }
+function ai_sign(string $msg): string { return base64_encode(sodium_crypto_sign_detached($msg, substr(ai_keypair(), 0, 64))); }
+
+function ai_file_const(string $src, string $name, string $def = ''): string {
+    return preg_match('/^' . $name . '\s*=\s*"?([^"\n]*?)"?\s*(#.*)?$/m', $src, $m) ? trim($m[1]) : $def;
+}
+function ai_disk_version(): string {
+    return ai_file_const((string)@file_get_contents(AI_ASSETS . AI_ENTRY), 'VERSION', '0');
+}
+
 require_once __DIR__ . '/../config.php';
 try {
     $pdo = new PDO("mysql:host=$db_host;dbname=$db_name;charset=utf8mb4", $db_user, $db_pass, [
@@ -83,6 +123,7 @@ try {
     ai_err(500, 'Erro de ligação à base de dados');
 }
 
+// ── Schema ───────────────────────────────────────────────────────
 $pdo->exec("CREATE TABLE IF NOT EXISTS aiimg_servers (
     id INT AUTO_INCREMENT PRIMARY KEY,
     owner_id INT NOT NULL,
@@ -107,6 +148,72 @@ $pdo->exec("CREATE TABLE IF NOT EXISTS aiimg_servers (
     UNIQUE KEY uk_token (token_hash),
     UNIQUE KEY uk_pair (pair_code)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci");
+foreach ([
+    'proto'           => "TINYINT NOT NULL DEFAULT 1",
+    'release_version' => "VARCHAR(32) NULL",          // release em uso reportada pelo agente
+    'release_sha'     => "CHAR(64) NULL",             // sha256 do manifesto em uso (NULL = sem assinatura)
+    'runtime_json'    => "TEXT NULL",                 // ocupação, trabalhos, estado das releases no agente
+    'updates_paused'  => "TINYINT(1) NOT NULL DEFAULT 0",
+    'failed_version'  => "VARCHAR(32) NULL",          // não oferecer esta versão (falhou neste servidor)
+    'clear_failed'    => "VARCHAR(32) NULL",          // "Tentar de novo": diz ao agente para esquecer a falha
+] as $col => $def) {
+    $st = $pdo->prepare("SELECT 1 FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='aiimg_servers' AND COLUMN_NAME=?");
+    $st->execute([$col]);
+    if (!$st->fetchColumn()) $pdo->exec("ALTER TABLE aiimg_servers ADD COLUMN `$col` $def");
+}
+$pdo->exec("CREATE TABLE IF NOT EXISTS aiimg_releases (
+    id INT AUTO_INCREMENT PRIMARY KEY,
+    version VARCHAR(32) NOT NULL,
+    manifest MEDIUMTEXT NOT NULL,
+    manifest_sha CHAR(64) NOT NULL,
+    signature VARCHAR(200) NOT NULL,
+    status ENUM('draft','testing','approved','retired') NOT NULL DEFAULT 'draft',
+    urgent TINYINT(1) NOT NULL DEFAULT 0,
+    notes TEXT NULL,
+    canary_server_id INT NULL,
+    test_ok TINYINT NULL,
+    test_result VARCHAR(255) NULL,
+    created_by INT NOT NULL,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    approved_by INT NULL,
+    approved_at DATETIME NULL,
+    UNIQUE KEY uk_version (version)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci");
+$pdo->exec("CREATE TABLE IF NOT EXISTS aiimg_release_files (
+    release_id INT NOT NULL,
+    name VARCHAR(64) NOT NULL,
+    sha256 CHAR(64) NOT NULL,
+    content MEDIUMBLOB NOT NULL,
+    PRIMARY KEY (release_id, name)
+) ENGINE=InnoDB");
+$pdo->exec("CREATE TABLE IF NOT EXISTS aiimg_history (
+    id BIGINT AUTO_INCREMENT PRIMARY KEY,
+    server_id INT NOT NULL,
+    eid VARCHAR(40) NOT NULL,
+    at DATETIME NOT NULL,
+    type VARCHAR(20) NOT NULL,
+    version VARCHAR(32) NULL,
+    from_version VARCHAR(32) NULL,
+    detail VARCHAR(255) NULL,
+    UNIQUE KEY uk_ev (server_id, eid),
+    INDEX idx_srv (server_id, id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci");
+$pdo->exec("CREATE TABLE IF NOT EXISTS aiimg_settings (k VARCHAR(40) PRIMARY KEY, v TEXT NULL) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
+
+function ai_setting(PDO $pdo, string $k, ?string $def = null): ?string {
+    $st = $pdo->prepare("SELECT v FROM aiimg_settings WHERE k=?");
+    $st->execute([$k]);
+    $v = $st->fetchColumn();
+    return $v === false ? $def : $v;
+}
+function ai_set_setting(PDO $pdo, string $k, ?string $v): void {
+    $pdo->prepare("REPLACE INTO aiimg_settings (k, v) VALUES (?, ?)")->execute([$k, $v]);
+}
+function ai_history(PDO $pdo, int $sid, string $type, ?string $ver, ?string $from, string $detail, ?string $eid = null, ?int $at = null): void {
+    $pdo->prepare("INSERT IGNORE INTO aiimg_history (server_id, eid, at, type, version, from_version, detail) VALUES (?,?,?,?,?,?,?)")
+        ->execute([$sid, $eid ?? ('pk-' . bin2hex(random_bytes(6))), date('Y-m-d H:i:s', $at ?? time()), ai_str($type, 20),
+                   $ver !== null ? ai_str($ver, 32) : null, $from !== null ? ai_str($from, 32) : null, ai_str($detail, 255)]);
+}
 
 function ai_base_url(): string {
     $https = (!empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off')
@@ -114,26 +221,54 @@ function ai_base_url(): string {
     $host = $_SERVER['HTTP_HOST'] ?? 'localhost';
     return ($https ? 'https' : 'http') . '://' . $host . $_SERVER['SCRIPT_NAME'];
 }
-function ai_template(): string {
-    static $t = null;
-    if ($t === null) {
-        $t = @file_get_contents(AI_TEMPLATE);
-        if ($t === false) ai_err(500, 'Modelo do agente em falta (assets/aiimage/pk_aiimage_agent.py)');
+function ai_release_file(PDO $pdo, int $rid, string $name): ?string {
+    $st = $pdo->prepare("SELECT content FROM aiimg_release_files WHERE release_id=? AND name=?");
+    $st->execute([$rid, $name]);
+    $c = $st->fetchColumn();
+    return $c === false ? null : $c;
+}
+function ai_releases(PDO $pdo, ?array $status = null): array {
+    $rows = $pdo->query("SELECT id, version, manifest_sha, signature, status, urgent, notes, canary_server_id, test_ok, test_result,
+                                created_by, created_at, approved_by, approved_at FROM aiimg_releases")->fetchAll();
+    if ($status) $rows = array_values(array_filter($rows, fn($r) => in_array($r['status'], $status, true)));
+    usort($rows, fn($a, $b) => version_compare($b['version'], $a['version']));   // mais recente primeiro
+    return $rows;
+}
+// Release que este servidor deve ter (ou null) e porquê
+function ai_target(PDO $pdo, array $s): array {
+    if (ai_setting($pdo, 'updates_paused') === '1') return [null, 'actualizações suspensas (global)'];
+    if ((int)$s['updates_paused']) return [null, 'actualizações suspensas neste servidor'];
+    $st = $pdo->prepare("SELECT * FROM aiimg_releases WHERE status='testing' AND canary_server_id=? LIMIT 1");
+    $st->execute([$s['id']]);
+    $r = $st->fetch();
+    $why = 'em teste neste servidor';
+    if (!$r) {
+        $ap = ai_releases($pdo, ['approved']);
+        if (!$ap) return [null, 'sem release aprovada'];
+        $st = $pdo->prepare("SELECT * FROM aiimg_releases WHERE id=?");
+        $st->execute([$ap[0]['id']]);
+        $r = $st->fetch();
+        $why = 'aprovada';
     }
-    return $t;
+    if ($s['failed_version'] && $s['failed_version'] === $r['version']) return [null, 'v' . $r['version'] . ' falhou neste servidor'];
+    return [$r, $why];
 }
-function ai_template_sha(): string { return hash('sha256', ai_template()); }
-function ai_latest_version(): string {
-    return preg_match('/^VERSION\s*=\s*"([^"]+)"/m', ai_template(), $m) ? $m[1] : '0';
-}
-function ai_agent_script(array $s, string $pairCode): string {
-    return strtr(ai_template(), [
-        '__PK_API_URL__'      => ai_base_url(),
-        '__PK_PAIR_CODE__'    => $pairCode,
-        '__PK_DEVICE__'       => preg_replace('/[^\w .\-]/u', '', $s['name']),
-        '__PK_RUN_AS__'       => (string)($s['run_as'] ?? ''),
-        '__PK_TEMPLATE_SHA__' => ai_template_sha(),
+// Script para instalar/migrar: placeholders preenchidos (o conteúdo assinado fica intacto na BD)
+function ai_fill(string $code, array $s, string $pairCode): string {
+    return strtr($code, [
+        '__PK_API_URL__'   => ai_base_url(),
+        '__PK_PAIR_CODE__' => $pairCode,
+        '__PK_DEVICE__'    => preg_replace('/[^\w .\-]/u', '', $s['name']),
+        '__PK_RUN_AS__'    => (string)($s['run_as'] ?? ''),
+        '__PK_PUBKEY__'    => ai_pubkey(),
     ]);
+}
+function ai_installer_code(PDO $pdo): string {
+    $ap = ai_releases($pdo, ['approved']);
+    if ($ap && ($c = ai_release_file($pdo, (int)$ap[0]['id'], AI_ENTRY)) !== null) return $c;
+    $c = @file_get_contents(AI_ASSETS . AI_ENTRY);
+    if ($c === false) ai_err(500, 'Agente em falta em assets/aiimage/');
+    return $c;
 }
 function ai_valid_user(?string $u): ?string {
     $u = trim((string)$u);
@@ -141,11 +276,10 @@ function ai_valid_user(?string $u): ?string {
     if (!preg_match('/^[a-z_][a-z0-9_.-]{0,31}$/', $u)) ai_err(400, 'Nome de utilizador Linux inválido (minúsculas, números, _ . -)');
     return $u;
 }
-// métricas enviadas pelo agente: só números/strings curtas, tamanho limitado
-function ai_clean_metrics($m): ?string {
+function ai_clean_json($m, int $max = 16000): ?string {
     if (!is_array($m)) return null;
     $j = json_encode($m, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
-    return ($j !== false && strlen($j) <= 16000) ? $j : null;
+    return ($j !== false && strlen($j) <= $max) ? $j : null;
 }
 
 $action = $_GET['action'] ?? '';
@@ -162,7 +296,7 @@ if ($action === 'installer') {
     if (!$s) { http_response_code(404); header('Content-Type: text/plain; charset=utf-8'); echo "Código de emparelhamento inválido ou expirado.\n"; exit; }
     header('Content-Type: text/x-python; charset=utf-8');
     header('Content-Disposition: attachment; filename="pk_aiimage_agent.py"');
-    echo ai_agent_script($s, $code);
+    echo ai_fill(ai_installer_code($pdo), $s, $code);
     exit;
 }
 
@@ -176,12 +310,11 @@ if ($action === 'pair') {
     if (!$s) ai_err(404, 'Código de emparelhamento inválido, já usado ou expirado. Cria um novo no PK.');
     $token = 'pka_' . ai_rand(32);
     $pdo->prepare("UPDATE aiimg_servers SET token_hash=?, pair_code=NULL, pair_expires=NULL, paired_at=NOW(), last_seen=NOW(),
-                   hostname=?, os_info=?, agent_user=?, agent_version=?, agent_sha=?, last_ip=? WHERE id=?")
-        ->execute([ai_hash($token), mb_substr((string)($in['hostname'] ?? ''), 0, 255), mb_substr((string)($in['os'] ?? ''), 0, 255),
-                   mb_substr((string)($in['user'] ?? ''), 0, 100), mb_substr((string)($in['version'] ?? ''), 0, 20),
-                   preg_match('/^[0-9a-f]{64}$/', (string)($in['template_sha'] ?? '')) ? $in['template_sha'] : null,
-                   $_SERVER['REMOTE_ADDR'] ?? null, $s['id']]);
-    ai_json(['token' => $token, 'server_id' => (int)$s['id'], 'name' => $s['name']]);
+                   hostname=?, os_info=?, agent_user=?, agent_version=?, last_ip=?, proto=?, failed_version=NULL, release_sha=NULL WHERE id=?")
+        ->execute([ai_hash($token), ai_str($in['hostname'] ?? '', 255), ai_str($in['os'] ?? '', 255), ai_str($in['user'] ?? '', 100),
+                   ai_str($in['version'] ?? '', 20), $_SERVER['REMOTE_ADDR'] ?? null, (int)($in['proto'] ?? 1), $s['id']]);
+    ai_history($pdo, (int)$s['id'], 'paired', ai_str($in['version'] ?? '', 32), null, 'emparelhado (' . ai_str($in['hostname'] ?? '', 100) . ')');
+    ai_json(['token' => $token, 'server_id' => (int)$s['id'], 'name' => $s['name'], 'release_pubkey' => ai_pubkey()]);
 }
 
 // ══════════════════════════════════════════════════════════════════
@@ -199,40 +332,92 @@ if (str_starts_with($action, 'agent_')) {
     $in = ai_body();
     $sid = (int)$s['id'];
 
+    // ficheiro de uma release (agente 2.x; confere sha256 com o manifesto assinado)
+    if ($action === 'agent_release_file') {
+        $st = $pdo->prepare("SELECT id FROM aiimg_releases WHERE version=? AND status IN ('testing','approved')");
+        $st->execute([ai_str($in['version'] ?? '', 32)]);
+        $rid = $st->fetchColumn();
+        $c = $rid ? ai_release_file($pdo, (int)$rid, ai_str($in['name'] ?? '', 64)) : null;
+        if ($c === null) ai_err(404, 'Ficheiro da release não encontrado');
+        header('Content-Type: application/octet-stream');
+        echo $c;
+        exit;
+    }
+
+    [$target, $why] = ai_target($pdo, $s);
+
+    // agente 1.0: descarrega o script que lhe foi oferecido (a release alvo, com placeholders preenchidos)
     if ($action === 'agent_update') {
-        $script = ai_agent_script($s, '');
+        if (!$target) ai_err(409, 'Sem actualização disponível');
+        $script = ai_fill((string)ai_release_file($pdo, (int)$target['id'], AI_ENTRY), $s, '');
         header('Content-Type: text/x-python; charset=utf-8');
         header('X-PK-Agent-Sha256: ' . hash('sha256', $script));
         echo $script;
         exit;
     }
 
-    if ($action === 'agent_poll') {   // heartbeat (~30 s)
-        $sha = preg_match('/^[0-9a-f]{64}$/', (string)($in['template_sha'] ?? '')) ? $in['template_sha'] : null;
-        $ver = mb_substr((string)($in['version'] ?? ''), 0, 20);
-        $latest = ai_template_sha();
-        $msg = $s['update_msg'];
-        $fail = $s['update_fail_sha'];
-        if (!empty($in['update_error'])) {
-            $fail = $latest;
-            $msg = mb_substr('Falhou (' . date('Y-m-d H:i') . '): ' . $in['update_error'], 0, 255);
-        } elseif ($sha === $latest && $s['agent_sha'] !== $latest && $s['agent_sha']) {
-            $msg = 'Actualizado para v' . $ver . ' em ' . date('Y-m-d H:i');
-            $fail = null;
+    if ($action !== 'agent_poll') ai_err(400, 'Acção desconhecida');
+    $proto = (int)($in['proto'] ?? 1);
+    $ver = ai_str($in['version'] ?? '', 20);
+    $rel = is_array($in['release'] ?? null) ? $in['release'] : [];
+    $relSha = preg_match('/^[0-9a-f]{64}$/', (string)($rel['current_sha'] ?? '')) ? $rel['current_sha'] : null;
+    $relVer = $proto >= 2 ? ai_str($rel['current'] ?? $ver, 32) : $ver;
+    if (!empty($in['status_only'])) { $relSha = $s['release_sha']; $relVer = $s['release_version'] ?? $relVer; }   // --status não altera o estado
+    $failed = $s['failed_version'];
+    $ack = [];
+
+    // eventos do agente → histórico (+ resultado do teste no canário)
+    $canary = $pdo->prepare("UPDATE aiimg_releases SET test_ok=?, test_result=? WHERE version=? AND status='testing' AND canary_server_id=?");
+    foreach (array_slice(is_array($in['events'] ?? null) ? $in['events'] : [], 0, 100) as $e) {
+        if (!is_array($e) || !preg_match('/^[0-9a-f]{8,32}$/', (string)($e['id'] ?? ''))) continue;
+        $type = ai_str($e['type'] ?? '', 20);
+        $ev = isset($e['version']) ? ai_str($e['version'], 32) : null;
+        $fr = isset($e['from']) ? ai_str($e['from'], 32) : null;
+        $det = ai_str($e['detail'] ?? '', 255);
+        ai_history($pdo, $sid, $type, $ev, $fr, $det, $e['id'], (int)($e['at'] ?? time()));
+        $ack[] = $e['id'];
+        $when = date('Y-m-d H:i');
+        if ($type === 'healthy') {
+            if ($failed === $ev) $failed = null;
+            $canary->execute([1, "ok em $when", $ev, $sid]);
+        } elseif ($type === 'failed' || $type === 'rollback') {
+            $bad = $type === 'rollback' ? $fr : $ev;
+            if ($bad) { $failed = $bad; $canary->execute([0, "falhou em $when: $det", $bad, $sid]); }
+        } elseif ($type === 'deferred') {
+            $canary->execute([null, "adiada ($when): $det", $ev, $sid]);
         }
-        $pdo->prepare("UPDATE aiimg_servers SET last_seen=NOW(), last_ip=?, agent_version=COALESCE(NULLIF(?,''), agent_version), agent_sha=COALESCE(?, agent_sha),
-                       metrics_json=COALESCE(?, metrics_json), update_msg=?, update_fail_sha=?,
-                       hostname=COALESCE(NULLIF(?,''), hostname), os_info=COALESCE(NULLIF(?,''), os_info), agent_user=COALESCE(NULLIF(?,''), agent_user) WHERE id=?")
-            ->execute([$_SERVER['REMOTE_ADDR'] ?? null, $ver, $sha, ai_clean_metrics($in['metrics'] ?? null), $msg, $fail,
-                       mb_substr((string)($in['hostname'] ?? ''), 0, 255), mb_substr((string)($in['os'] ?? ''), 0, 255),
-                       mb_substr((string)($in['user'] ?? ''), 0, 100), $sid]);
-        $res = ['ok' => true, 'interval' => AI_BEAT_SECS];
-        if ($sha !== $latest && $fail !== $latest) {
-            $res['update'] = ['version' => ai_latest_version(), 'sha256' => hash('sha256', ai_agent_script($s, '')), 'template_sha' => $latest];
-        }
-        ai_json($res);
     }
-    ai_err(400, 'Acção desconhecida');
+    // agente 1.0: falha da actualização pelo canal antigo
+    if ($proto < 2 && !empty($in['update_error']) && $target) {
+        $failed = $target['version'];
+        ai_history($pdo, $sid, 'failed', $target['version'], $ver, 'agente ' . $ver . ': ' . ai_str($in['update_error'], 200));
+        $canary->execute([0, 'falhou: ' . ai_str($in['update_error'], 200), $target['version'], $sid]);
+    }
+    $runtime = !empty($in['status_only']) ? null : ai_clean_json(['busy' => $in['busy'] ?? null, 'jobs' => array_slice((array)($in['jobs'] ?? []), 0, 20), 'release' => $rel]);
+    $pdo->prepare("UPDATE aiimg_servers SET last_seen=NOW(), last_ip=?, proto=?, agent_version=COALESCE(NULLIF(?,''), agent_version),
+                   release_version=?, release_sha=?, metrics_json=COALESCE(?, metrics_json), runtime_json=COALESCE(?, runtime_json), failed_version=?,
+                   hostname=COALESCE(NULLIF(?,''), hostname), os_info=COALESCE(NULLIF(?,''), os_info), agent_user=COALESCE(NULLIF(?,''), agent_user) WHERE id=?")
+        ->execute([$_SERVER['REMOTE_ADDR'] ?? null, $proto, $ver, $relVer, $relSha,
+                   ai_clean_json($in['metrics'] ?? null), $runtime, $failed,
+                   ai_str($in['hostname'] ?? '', 255), ai_str($in['os'] ?? '', 255), ai_str($in['user'] ?? '', 100), $sid]);
+
+    $res = ['ok' => true, 'interval' => AI_BEAT_SECS, 'ack_events' => $ack];
+    if ($s['clear_failed']) {
+        $res['clear_failed'] = $s['clear_failed'];
+        $pdo->prepare("UPDATE aiimg_servers SET clear_failed=NULL WHERE id=?")->execute([$sid]);
+    }
+    if ($target && $target['version'] === $failed) $target = null;
+    if ($target && empty($in['status_only'])) {
+        if ($proto >= 2) {
+            if ($target['manifest_sha'] !== $relSha && ($rel['pending'] ?? null) !== $target['version'])
+                $res['release'] = ['version' => $target['version'], 'manifest' => $target['manifest'],
+                                   'signature' => $target['signature'], 'urgent' => (bool)$target['urgent']];
+        } elseif ($ver !== $target['version']) {   // 1.0 → migra pelo canal antigo (sha256 + compile)
+            $script = ai_fill((string)ai_release_file($pdo, (int)$target['id'], AI_ENTRY), $s, '');
+            $res['update'] = ['version' => $target['version'], 'sha256' => hash('sha256', $script)];
+        }
+    }
+    ai_json($res);
 }
 
 // ══════════════════════════════════════════════════════════════════
@@ -251,6 +436,7 @@ try {
     $isAdmin = (bool)$st->fetchColumn();
 } catch (PDOException $e) {}
 
+function ai_need_admin(bool $isAdmin): void { if (!$isAdmin) ai_err(403, 'Só administradores gerem releases'); }
 function ai_server(PDO $pdo, int $id, int $uid, bool $isAdmin, bool $manage = true): array {
     $st = $pdo->prepare("SELECT * FROM aiimg_servers WHERE id=?");
     $st->execute([$id]);
@@ -259,23 +445,32 @@ function ai_server(PDO $pdo, int $id, int $uid, bool $isAdmin, bool $manage = tr
     if ($manage && (int)$s['owner_id'] !== $uid && !$isAdmin) ai_err(403, 'Só o dono ou um administrador pode fazer isto');
     return $s;
 }
+function ai_release(PDO $pdo, int $id): array {
+    $st = $pdo->prepare("SELECT * FROM aiimg_releases WHERE id=?");
+    $st->execute([$id]);
+    $r = $st->fetch();
+    if (!$r) ai_err(404, 'Release não encontrada');
+    return $r;
+}
 function ai_names(PDO $pdo): array {
     try { return $pdo->query("SELECT user_id, username FROM user_tokens")->fetchAll(PDO::FETCH_KEY_PAIR); }
     catch (PDOException $e) { return []; }
 }
-function ai_public(array $s, int $uid, array $names, bool $isAdmin): array {
+function ai_public(PDO $pdo, array $s, int $uid, array $names, bool $isAdmin): array {
     $manage = (int)$s['owner_id'] === $uid || $isAdmin;
-    $latest = ai_template_sha();
+    [$t, $why] = ai_target($pdo, $s);
+    $rt = $s['runtime_json'] ? json_decode($s['runtime_json'], true) : null;
     $out = [
         'id' => (int)$s['id'], 'name' => $s['name'], 'notes' => (string)$s['notes'], 'run_as' => (string)($s['run_as'] ?? ''),
         'owner' => $names[(int)$s['owner_id']] ?? ('user' . $s['owner_id']), 'mine' => (int)$s['owner_id'] === $uid, 'can_manage' => $manage,
         'paired' => (bool)$s['token_hash'],
         'online' => $s['token_hash'] && $s['last_seen'] && (time() - strtotime($s['last_seen'])) < AI_ONLINE_SECS,
         'hostname' => $s['hostname'], 'os' => $s['os_info'], 'agent_user' => $s['agent_user'], 'agent_version' => $s['agent_version'],
-        'up_to_date' => $s['agent_sha'] === $latest,
-        'update_failed' => $s['update_fail_sha'] === $latest,
-        'update_msg' => $s['update_msg'],
-        'metrics' => $s['metrics_json'] ? json_decode($s['metrics_json'], true) : null,
+        'proto' => (int)$s['proto'], 'release_version' => $s['release_version'], 'signed' => (bool)$s['release_sha'],
+        'target_version' => $t['version'] ?? null, 'target_why' => $why,
+        'up_to_date' => $t ? ($t['manifest_sha'] === $s['release_sha']) : null,
+        'updates_paused' => (bool)$s['updates_paused'], 'failed_version' => $s['failed_version'],
+        'metrics' => $s['metrics_json'] ? json_decode($s['metrics_json'], true) : null, 'runtime' => $rt,
         'last_ip' => $s['last_ip'], 'last_seen' => $s['last_seen'], 'paired_at' => $s['paired_at'],
     ];
     if ($manage && $s['pair_code']) {
@@ -296,59 +491,160 @@ function ai_new_pair_code(PDO $pdo, int $id): void {
 }
 
 $in = $method === 'POST' ? ai_body() : [];
+$POST = fn() => $method === 'POST' || ai_err(405, 'POST');
 
 switch ($action) {
     case 'list': {
         $names = ai_names($pdo);
         $rows = $pdo->query("SELECT * FROM aiimg_servers ORDER BY owner_id=$uid DESC, name")->fetchAll();
-        ai_json(['servers' => array_map(fn($s) => ai_public($s, $uid, $names, $isAdmin), $rows),
-                 'latest_version' => ai_latest_version(), 'pk_cpu' => ai_pk_cpu(), 'is_admin' => $isAdmin]);
+        $rels = array_map(function ($r) use ($names) {
+            return ['id' => (int)$r['id'], 'version' => $r['version'], 'status' => $r['status'], 'urgent' => (bool)$r['urgent'],
+                    'notes' => (string)$r['notes'], 'sha' => $r['manifest_sha'], 'canary_server_id' => $r['canary_server_id'] ? (int)$r['canary_server_id'] : null,
+                    'test_ok' => $r['test_ok'] === null ? null : (bool)$r['test_ok'], 'test_result' => $r['test_result'],
+                    'created_at' => $r['created_at'], 'created_by' => $names[(int)$r['created_by']] ?? '',
+                    'approved_at' => $r['approved_at'], 'approved_by' => $r['approved_by'] ? ($names[(int)$r['approved_by']] ?? '') : null];
+        }, ai_releases($pdo));
+        $disk = ai_disk_version();
+        ai_json(['servers' => array_map(fn($s) => ai_public($pdo, $s, $uid, $names, $isAdmin), $rows),
+                 'releases' => $rels, 'disk_version' => $disk,
+                 'disk_is_new' => !array_filter($rels, fn($r) => version_compare($r['version'], $disk, '>=')),
+                 'paused' => ai_setting($pdo, 'updates_paused') === '1',
+                 'pubkey' => function_exists('sodium_crypto_sign_detached') ? substr(hash('sha256', ai_pubkey()), 0, 16) : null,
+                 'pk_cpu' => ai_pk_cpu(), 'is_admin' => $isAdmin]);
     }
     case 'pk_cpu':
         ai_json(['pk_cpu' => ai_pk_cpu()]);
+    case 'history': {
+        $s = ai_server($pdo, (int)($_GET['id'] ?? 0), $uid, $isAdmin, false);
+        $st = $pdo->prepare("SELECT at, type, version, from_version, detail FROM aiimg_history WHERE server_id=? ORDER BY id DESC LIMIT 60");
+        $st->execute([$s['id']]);
+        ai_json(['history' => $st->fetchAll()]);
+    }
+
+    // ── releases (admins) ──
+    case 'release_create': {
+        $POST(); ai_need_admin($isAdmin);
+        $files = [];
+        foreach (AI_FILES as $n) {
+            $c = @file_get_contents(AI_ASSETS . $n);
+            if ($c === false) ai_err(500, "Ficheiro em falta: assets/aiimage/$n");
+            $files[$n] = $c;
+        }
+        $src = $files[AI_ENTRY];
+        $ver = ai_file_const($src, 'VERSION');
+        if (!preg_match('/^\d+(\.\d+){1,3}$/', $ver)) ai_err(400, "VERSION inválida em " . AI_ENTRY . " ($ver)");
+        foreach (ai_releases($pdo) as $r)
+            if (version_compare($ver, $r['version'], '<=')) ai_err(409, "A versão do ficheiro (v$ver) não é maior que a release v{$r['version']}. Sobe VERSION em assets/aiimage/" . AI_ENTRY . '.');
+        $manifest = json_encode([
+            'product' => AI_PRODUCT, 'schema' => 1, 'version' => $ver, 'entry' => AI_ENTRY,
+            'created_at' => date('c'),
+            'files' => array_map(fn($n) => ['name' => $n, 'sha256' => hash('sha256', $files[$n]), 'size' => strlen($files[$n])], array_keys($files)),
+            'requires' => ['python' => ai_file_const($src, 'REQUIRES_PYTHON', '3.6'), 'platform' => ai_file_const($src, 'REQUIRES_PLATFORM', 'linux'),
+                           'min_free_mb' => (int)ai_file_const($src, 'REQUIRES_FREE_MB', '50')],
+        ], JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
+        $pdo->beginTransaction();
+        $pdo->prepare("INSERT INTO aiimg_releases (version, manifest, manifest_sha, signature, notes, created_by) VALUES (?,?,?,?,?,?)")
+            ->execute([$ver, $manifest, hash('sha256', $manifest), ai_sign($manifest), ai_str($in['notes'] ?? '', 5000), $uid]);
+        $rid = (int)$pdo->lastInsertId();
+        $ins = $pdo->prepare("INSERT INTO aiimg_release_files (release_id, name, sha256, content) VALUES (?,?,?,?)");
+        foreach ($files as $n => $c) {
+            $ins->bindValue(1, $rid, PDO::PARAM_INT); $ins->bindValue(2, $n); $ins->bindValue(3, hash('sha256', $c)); $ins->bindValue(4, $c, PDO::PARAM_LOB);
+            $ins->execute();
+        }
+        $pdo->commit();
+        ai_json(['ok' => true, 'id' => $rid, 'version' => $ver]);
+    }
+    case 'release_test': {   // experimentar num servidor antes de aprovar
+        $POST(); ai_need_admin($isAdmin);
+        $r = ai_release($pdo, (int)($in['id'] ?? 0));
+        $s = ai_server($pdo, (int)($in['server_id'] ?? 0), $uid, $isAdmin);
+        if (!in_array($r['status'], ['draft', 'testing'], true)) ai_err(409, 'Só releases em rascunho ou em teste');
+        if (!$s['token_hash']) ai_err(409, 'O servidor não está emparelhado');
+        $pdo->prepare("UPDATE aiimg_releases SET status='draft' WHERE status='testing' AND id<>? AND canary_server_id=?")->execute([$r['id'], $s['id']]);
+        $pdo->prepare("UPDATE aiimg_releases SET status='testing', canary_server_id=?, test_ok=NULL, test_result=? WHERE id=?")
+            ->execute([$s['id'], 'a aguardar o agente (' . date('Y-m-d H:i') . ')', $r['id']]);
+        if ($s['failed_version'] === $r['version']) $pdo->prepare("UPDATE aiimg_servers SET failed_version=NULL, clear_failed=? WHERE id=?")->execute([$r['version'], $s['id']]);
+        ai_history($pdo, (int)$s['id'], 'test', $r['version'], null, 'release em teste neste servidor');
+        ai_json(['ok' => true]);
+    }
+    case 'release_approve': {
+        $POST(); ai_need_admin($isAdmin);
+        $r = ai_release($pdo, (int)($in['id'] ?? 0));
+        if (!in_array($r['status'], ['draft', 'testing'], true)) ai_err(409, 'Esta release não pode ser aprovada');
+        if ((int)$r['test_ok'] !== 1 && empty($in['force'])) ai_err(409, 'A release ainda não passou o teste num servidor. Testa primeiro ou aprova sem teste.');
+        $pdo->prepare("UPDATE aiimg_releases SET status='approved', urgent=?, approved_by=?, approved_at=NOW() WHERE id=?")
+            ->execute([!empty($in['urgent']) ? 1 : 0, $uid, $r['id']]);
+        ai_json(['ok' => true]);
+    }
+    case 'release_retire': {
+        $POST(); ai_need_admin($isAdmin);
+        $r = ai_release($pdo, (int)($in['id'] ?? 0));
+        $pdo->prepare("UPDATE aiimg_releases SET status='retired' WHERE id=?")->execute([$r['id']]);
+        ai_json(['ok' => true]);
+    }
+    case 'set_paused': {
+        $POST(); ai_need_admin($isAdmin);
+        ai_set_setting($pdo, 'updates_paused', !empty($in['paused']) ? '1' : '0');
+        ai_json(['ok' => true]);
+    }
+
+    // ── servidores ──
+    case 'server_pause': {
+        $POST();
+        $s = ai_server($pdo, (int)($in['id'] ?? 0), $uid, $isAdmin);
+        $p = !empty($in['paused']) ? 1 : 0;
+        $pdo->prepare("UPDATE aiimg_servers SET updates_paused=? WHERE id=?")->execute([$p, $s['id']]);
+        ai_history($pdo, (int)$s['id'], $p ? 'paused' : 'resumed', null, null, $p ? 'actualizações suspensas no PK' : 'actualizações retomadas no PK');
+        ai_json(['ok' => true]);
+    }
+    case 'retry_update': {
+        $POST();
+        $s = ai_server($pdo, (int)($in['id'] ?? 0), $uid, $isAdmin);
+        if ($s['failed_version']) {
+            $pdo->prepare("UPDATE aiimg_servers SET failed_version=NULL, clear_failed=? WHERE id=?")->execute([$s['failed_version'], $s['id']]);
+            ai_history($pdo, (int)$s['id'], 'retry', $s['failed_version'], null, 'nova tentativa pedida no PK');
+        }
+        ai_json(['ok' => true]);
+    }
     case 'create': {
-        if ($method !== 'POST') ai_err(405, 'POST');
+        $POST();
         $name = trim((string)($in['name'] ?? ''));
         if ($name === '') ai_err(400, 'Dá um nome ao servidor');
         $pdo->prepare("INSERT INTO aiimg_servers (owner_id, name, notes, run_as) VALUES (?, ?, ?, ?)")
-            ->execute([$uid, mb_substr($name, 0, 120), mb_substr((string)($in['notes'] ?? ''), 0, 20000), ai_valid_user($in['run_as'] ?? '')]);
+            ->execute([$uid, ai_str($name, 120), ai_str($in['notes'] ?? '', 20000), ai_valid_user($in['run_as'] ?? '')]);
         $id = (int)$pdo->lastInsertId();
         ai_new_pair_code($pdo, $id);
-        ai_json(['server' => ai_public(ai_server($pdo, $id, $uid, $isAdmin), $uid, ai_names($pdo), $isAdmin)]);
+        ai_json(['server' => ai_public($pdo, ai_server($pdo, $id, $uid, $isAdmin), $uid, ai_names($pdo), $isAdmin)]);
     }
     case 'update': {
-        if ($method !== 'POST') ai_err(405, 'POST');
+        $POST();
         $s = ai_server($pdo, (int)($in['id'] ?? 0), $uid, $isAdmin);
         $name = trim((string)($in['name'] ?? $s['name']));
         if ($name === '') ai_err(400, 'Nome vazio');
         $pdo->prepare("UPDATE aiimg_servers SET name=?, notes=?, run_as=? WHERE id=?")
-            ->execute([mb_substr($name, 0, 120), mb_substr((string)($in['notes'] ?? $s['notes']), 0, 20000),
+            ->execute([ai_str($name, 120), ai_str($in['notes'] ?? $s['notes'], 20000),
                        array_key_exists('run_as', $in) ? ai_valid_user($in['run_as']) : $s['run_as'], $s['id']]);
         ai_json(['ok' => true]);
     }
-    case 'retry_update': {   // depois de uma falha, volta a tentar a mesma versão
-        if ($method !== 'POST') ai_err(405, 'POST');
-        $s = ai_server($pdo, (int)($in['id'] ?? 0), $uid, $isAdmin);
-        $pdo->prepare("UPDATE aiimg_servers SET update_fail_sha=NULL, update_msg=? WHERE id=?")
-            ->execute(['Nova tentativa pedida em ' . date('Y-m-d H:i'), $s['id']]);
-        ai_json(['ok' => true]);
-    }
     case 'repair': {
-        if ($method !== 'POST') ai_err(405, 'POST');
+        $POST();
         $s = ai_server($pdo, (int)($in['id'] ?? 0), $uid, $isAdmin);
         $pdo->prepare("UPDATE aiimg_servers SET token_hash=NULL WHERE id=?")->execute([$s['id']]);
         ai_new_pair_code($pdo, (int)$s['id']);
-        ai_json(['server' => ai_public(ai_server($pdo, (int)$s['id'], $uid, $isAdmin), $uid, ai_names($pdo), $isAdmin)]);
+        ai_json(['server' => ai_public($pdo, ai_server($pdo, (int)$s['id'], $uid, $isAdmin), $uid, ai_names($pdo), $isAdmin)]);
     }
     case 'revoke': {
-        if ($method !== 'POST') ai_err(405, 'POST');
+        $POST();
         $s = ai_server($pdo, (int)($in['id'] ?? 0), $uid, $isAdmin);
         $pdo->prepare("UPDATE aiimg_servers SET token_hash=NULL, pair_code=NULL, pair_expires=NULL WHERE id=?")->execute([$s['id']]);
+        ai_history($pdo, (int)$s['id'], 'revoked', null, null, 'acesso revogado no PK');
         ai_json(['ok' => true]);
     }
     case 'delete': {
-        if ($method !== 'POST') ai_err(405, 'POST');
+        $POST();
         $s = ai_server($pdo, (int)($in['id'] ?? 0), $uid, $isAdmin);
+        $pdo->prepare("DELETE FROM aiimg_history WHERE server_id=?")->execute([$s['id']]);
+        $pdo->prepare("UPDATE aiimg_releases SET canary_server_id=NULL, status=IF(status='testing','draft',status) WHERE canary_server_id=?")->execute([$s['id']]);
         $pdo->prepare("DELETE FROM aiimg_servers WHERE id=?")->execute([$s['id']]);
         ai_json(['ok' => true]);
     }

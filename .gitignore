@@ -9,3 +9,4 @@ chrome-extension.crx
 chrome-extension.pem
 .DS_Store
 /files/broker/
+/files/aiimage/

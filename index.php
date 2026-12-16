@@ -137,7 +137,7 @@ $tabs = [
             'broker'       => 'MQTT & WebRTC',
             'shellmq'      => 'ShellMQ',
             's3'           => 'Object Storage (S3)',
-            'aiimage'      => 'AI image',
+            'aiimage'      => 'AI Image',
         ]
     ],
     'prototypes/prototypesv2' => 'Prototypes',

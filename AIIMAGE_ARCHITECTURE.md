@@ -24,6 +24,7 @@ Browser (PK, sessão PHP)                    Servidor do PK (PHP + MySQL)       
 | API | `api/aiimage.php` | Emparelhamento, heartbeat, releases, histórico, acções web |
 | Agente | `assets/aiimage/pk_aiimage_agent.py` | Supervisor + agente de comunicação (stdlib, Python ≥ 3.6) |
 | Worker | `assets/aiimage/pk_aiimage_worker.py` | Executa treino/inferência em processos próprios |
+| Recursos do PK | `ai_pk_stats()` / `ai_pk_tick()` em `api/aiimage.php` | Ver §7.1 |
 | Testes | `tests/aiimage/` | Ver §9 |
 
 Só `AI_FILES = ['pk_aiimage_agent.py', 'pk_aiimage_worker.py']` entram nas releases; `assets/aiimage/app/` é só da UI.
@@ -184,6 +185,20 @@ Variáveis para testes: `PK_AIIMAGE_CONFIG_DIR`, `PK_AIIMAGE_INSTALL_DIR`.
 
 Compatibilidade verificada: a navegação antiga (página única) foi substituída; não restam listeners globais além do de copiar (`[data-copy]`, limitado a `#aiimg`/`#aiModal`) e um único timer de polling, que pára quando o PK troca de separador (o elemento sai do DOM). As ligações entre módulos usam `#/…` (sem recarregar o PK).
 
+### 7.1 Recursos do servidor do PK (Overview)
+`list` (e `pk_cpu`) devolvem `pk_cpu` = `ai_pk_stats()`:
+
+| Campo | Origem | Significado |
+|---|---|---|
+| `load`, `load_per_cpu`, `procs` | `/proc/loadavg` | Load average 1/5/15 min do kernel: processos a correr **ou à espera** (CPU ou disco). Não é percentagem |
+| `cpu.now` `{pct, iowait, steal, span}` | Δ `/proc/stat` entre a leitura actual e a amostra mais recente (0,2 s–2 min) | CPU efectivamente utilizado (sem idle nem iowait) |
+| `cpu.avg[3]` | Δ `/proc/stat` contra a amostra com idade mais próxima de 60/300/900 s (aceita ±25–30 %) | Média exacta do intervalo; `null` sem amostras dessa idade |
+| `mem`, `swap` | `/proc/meminfo` (MemAvailable, Swap*) | bytes |
+| `disk` | `disk_total_space`/`disk_free_space` da pasta do PK | bytes |
+| `net` `{now, avg5, ifaces}` | Δ `/proc/net/dev` (sem `lo`, `veth*`, `docker*`, `br-*`, …) | bytes/s |
+
+Custo: leitura de 3–4 ficheiros pequenos de `/proc` + um JSON de ≤ ~7 KB (< 1 ms com cache quente). Amostras em `sys_get_temp_dir()/pk-aiimage-pkstats-<hash>.json` (0600, `flock`): escrita só se a última amostra tiver ≥ 10 s, guarda 20 min. Os heartbeats dos agentes chamam `ai_pk_tick()` (um `stat()`; amostra só se a última tiver ≥ 30 s), para as médias de 5/15 min existirem sem a página aberta. Sem amostra no último minuto, o pedido faz uma 2.ª leitura 0,25 s depois (só no arranque a frio). Contadores a descer (reinício) apagam as amostras. Sem processos permanentes, comandos shell nem MySQL. O browser só actualiza com a página visível (20 s) e actualiza logo ao voltar a ficar visível se os dados tiverem > 20 s.
+
 ## 8. Revisão (2026-12-16)
 
 ### Corrigido nesta revisão
@@ -215,5 +230,6 @@ Compatibilidade verificada: a navegação antiga (página única) foi substituí
 |---|---|---|
 | `tests/aiimage/test_agent_e2e.py` | processos reais do agente 1.0 → 2.x + worker; PK simulado com o contrato de §5; assinaturas do PHP real (`sign_helper.php` → `ai_build_manifest`/`ai_sign`) | sim (≈ 4 min) |
 | `tests/aiimage/test_api_integration.py` | `api/aiimage.php` real servido por `php -S` com uma BD de teste MySQL/MariaDB + agente real instalado pelo instalador da API | não — precisa de `PK_TEST_DB_*`, `pdo_mysql`, `sodium` |
+| `tests/aiimage/test_pk_stats.php` | `ai_pk_stats()` com um `/proc` simulado (médias, rede, cache, reinício) e com o `/proc` real | sim |
 | `tests/aiimage/ui_harness.py` | `tabs/aiimage.php` + módulos com API simulada, servido em 127.0.0.1 para testar no browser | sim (manual) |
 | `tests/aiimage/run_all.sh` | lint + os dois primeiros (o da API é saltado, código 77, sem BD) | — |

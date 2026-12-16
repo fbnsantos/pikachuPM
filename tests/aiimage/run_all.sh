@@ -5,6 +5,8 @@ rc=0
 echo "== lint =="
 php -l api/aiimage.php >/dev/null && php -l tabs/aiimage.php >/dev/null || rc=1
 python3 -c "import ast,sys; [ast.parse(open(f).read(), f) for f in sys.argv[1:]]" assets/aiimage/pk_aiimage_agent.py assets/aiimage/pk_aiimage_worker.py || rc=1
+echo "== recursos do servidor do PK (/proc simulado) =="
+php tests/aiimage/test_pk_stats.php || rc=1
 echo "== agente (PK simulado, ~4 min) =="
 python3 -I tests/aiimage/test_agent_e2e.py || rc=1
 echo "== API real + MySQL =="

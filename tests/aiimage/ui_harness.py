@@ -40,7 +40,12 @@ MOCK = {
         {"id": 1, "version": "2.0.0", "status": "approved", "urgent": False, "notes": "1.ª assinada", "sha": "cd" * 32, "canary_server_id": 1, "test_ok": True,
          "test_result": "ok", "created_at": "2026-12-16 18:00", "created_by": "admin", "approved_at": "2026-12-16 19:05", "approved_by": "admin"}],
     "disk_version": "2.0.2", "disk_is_new": True, "paused": False, "pubkey": "3f2a9c0d11aa22bb", "is_admin": True,
-    "pk_cpu": {"cores": 8, "load": [1.2, 0.9, 0.7], "pct": [15, 11.3, 8.8], "mem": {"total": 16e9, "available": 9e9}, "at": ts},
+    "pk_cpu": {"cores": 8, "load": [3.2, 1.9, 1.1], "load_per_cpu": [0.4, 0.24, 0.14], "procs": {"running": 3, "total": 412},
+               "cpu": {"now": {"pct": 23.4, "iowait": 6.1, "steal": 0, "span": 20}, "windows": [60, 300, 900],
+                       "avg": [{"pct": 21.0, "span": 60}, {"pct": 14.2, "span": 300}, None]},
+               "mem": {"total": 16e9, "available": 9e9}, "swap": {"total": 2e9, "free": 1.6e9}, "disk": {"total": 500e9, "free": 120e9},
+               "net": {"now": {"rx": 2500000, "tx": 180000, "span": 20}, "avg5": {"rx": 900000, "tx": 120000, "span": 300}, "ifaces": ["eth0"]},
+               "samples": 20, "at": ts},
 }
 HIST = {"history": [{"at": ts, "type": "healthy", "version": "2.0.0", "from_version": "1.0", "detail": "heartbeat e selftest ok"},
                     {"at": ts, "type": "deferred", "version": "2.0.1", "from_version": "2.0.0", "detail": "1 trabalho(s) em curso"}]}

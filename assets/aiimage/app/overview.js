@@ -7,13 +7,37 @@
     return `<div class="col-sm-6 col-xl-3"><a class="text-reset text-decoration-none" href="${href}"><div class="ai-stat h-100">
       <div class="ai-meta"><i class="bi bi-${icon}"></i> ${label}</div><div class="ai-big">${big}</div><div class="ai-meta">${sub}</div></div></a></div>`;
   }
+  const W = ['1 min', '5 min', '15 min'];
+  const rate = b => b == null ? '?' : b >= 1048576 ? (b / 1048576).toFixed(1) + ' MB/s' : b >= 1024 ? (b / 1024).toFixed(0) + ' KB/s' : b + ' B/s';
+  const tile = (label, big, bar, sub, title) => `<div class="col-6 col-lg-3"><div class="h-100"${title ? ` title="${esc(title)}"` : ''}>
+      <div class="ai-meta">${label}</div><div><b class="fs-5">${big}</b></div>${bar ?? ''}<div class="ai-meta">${sub}</div></div></div>`;
   function pkHtml(c) {
-    if (!c) return '<div class="ai-meta">Média de CPU indisponível (só em Linux).</div>';
-    const labels = ['1 min', '5 min', '15 min'];
-    const mp = c.mem ? (1 - c.mem.available / c.mem.total) * 100 : null;
-    return `<div class="row g-3">${c.pct.map((p, i) => `<div class="col-6 col-md-3"><div class="ai-meta">CPU ${labels[i]}</div><b>${p}%</b> <span class="ai-meta">(${c.load[i]})</span>${A.bar(p)}</div>`).join('')}
-      ${mp != null ? `<div class="col-6 col-md-3"><div class="ai-meta">Memória</div><b>${Math.round(mp)}%</b> <span class="ai-meta">de ${A.gb(c.mem.total)}</span>${A.bar(mp)}</div>` : ''}</div>
-      <div class="ai-meta mt-1" title="Média de processos a correr ou à espera de CPU (load average) ÷ ${c.cores} CPU">${c.cores} CPU · carga média do kernel · ${esc(c.at.slice(11))}</div>`;
+    if (!c) return '<div class="ai-meta">Indisponível.</div>';
+    const cpu = c.cpu || {}, now = cpu.now, mem = c.mem, disk = c.disk, net = c.net;
+    const avg = (cpu.avg || []).map((a, i) => `<span class="me-3"><span class="ai-meta">${W[i]}</span> <b>${a ? a.pct + '%' : '—'}</b></span>`).join('');
+    const memUsed = mem ? (1 - mem.available / mem.total) * 100 : null;
+    const diskUsed = disk ? (1 - disk.free / disk.total) * 100 : null;
+    const missing = (cpu.avg || []).some(a => !a);
+    return `<div class="row g-3">
+      ${tile('<i class="bi bi-cpu"></i> CPU utilizado (/proc/stat)', now ? now.pct + '%' : '—', now ? A.bar(now.pct) : A.bar(0),
+        now ? `últimos ${A.dur(now.span)}${now.iowait >= 1 ? ' · à espera de disco ' + now.iowait + '%' : ''}${now.steal >= 1 ? ' · steal ' + now.steal + '%' : ''}` : 'a recolher amostras…',
+        'Percentagem de tempo em que os CPU estiveram ocupados (diferença entre duas leituras de /proc/stat). Não inclui iowait.')}
+      ${tile('<i class="bi bi-activity"></i> Load average', c.load ? c.load.map(v => v.toFixed(2)).join(' · ') : '—', null,
+        c.load ? `1 / 5 / 15 min · ${c.cores} CPU (${c.load_per_cpu.map(v => v.toFixed(2)).join(' / ')} por CPU)${c.procs ? ` · ${c.procs.running} a correr de ${c.procs.total}` : ''}` : 'só em Linux',
+        'Média de processos a correr ou à espera (CPU ou disco), calculada pelo kernel. Não é uma percentagem: acima de ' + c.cores + ' (nº de CPU) há fila de espera.')}
+      ${tile('<i class="bi bi-memory"></i> Memória disponível', mem ? A.gb(mem.available) : '—', memUsed != null ? A.bar(memUsed) : '',
+        mem ? `de ${A.gb(mem.total)} (${Math.round(memUsed)}% em uso)${c.swap ? ` · swap ${A.gb(c.swap.total - c.swap.free)} / ${A.gb(c.swap.total)}` : ''}` : 'indisponível',
+        'MemAvailable do kernel: memória que pode ser usada sem recorrer a swap (inclui cache libertável).')}
+      ${tile('<i class="bi bi-device-hdd"></i> Disco (pasta do PK)', disk ? A.gb(disk.free) + ' livres' : '—', diskUsed != null ? A.bar(diskUsed) : '',
+        disk ? `de ${A.gb(disk.total)} (${Math.round(diskUsed)}% ocupado)` : 'indisponível')}
+    </div>
+    <div class="d-flex flex-wrap gap-3 mt-3 align-items-baseline">
+      <span title="Média exacta do CPU utilizado em cada intervalo (diferença de /proc/stat). Precisa de amostras com essa idade: são recolhidas pelos pedidos à página e pelos heartbeats dos agentes."><span class="ai-meta">CPU utilizado, média:</span> ${avg}</span>
+      ${net ? `<span title="Tráfego somado das interfaces ${esc((net.ifaces || []).join(', ') || '—')} (sem lo, bridges nem veth)"><i class="bi bi-arrow-down-up"></i>
+        <span class="ai-meta">Rede:</span> ↓ <b>${net.now ? rate(net.now.rx) : '—'}</b> ↑ <b>${net.now ? rate(net.now.tx) : '—'}</b>
+        ${net.avg5 ? `<span class="ai-meta">(5 min: ↓ ${rate(net.avg5.rx)} ↑ ${rate(net.avg5.tx)})</span>` : ''}</span>` : ''}
+    </div>
+    <div class="ai-meta mt-1">Actualizado ${esc((c.at || '').slice(11))}${missing ? ' · médias longas aparecem quando houver amostras com essa idade' : ''} · actualiza só com a página visível</div>`;
   }
 
   function render(container, data) {

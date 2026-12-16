@@ -17,7 +17,7 @@ Arquitectura e contratos: [AIIMAGE_ARCHITECTURE.md](AIIMAGE_ARCHITECTURE.md). Es
 ### Agente e infraestrutura
 - [x] Agente Python só com stdlib; serviço systemd (utilizador ou sistema com `--user`); `--status`, `--uninstall`
 - [x] Heartbeat de 30 s com métricas baratas (`/proc`, `nvidia-smi`)
-- [x] CPU médio do servidor do PK com custo quase nulo (`sys_getloadavg`)
+- [x] Recursos do servidor do PK com custo mínimo: load average 1/5/15 min separado do CPU efectivamente utilizado (`/proc/stat`, agora e médias de 1/5/15 min), iowait/steal, memória disponível e swap, disco, tráfego de rede; cache num ficheiro no tmp, sem MySQL nem processos extra
 - [x] Releases versionadas e imutáveis, manifesto com SHA-256, tamanho e requisitos, assinatura Ed25519
 - [x] Validação antes de instalar (assinatura, requisitos, sha256, sintaxe, selftest), instalação atómica
 - [x] Verificação de saúde, rollback automático, versões falhadas não repetidas
@@ -67,3 +67,4 @@ Nada disto foi testado fora de WSL com PK simulado:
 - [ ] A página dentro do PK real: estilos do PK vs barra lateral, versão do Bootstrap e dos ícones carregada pelo `index.php`, permissões de utilizadores com módulos limitados.
 - [ ] Carga: vários browsers abertos e dezenas de servidores (consultas por `list` e por heartbeat).
 - [ ] macOS (métricas parciais; sem `/proc`).
+- [ ] Monitorização do PK em produção: `sys_get_temp_dir()` gravável pelo PHP-FPM (com `PrivateTmp` cada serviço tem o seu tmp — não faz mal), nomes das interfaces de rede reais (filtro `AI_NET_SKIP`), PK dentro de um contentor (vê o `/proc` do anfitrião para CPU mas a rede do contentor).

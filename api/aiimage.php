@@ -50,7 +50,18 @@ function ai_hash(string $t): string { return hash('sha256', $t); }
 function ai_rand(int $bytes): string { return rtrim(strtr(base64_encode(random_bytes($bytes)), '+/', '-_'), '='); }
 function ai_str($v, int $n): string { return mb_substr((string)$v, 0, $n); }
 
-// ── CPU do servidor do PK (barato: só lê /proc) ──────────────────
+// ── Recursos do servidor do PK ───────────────────────────────────
+// Barato: lê /proc (sem comandos shell, sem processos permanentes). As amostras de /proc/stat e /proc/net/dev ficam
+// num ficheiro JSON pequeno no tmp (≤ 1 escrita / 10 s, ≤ ~120 amostras, sem MySQL). Os heartbeats dos agentes
+// também acrescentam amostras (no máx. 1 / 30 s, só um stat() quando não é preciso), para as médias de 5/15 min
+// existirem mesmo sem a página aberta. Médias = diferença entre a leitura actual e a amostra mais próxima de há
+// 1/5/15 min (os contadores do kernel são cumulativos, por isso é a média exacta do intervalo).
+const AI_STAT_GAP = 10;          // s mínimos entre amostras guardadas
+const AI_STAT_KEEP = 1200;       // s de amostras guardadas
+const AI_STAT_TICK = 30;         // s entre amostras vindas dos heartbeats
+const AI_STAT_WINDOWS = [60, 300, 900];
+const AI_NET_SKIP = '/^(lo|veth|docker|br-|virbr|vnet|cni|flannel|cali|vxlan|kube|tunl|dummy|ifb)/';
+
 function ai_cpu_count(): int {
     static $n = null;
     if ($n !== null) return $n;
@@ -68,17 +79,150 @@ function ai_cpu_count(): int {
     }
     return $n = max(1, $n);
 }
-function ai_pk_cpu(): ?array {
-    $la = function_exists('sys_getloadavg') ? @sys_getloadavg() : false;
-    if (!$la) return null;
+function ai_stat_file(): string {
+    return rtrim(sys_get_temp_dir(), '/\\') . '/pk-aiimage-pkstats-' . substr(md5(__FILE__), 0, 10) . '.json';
+}
+function ai_proc_cpu(string $proc): ?array {   // [total, idle+iowait, iowait, steal] em jiffies
+    $f = @fopen("$proc/stat", 'r');
+    if (!$f) return null;
+    $l = fgets($f);
+    fclose($f);
+    if (!$l || strncmp($l, 'cpu ', 4) !== 0) return null;
+    // user nice system idle iowait irq softirq steal (guest já está contado em user)
+    $v = array_pad(array_map('intval', preg_split('/\s+/', trim(substr($l, 4)))), 8, 0);
+    return [array_sum(array_slice($v, 0, 8)), $v[3] + $v[4], $v[4], $v[7]];
+}
+function ai_proc_net(string $proc): ?array {   // [rx, tx, interfaces] em bytes, sem lo/bridges/veth
+    $s = @file_get_contents("$proc/net/dev");
+    if ($s === false) return null;
+    $rx = $tx = 0;
+    $ifs = [];
+    foreach (explode("\n", $s) as $l) {
+        if (!preg_match('/^\s*([^:\s]+):\s*(.*)$/', $l, $m) || preg_match(AI_NET_SKIP, $m[1])) continue;
+        $f = preg_split('/\s+/', trim($m[2]));
+        if (count($f) < 9) continue;
+        $rx += (int)$f[0];
+        $tx += (int)$f[8];
+        $ifs[] = $m[1];
+    }
+    return [$rx, $tx, $ifs];
+}
+// Devolve as amostras guardadas (antigas → recentes) e acrescenta $cur se a última tiver ≥ $gap s.
+function ai_stat_samples(string $file, array $cur, int $gap): array {
+    $fh = @fopen($file, 'c+');
+    if (!$fh) return [];
+    if (!flock($fh, LOCK_EX)) { fclose($fh); return []; }
+    $all = json_decode((string)stream_get_contents($fh), true);
+    $now = $cur['t'];
+    $keep = [];
+    foreach (is_array($all) ? $all : [] as $x) {
+        if (!is_array($x) || !isset($x['t']) || $x['t'] >= $now || $now - $x['t'] > AI_STAT_KEEP) continue;
+        // contadores que descem = reinício do servidor → amostras anteriores deixam de servir
+        if ($cur['c'] && !empty($x['c']) && $x['c'][0] > $cur['c'][0]) { $keep = []; continue; }
+        elseif ($cur['n'] && !empty($x['n']) && ($x['n'][0] > $cur['n'][0] || $x['n'][1] > $cur['n'][1])) unset($x['n']);
+        $keep[] = $x;
+    }
+    $last = $keep ? end($keep) : null;
+    if ((!$last || $now - $last['t'] >= $gap) && ($cur['c'] || $cur['n'])) {
+        $save = array_merge($keep, [$cur]);
+        ftruncate($fh, 0);
+        rewind($fh);
+        fwrite($fh, json_encode($save));
+        fflush($fh);
+        @chmod($file, 0600);
+    }
+    flock($fh, LOCK_UN);
+    fclose($fh);
+    return $keep;
+}
+// Amostra vinda de um heartbeat: só um stat() quando a última amostra é recente.
+function ai_pk_tick(): void {
+    $file = ai_stat_file();
+    $m = @filemtime($file);
+    if ($m !== false && time() - $m < AI_STAT_TICK) return;
+    $n = ai_proc_net('/proc');
+    $cur = ['t' => microtime(true), 'c' => ai_proc_cpu('/proc'), 'n' => $n ? [$n[0], $n[1]] : null];
+    ai_stat_samples($file, $cur, AI_STAT_TICK);
+}
+function ai_pk_stats(string $proc = '/proc', ?string $file = null, ?float $now = null, bool $coldWait = true): array {
+    $file = $file ?? ai_stat_file();
+    $read = function (float $t) use ($proc) {
+        $n = ai_proc_net($proc);
+        return ['t' => $t, 'c' => ai_proc_cpu($proc), 'n' => $n ? [$n[0], $n[1]] : null, 'if' => $n[2] ?? []];
+    };
+    $cur = $read($now ?? microtime(true));
+    $ifs = $cur['if'];
+    unset($cur['if']);
+    $samples = ai_stat_samples($file, $cur, AI_STAT_GAP);
+    // arranque a frio (nenhuma amostra no último minuto): uma leitura extra 0,25 s depois, uma só vez
+    if ($coldWait && $cur['c'] && (!$samples || $cur['t'] - end($samples)['t'] > 60)) {
+        usleep(250000);
+        $samples[] = $cur;
+        $cur = $read(microtime(true));
+        unset($cur['if']);
+    }
+    $pick = function (float $target, float $min, float $max, string $k) use ($samples, $cur) {
+        $best = null;
+        foreach ($samples as $x) {
+            $age = $cur['t'] - $x['t'];
+            if (empty($x[$k]) || $age < $min || $age > $max) continue;
+            if (!$best || abs($age - $target) < abs($cur['t'] - $best['t'] - $target)) $best = $x;
+        }
+        return $best;
+    };
+    $cpuDiff = function (?array $ref) use ($cur) {
+        if (!$ref || !$cur['c']) return null;
+        $dt = $cur['c'][0] - $ref['c'][0];
+        if ($dt <= 0) return null;
+        $p = fn($v) => round(max(0, min(100, $v / $dt * 100)), 1);
+        return ['pct' => $p($dt - ($cur['c'][1] - $ref['c'][1])), 'iowait' => $p($cur['c'][2] - $ref['c'][2]),
+                'steal' => $p($cur['c'][3] - $ref['c'][3]), 'span' => (int)round($cur['t'] - $ref['t'])];
+    };
+    $netDiff = function (?array $ref) use ($cur) {
+        if (!$ref || !$cur['n'] || ($dt = $cur['t'] - $ref['t']) <= 0) return null;
+        return ['rx' => (int)round(($cur['n'][0] - $ref['n'][0]) / $dt), 'tx' => (int)round(($cur['n'][1] - $ref['n'][1]) / $dt),
+                'span' => (int)round($dt)];
+    };
+    $lastOf = function (string $k) use ($samples, $cur) {   // amostra mais recente com ≥ 0,2 s e ≤ 2 min
+        for ($i = count($samples) - 1; $i >= 0; $i--) {
+            $age = $cur['t'] - $samples[$i]['t'];
+            if (!empty($samples[$i][$k]) && $age >= 0.2 && $age <= 120) return $samples[$i];
+        }
+        return null;
+    };
     $n = ai_cpu_count();
-    $pct = fn($v) => round(min(100, $v / $n * 100), 1);
-    $mem = null;
-    $mi = @file_get_contents('/proc/meminfo');
-    if ($mi && preg_match('/^MemTotal:\s+(\d+)/m', $mi, $t) && preg_match('/^MemAvailable:\s+(\d+)/m', $mi, $a))
-        $mem = ['total' => (int)$t[1] * 1024, 'available' => (int)$a[1] * 1024];
-    return ['cores' => $n, 'load' => array_map(fn($v) => round($v, 2), $la),
-            'pct' => [$pct($la[0]), $pct($la[1]), $pct($la[2])], 'mem' => $mem, 'at' => date('Y-m-d H:i:s')];
+    $la = null;
+    $procs = null;
+    $l = @file_get_contents("$proc/loadavg");
+    if ($l && preg_match('/^([\d.]+)\s+([\d.]+)\s+([\d.]+)\s+(\d+)\/(\d+)/', $l, $m)) {
+        $la = [(float)$m[1], (float)$m[2], (float)$m[3]];
+        $procs = ['running' => (int)$m[4], 'total' => (int)$m[5]];
+    } elseif ($proc === '/proc' && function_exists('sys_getloadavg') && ($g = @sys_getloadavg())) $la = $g;
+    $mem = $swap = null;
+    $mi = @file_get_contents("$proc/meminfo");
+    if ($mi) {
+        $kb = fn($k) => preg_match('/^' . $k . ':\s+(\d+)/m', $mi, $mm) ? (int)$mm[1] * 1024 : null;
+        if ($kb('MemTotal') && $kb('MemAvailable') !== null) $mem = ['total' => $kb('MemTotal'), 'available' => $kb('MemAvailable')];
+        if ($kb('SwapTotal')) $swap = ['total' => $kb('SwapTotal'), 'free' => (int)$kb('SwapFree')];
+    }
+    $root = dirname(__DIR__);
+    $dt = @disk_total_space($root);
+    $df = @disk_free_space($root);
+    $avg = [];
+    foreach (AI_STAT_WINDOWS as $w) $avg[] = $cpuDiff($pick($w, $w * 0.75, $w * 1.3, 'c'));
+    $netNow = $netDiff($lastOf('n'));
+    return [
+        'cores' => $n,
+        'load' => $la ? array_map(fn($v) => round($v, 2), $la) : null,
+        'load_per_cpu' => $la ? array_map(fn($v) => round($v / $n, 2), $la) : null,
+        'procs' => $procs,
+        'cpu' => ['now' => $cpuDiff($lastOf('c')), 'avg' => $avg, 'windows' => AI_STAT_WINDOWS],
+        'mem' => $mem, 'swap' => $swap,
+        'disk' => $dt ? ['total' => (int)$dt, 'free' => (int)$df] : null,
+        'net' => $cur['n'] ? ['now' => $netNow, 'avg5' => $netDiff($pick(300, 225, 390, 'n')), 'ifaces' => $ifs] : null,
+        'samples' => count($samples),
+        'at' => date('Y-m-d H:i:s'),
+    ];
 }
 
 // ── Assinatura das releases (Ed25519 / sodium) ───────────────────
@@ -494,6 +638,7 @@ if (str_starts_with($action, 'agent_')) {
             $res['update'] = ['version' => $target['version'], 'sha256' => hash('sha256', $script)];
         }
     }
+    ai_pk_tick();
     ai_json($res);
 }
 
@@ -587,10 +732,10 @@ switch ($action) {
                  'disk_is_new' => !array_filter($rels, fn($r) => version_compare($r['version'], $disk, '>=')),
                  'paused' => ai_setting($pdo, 'updates_paused') === '1',
                  'pubkey' => function_exists('sodium_crypto_sign_detached') ? substr(hash('sha256', ai_pubkey()), 0, 16) : null,
-                 'pk_cpu' => ai_pk_cpu(), 'is_admin' => $isAdmin]);
+                 'pk_cpu' => ai_pk_stats(), 'is_admin' => $isAdmin]);
     }
     case 'pk_cpu':
-        ai_json(['pk_cpu' => ai_pk_cpu()]);
+        ai_json(['pk_cpu' => ai_pk_stats()]);
     case 'history': {
         $s = ai_server($pdo, (int)($_GET['id'] ?? 0), $uid, $isAdmin, false);
         $st = $pdo->prepare("SELECT at, type, version, from_version, detail FROM aiimg_history WHERE server_id=? ORDER BY id DESC LIMIT 60");

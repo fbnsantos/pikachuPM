@@ -154,4 +154,13 @@
     if (document.hidden || A.modalOpen() || !A.modules[A.current]?.onData) return;
     A.refresh().catch(() => {});
   }, 20000);
+  // ao voltar a ficar visível, actualiza logo se os dados tiverem mais de 20 s
+  let last = Date.now();
+  const onVis = () => {
+    if (!document.body.contains(root)) return document.removeEventListener('visibilitychange', onVis);
+    if (!document.hidden && Date.now() - last > 20000 && !A.modalOpen() && A.modules[A.current]?.onData) A.refresh().catch(() => {});
+  };
+  document.addEventListener('visibilitychange', onVis);
+  const refresh0 = A.refresh;
+  A.refresh = async () => { last = Date.now(); return refresh0(); };
 })();

@@ -269,6 +269,8 @@ Explorador de buckets S3-compatíveis (pensado para o Object Storage on-premises
 ### `aiimage.php` + `api/aiimage.php` + `assets/aiimage/` — AI Image (Infraestrutura)
 Uma só entrada no menu do PK (Infraestrutura → AI Image); dentro, uma aplicação modular com barra lateral própria (não criar submenus no PK).
 
+Arquitectura, contratos PK↔agente e revisão: `AIIMAGE_ARCHITECTURE.md`; implementado/previsto/validação pendente: `AIIMAGE_ROADMAP.md`. Testes: `tests/aiimage/run_all.sh` (agente ponta a ponta sem MySQL; `test_api_integration.py` precisa de `PK_TEST_DB_*` com uma BD de teste). Ao mudar tabelas sobe `AI_SCHEMA` em `api/aiimage.php` (as migrações só correm quando muda). Dados vindos dos agentes passam por `ai_norm_metrics`/`ai_norm_runtime` — campos novos têm de ser acrescentados lá.
+
 **Interface** — `tabs/aiimage.php` (registo `$AIIMG_NAV` + barra lateral + área central + modal partilhado `#aiModal`) e `assets/aiimage/app/core.js` (router por hash `index.php?tab=aiimage#/<módulo>?param=…`, que sobrevive ao refresh; carrega `assets/aiimage/app/<módulo>.js` a pedido com `?v=filemtime`; `AIIMG.data` = `api/aiimage.php?action=list`, actualizado a cada 20 s com a página visível e sem modal aberto). Barra lateral recolhível (preferência em `localStorage['aiimg.sidebar']`); módulos com `collapse` recolhem-na ao entrar (Annotation Studio, Pipelines). Módulos com ficheiro: `overview`, `servers` (emparelhamento, monitorização), `installations`, `jobs`, `updates` (Agent Updates). Os outros são placeholders "Em desenvolvimento" gerados pelo core a partir de `desc`.
 
 **Como adicionar um módulo**

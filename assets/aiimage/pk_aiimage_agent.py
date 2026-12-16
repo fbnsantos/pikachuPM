@@ -513,7 +513,13 @@ def verify_offer(offer, pubkey_b64):
         raise ReleaseError("oferta mal formada")
     if not ed25519_verify(pub, raw, sig):
         raise ReleaseError("assinatura inválida")
-    m = json.loads(raw.decode())
+    try:
+        m = json.loads(raw.decode())
+        files = m["files"]
+        assert isinstance(files, list) and files and all(isinstance(f, dict) and isinstance(f.get("size"), int)
+                                                         and re.match(r"^[0-9a-f]{64}$", str(f.get("sha256", ""))) for f in files)
+    except (ValueError, KeyError, AssertionError, TypeError):
+        raise ReleaseError("manifesto mal formado")
     if m.get("product") != PRODUCT or m.get("version") != offer.get("version"):
         raise ReleaseError("manifesto não corresponde à oferta")
     names = [f.get("name", "") for f in m.get("files", [])]
@@ -639,7 +645,7 @@ class Agent:
         log("A instalar a release v%s…" % v)
         try:
             v, msha = install_release(self.api, offer, self.cfg.get("release_pubkey"))
-        except (ReleaseError, RuntimeError, OSError, ValueError, subprocess.SubprocessError) as e:
+        except Exception as e:   # oferta mal formada/inesperada nunca derruba o agente (contaria como crash → rollback)
             with state_tx() as s:
                 s["failed"][v] = str(e)[:200]
                 add_event(s, "failed", v, "validação: %s" % e, VERSION)
@@ -685,6 +691,9 @@ class Agent:
                 sys.exit(EXIT_REVOKED)
             except (RuntimeError, OSError, ValueError) as e:
                 log("Sem ligação ao PK (%s). Nova tentativa em %ss…" % (e, backoff))
+                interval, backoff = backoff, min(backoff * 2, 120)
+            except Exception as e:   # resposta inesperada: regista e continua (não conta como crash)
+                log("Erro inesperado no heartbeat (%s: %s)" % (type(e).__name__, e))
                 interval, backoff = backoff, min(backoff * 2, 120)
             if (load_state().get("pending") or {}).get("version") == VERSION:
                 interval = min(interval, 10)   # à espera de confirmar a saúde

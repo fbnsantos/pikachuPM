@@ -1,0 +1,13 @@
+#!/bin/sh
+# Testes de integração do AI Image. Código 0 = tudo ok; o teste da API é saltado (77) sem BD de teste.
+cd "$(dirname "$0")/../.." || exit 1
+rc=0
+echo "== lint =="
+php -l api/aiimage.php >/dev/null && php -l tabs/aiimage.php >/dev/null || rc=1
+python3 -c "import ast,sys; [ast.parse(open(f).read(), f) for f in sys.argv[1:]]" assets/aiimage/pk_aiimage_agent.py assets/aiimage/pk_aiimage_worker.py || rc=1
+echo "== agente (PK simulado, ~4 min) =="
+python3 -I tests/aiimage/test_agent_e2e.py || rc=1
+echo "== API real + MySQL =="
+python3 -I tests/aiimage/test_api_integration.py; r=$?
+[ $r -eq 77 ] && echo "(saltado: sem BD de teste)" || { [ $r -ne 0 ] && rc=1; }
+exit $rc

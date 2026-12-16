@@ -109,6 +109,17 @@ function ai_sign(string $msg): string { return base64_encode(sodium_crypto_sign_
 function ai_file_const(string $src, string $name, string $def = ''): string {
     return preg_match('/^' . $name . '\s*=\s*"?([^"\n]*?)"?\s*(#.*)?$/m', $src, $m) ? trim($m[1]) : $def;
 }
+// Manifesto da release (o texto exacto é o que se assina; o agente valida-o campo a campo)
+function ai_build_manifest(array $files): string {
+    $src = $files[AI_ENTRY];
+    return json_encode([
+        'product' => AI_PRODUCT, 'schema' => 1, 'version' => ai_file_const($src, 'VERSION'), 'entry' => AI_ENTRY,
+        'created_at' => date('c'),
+        'files' => array_map(fn($n) => ['name' => $n, 'sha256' => hash('sha256', $files[$n]), 'size' => strlen($files[$n])], array_keys($files)),
+        'requires' => ['python' => ai_file_const($src, 'REQUIRES_PYTHON', '3.6'), 'platform' => ai_file_const($src, 'REQUIRES_PLATFORM', 'linux'),
+                       'min_free_mb' => (int)ai_file_const($src, 'REQUIRES_FREE_MB', '50')],
+    ], JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
+}
 function ai_disk_version(): string {
     return ai_file_const((string)@file_get_contents(AI_ASSETS . AI_ENTRY), 'VERSION', '0');
 }
@@ -124,6 +135,11 @@ try {
 }
 
 // ── Schema ───────────────────────────────────────────────────────
+// Só corre quando AI_SCHEMA muda (sobe-o ao alterar tabelas/colunas abaixo); o normal é uma consulta por pedido.
+const AI_SCHEMA = '2';
+$aiSchemaOk = false;
+try { $aiSchemaOk = $pdo->query("SELECT v FROM aiimg_settings WHERE k='schema'")->fetchColumn() === AI_SCHEMA; } catch (PDOException $e) {}
+if (!$aiSchemaOk) {
 $pdo->exec("CREATE TABLE IF NOT EXISTS aiimg_servers (
     id INT AUTO_INCREMENT PRIMARY KEY,
     owner_id INT NOT NULL,
@@ -199,6 +215,8 @@ $pdo->exec("CREATE TABLE IF NOT EXISTS aiimg_history (
     INDEX idx_srv (server_id, id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci");
 $pdo->exec("CREATE TABLE IF NOT EXISTS aiimg_settings (k VARCHAR(40) PRIMARY KEY, v TEXT NULL) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
+$pdo->prepare("REPLACE INTO aiimg_settings (k, v) VALUES ('schema', ?)")->execute([AI_SCHEMA]);
+}
 
 function ai_setting(PDO $pdo, string $k, ?string $def = null): ?string {
     $st = $pdo->prepare("SELECT v FROM aiimg_settings WHERE k=?");
@@ -209,10 +227,19 @@ function ai_setting(PDO $pdo, string $k, ?string $def = null): ?string {
 function ai_set_setting(PDO $pdo, string $k, ?string $v): void {
     $pdo->prepare("REPLACE INTO aiimg_settings (k, v) VALUES (?, ?)")->execute([$k, $v]);
 }
-function ai_history(PDO $pdo, int $sid, string $type, ?string $ver, ?string $from, string $detail, ?string $eid = null, ?int $at = null): void {
-    $pdo->prepare("INSERT IGNORE INTO aiimg_history (server_id, eid, at, type, version, from_version, detail) VALUES (?,?,?,?,?,?,?)")
-        ->execute([$sid, $eid ?? ('pk-' . bin2hex(random_bytes(6))), date('Y-m-d H:i:s', $at ?? time()), ai_str($type, 20),
-                   $ver !== null ? ai_str($ver, 32) : null, $from !== null ? ai_str($from, 32) : null, ai_str($detail, 255)]);
+// devolve true se o evento é novo (os agentes reenviam eventos cujo ack se perdeu)
+function ai_history(PDO $pdo, int $sid, string $type, ?string $ver, ?string $from, string $detail, ?string $eid = null, ?int $at = null): bool {
+    $at = ($at && $at > 946684800 && $at < time() + 86400) ? $at : time();
+    $st = $pdo->prepare("INSERT IGNORE INTO aiimg_history (server_id, eid, at, type, version, from_version, detail) VALUES (?,?,?,?,?,?,?)");
+    $st->execute([$sid, $eid ?? ('pk-' . bin2hex(random_bytes(6))), date('Y-m-d H:i:s', $at), ai_str($type, 20),
+                  $ver !== null ? ai_str($ver, 32) : null, $from !== null ? ai_str($from, 32) : null, ai_str($detail, 255)]);
+    return $st->rowCount() > 0;
+}
+const AI_HISTORY_KEEP = 500;   // eventos por servidor
+function ai_prune_history(PDO $pdo, int $sid): void {
+    $st = $pdo->prepare("SELECT id FROM aiimg_history WHERE server_id=? ORDER BY id DESC LIMIT 1 OFFSET " . AI_HISTORY_KEEP);
+    $st->execute([$sid]);
+    if ($cut = $st->fetchColumn()) $pdo->prepare("DELETE FROM aiimg_history WHERE server_id=? AND id<=?")->execute([$sid, $cut]);
 }
 
 function ai_base_url(): string {
@@ -275,6 +302,55 @@ function ai_valid_user(?string $u): ?string {
     if ($u === '') return null;
     if (!preg_match('/^[a-z_][a-z0-9_.-]{0,31}$/', $u)) ai_err(400, 'Nome de utilizador Linux inválido (minúsculas, números, _ . -)');
     return $u;
+}
+function ai_n($v, ?float $min = null, ?float $max = null): ?float {
+    if (!is_numeric($v)) return null;
+    $v = (float)$v;
+    if (!is_finite($v)) return null;
+    if ($min !== null) $v = max($min, $v);
+    if ($max !== null) $v = min($max, $v);
+    return round($v, 2);
+}
+function ai_s($v, int $n, string $re = '/[\x00-\x1f<>]/u'): ?string {
+    return is_scalar($v) && (string)$v !== '' ? ai_str(preg_replace($re, '', (string)$v), $n) : null;
+}
+function ai_ver($v): ?string { return is_string($v) && preg_match('/^\d+(\.\d+){0,3}$/', $v) ? $v : null; }
+function ai_norm_metrics($m): ?array {
+    if (!is_array($m)) return null;
+    $kv = fn($x, $keys) => is_array($x) ? array_map(fn($k) => ai_n($x[$k] ?? null, 0), array_combine($keys, $keys)) : null;
+    return [
+        'cpu_pct' => ai_n($m['cpu_pct'] ?? null, 0, 100),
+        'load'    => is_array($m['load'] ?? null) ? array_map(fn($x) => ai_n($x, 0), array_slice(array_values($m['load']), 0, 3)) : null,
+        'cores'   => ai_n($m['cores'] ?? null, 1, 4096),
+        'mem'     => $kv($m['mem'] ?? null, ['total', 'available']),
+        'disk'    => $kv($m['disk'] ?? null, ['total', 'free']),
+        'gpus'    => is_array($m['gpus'] ?? null) ? array_map(fn($g) => is_array($g) ? ['name' => ai_s($g['name'] ?? '', 80),
+                        'util' => ai_n($g['util'] ?? null, 0, 100), 'mem_used' => ai_n($g['mem_used'] ?? null, 0),
+                        'mem_total' => ai_n($g['mem_total'] ?? null, 0), 'temp' => ai_n($g['temp'] ?? null, -50, 200)] : null,
+                        array_slice(array_values($m['gpus']), 0, 16)) : null,
+        'python'  => ai_ver($m['python'] ?? null),
+        'uptime'  => ai_n($m['uptime'] ?? null, 0),
+    ];
+}
+function ai_norm_runtime(array $in): array {
+    $b = is_array($in['busy'] ?? null) ? $in['busy'] : [];
+    $r = is_array($in['release'] ?? null) ? $in['release'] : [];
+    $jobs = [];
+    foreach (array_slice(is_array($in['jobs'] ?? null) ? array_values($in['jobs']) : [], 0, 20) as $j) {
+        if (!is_array($j)) continue;
+        $jobs[] = ['id' => ai_s($j['id'] ?? '', 40, '/[^\w.\-]/'), 'name' => ai_s($j['name'] ?? '', 80),
+                   'kind' => in_array($j['kind'] ?? '', ['train', 'infer', 'other'], true) ? $j['kind'] : 'other',
+                   'status' => in_array($j['status'] ?? '', ['starting', 'running', 'done', 'failed', 'lost'], true) ? $j['status'] : 'lost',
+                   'pid' => ai_n($j['pid'] ?? null, 0), 'started' => ai_n($j['started'] ?? null, 0), 'ended' => ai_n($j['ended'] ?? null, 0),
+                   'exit_code' => ai_n($j['exit_code'] ?? null, -1000, 1000)];
+    }
+    return [
+        'busy' => ['busy' => !empty($b['busy']), 'jobs' => (int)ai_n($b['jobs'] ?? 0, 0), 'gpu_procs' => (int)ai_n($b['gpu_procs'] ?? 0, 0)],
+        'jobs' => $jobs,
+        'release' => ['current' => ai_ver($r['current'] ?? null), 'previous' => ai_ver($r['previous'] ?? null), 'pending' => ai_ver($r['pending'] ?? null),
+                      'deferred' => ai_ver($r['deferred'] ?? null),
+                      'failed' => array_values(array_filter(array_map('ai_ver', array_slice(is_array($r['failed'] ?? null) ? $r['failed'] : [], 0, 20))))],
+    ];
 }
 function ai_clean_json($m, int $max = 16000): ?string {
     if (!is_array($m)) return null;
@@ -361,7 +437,7 @@ if (str_starts_with($action, 'agent_')) {
     $ver = ai_str($in['version'] ?? '', 20);
     $rel = is_array($in['release'] ?? null) ? $in['release'] : [];
     $relSha = preg_match('/^[0-9a-f]{64}$/', (string)($rel['current_sha'] ?? '')) ? $rel['current_sha'] : null;
-    $relVer = $proto >= 2 ? ai_str($rel['current'] ?? $ver, 32) : $ver;
+    $relVer = $proto >= 2 ? (ai_ver($rel['current'] ?? null) ?? $ver) : $ver;
     if (!empty($in['status_only'])) { $relSha = $s['release_sha']; $relVer = $s['release_version'] ?? $relVer; }   // --status não altera o estado
     $failed = $s['failed_version'];
     $ack = [];
@@ -371,11 +447,11 @@ if (str_starts_with($action, 'agent_')) {
     foreach (array_slice(is_array($in['events'] ?? null) ? $in['events'] : [], 0, 100) as $e) {
         if (!is_array($e) || !preg_match('/^[0-9a-f]{8,32}$/', (string)($e['id'] ?? ''))) continue;
         $type = ai_str($e['type'] ?? '', 20);
-        $ev = isset($e['version']) ? ai_str($e['version'], 32) : null;
-        $fr = isset($e['from']) ? ai_str($e['from'], 32) : null;
+        $ev = ai_ver($e['version'] ?? null);
+        $fr = ai_ver($e['from'] ?? null);
         $det = ai_str($e['detail'] ?? '', 255);
-        ai_history($pdo, $sid, $type, $ev, $fr, $det, $e['id'], (int)($e['at'] ?? time()));
         $ack[] = $e['id'];
+        if (!preg_match('/^[a-z]{2,20}$/', $type) || !ai_history($pdo, $sid, $type, $ev, $fr, $det, $e['id'], (int)($e['at'] ?? 0))) continue;   // repetido: já tratado
         $when = date('Y-m-d H:i');
         if ($type === 'healthy') {
             if ($failed === $ev) $failed = null;
@@ -393,12 +469,13 @@ if (str_starts_with($action, 'agent_')) {
         ai_history($pdo, $sid, 'failed', $target['version'], $ver, 'agente ' . $ver . ': ' . ai_str($in['update_error'], 200));
         $canary->execute([0, 'falhou: ' . ai_str($in['update_error'], 200), $target['version'], $sid]);
     }
-    $runtime = !empty($in['status_only']) ? null : ai_clean_json(['busy' => $in['busy'] ?? null, 'jobs' => array_slice((array)($in['jobs'] ?? []), 0, 20), 'release' => $rel]);
+    $runtime = !empty($in['status_only']) ? null : ai_clean_json(ai_norm_runtime($in));
+    if (random_int(1, 50) === 1) ai_prune_history($pdo, $sid);
     $pdo->prepare("UPDATE aiimg_servers SET last_seen=NOW(), last_ip=?, proto=?, agent_version=COALESCE(NULLIF(?,''), agent_version),
                    release_version=?, release_sha=?, metrics_json=COALESCE(?, metrics_json), runtime_json=COALESCE(?, runtime_json), failed_version=?,
                    hostname=COALESCE(NULLIF(?,''), hostname), os_info=COALESCE(NULLIF(?,''), os_info), agent_user=COALESCE(NULLIF(?,''), agent_user) WHERE id=?")
         ->execute([$_SERVER['REMOTE_ADDR'] ?? null, $proto, $ver, $relVer, $relSha,
-                   ai_clean_json($in['metrics'] ?? null), $runtime, $failed,
+                   ai_clean_json(ai_norm_metrics($in['metrics'] ?? null)), $runtime, $failed,
                    ai_str($in['hostname'] ?? '', 255), ai_str($in['os'] ?? '', 255), ai_str($in['user'] ?? '', 100), $sid]);
 
     $res = ['ok' => true, 'interval' => AI_BEAT_SECS, 'ack_events' => $ack];
@@ -535,13 +612,7 @@ switch ($action) {
         if (!preg_match('/^\d+(\.\d+){1,3}$/', $ver)) ai_err(400, "VERSION inválida em " . AI_ENTRY . " ($ver)");
         foreach (ai_releases($pdo) as $r)
             if (version_compare($ver, $r['version'], '<=')) ai_err(409, "A versão do ficheiro (v$ver) não é maior que a release v{$r['version']}. Sobe VERSION em assets/aiimage/" . AI_ENTRY . '.');
-        $manifest = json_encode([
-            'product' => AI_PRODUCT, 'schema' => 1, 'version' => $ver, 'entry' => AI_ENTRY,
-            'created_at' => date('c'),
-            'files' => array_map(fn($n) => ['name' => $n, 'sha256' => hash('sha256', $files[$n]), 'size' => strlen($files[$n])], array_keys($files)),
-            'requires' => ['python' => ai_file_const($src, 'REQUIRES_PYTHON', '3.6'), 'platform' => ai_file_const($src, 'REQUIRES_PLATFORM', 'linux'),
-                           'min_free_mb' => (int)ai_file_const($src, 'REQUIRES_FREE_MB', '50')],
-        ], JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
+        $manifest = ai_build_manifest($files);
         $pdo->beginTransaction();
         $pdo->prepare("INSERT INTO aiimg_releases (version, manifest, manifest_sha, signature, notes, created_by) VALUES (?,?,?,?,?,?)")
             ->execute([$ver, $manifest, hash('sha256', $manifest), ai_sign($manifest), ai_str($in['notes'] ?? '', 5000), $uid]);

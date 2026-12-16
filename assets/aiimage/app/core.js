@@ -61,7 +61,9 @@
     // modal partilhado (um de cada vez)
     modal(title, html, size) {
       document.getElementById('aiModalTitle').textContent = title;
-      document.getElementById('aiModalBody').innerHTML = html;
+      const mb = document.getElementById('aiModalBody');
+      mb.onclick = null;   // o modal é partilhado: um módulo não herda o handler de outro
+      mb.innerHTML = html;
       const dlg = document.querySelector('#aiModal .modal-dialog');
       dlg.className = 'modal-dialog modal-dialog-scrollable ' + (size === 'sm' ? '' : 'modal-lg');
       bootstrap.Modal.getOrCreateInstance(document.getElementById('aiModal')).show();

@@ -1,0 +1,71 @@
+#!/usr/bin/env python3
+"""
+Página de teste da interface AI Image sem PHP nem BD: renderiza tabs/aiimage.php com o php-cli, troca o fetch()
+por uma API simulada (servidores, GPUs, trabalhos, releases, histórico) e serve em http://127.0.0.1:8765/.
+
+  python3 tests/aiimage/ui_harness.py [porta]      (Ctrl+C para parar)
+
+No browser: abrir http://127.0.0.1:8765/#/overview e percorrer as secções. Os pedidos POST feitos pela UI
+ficam em window.__calls (consola do browser) e erros de JavaScript aparecem no título da página ("ERR …").
+"""
+import http.server, json, os, shutil, subprocess, sys, tempfile, time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+REPO = os.path.abspath(os.path.join(HERE, "..", ".."))
+PORT = int(sys.argv[1]) if len(sys.argv) > 1 else 8765
+
+tab = subprocess.check_output(["php", os.path.join(REPO, "tabs", "aiimage.php")], cwd=REPO).decode()
+now, ts = int(time.time()), time.strftime("%Y-%m-%d %H:%M:%S")
+srv = lambda **k: dict({"notes": "", "run_as": "", "owner": "admin", "mine": True, "can_manage": True, "paired": True, "online": True,
+                        "os": "Ubuntu 24.04", "agent_user": "ai", "proto": 2, "signed": True, "updates_paused": False, "failed_version": None,
+                        "last_ip": "10.0.0.5", "last_seen": ts, "paired_at": "2026-12-10 10:00:00", "metrics": None, "runtime": None}, **k)
+MOCK = {
+    "servers": [
+        srv(id=1, name="GPU lab", hostname="gpu01", agent_version="2.0.0", release_version="2.0.0", target_version="2.0.0", target_why="aprovada", up_to_date=True,
+            metrics={"cpu_pct": 37.5, "load": [3.1, 2.4, 1.9], "cores": 16, "mem": {"total": 68719476736, "available": 30000000000},
+                     "disk": {"free": 400e9, "total": 1000e9}, "python": "3.12.3",
+                     "gpus": [{"name": "NVIDIA RTX 4090", "util": 88, "mem_used": 20000, "mem_total": 24564, "temp": 71}]},
+            runtime={"busy": {"busy": True, "jobs": 1, "gpu_procs": 1},
+                     "jobs": [{"id": "20261216-1", "name": "treino-yolo", "kind": "train", "status": "running", "started": now - 5000},
+                              {"id": "20261215-9", "name": "infer", "kind": "infer", "status": "failed", "started": now - 90000, "ended": now - 88000, "exit_code": 1}],
+                     "release": {"current": "2.0.0", "previous": None, "failed": [], "deferred": "2.0.1"}}),
+        srv(id=2, name="Jetson", hostname="jet", online=False, owner="ana", mine=False, agent_version="1.0", release_version="1.0", proto=1, signed=False,
+            target_version="2.0.0", target_why="aprovada", up_to_date=False, last_seen="2026-12-15 10:00:00"),
+        srv(id=3, name="Novo", paired=False, online=False, run_as="ai", proto=1, installer_url="https://pk/api/aiimage.php?action=installer&code=abc",
+            pair_expires="2026-12-17 20:00", cmd_install="curl … && sudo python3 pk_aiimage_agent.py --install --user ai", cmd_run="curl … && python3 pk_aiimage_agent.py"),
+    ],
+    "releases": [
+        {"id": 2, "version": "2.0.1", "status": "testing", "urgent": False, "notes": "worker logs", "sha": "ab" * 32, "canary_server_id": 1, "test_ok": None,
+         "test_result": "adiada: 1 trabalho(s)", "created_at": "2026-12-16 20:00", "created_by": "admin", "approved_at": None, "approved_by": None},
+        {"id": 1, "version": "2.0.0", "status": "approved", "urgent": False, "notes": "1.ª assinada", "sha": "cd" * 32, "canary_server_id": 1, "test_ok": True,
+         "test_result": "ok", "created_at": "2026-12-16 18:00", "created_by": "admin", "approved_at": "2026-12-16 19:05", "approved_by": "admin"}],
+    "disk_version": "2.0.2", "disk_is_new": True, "paused": False, "pubkey": "3f2a9c0d11aa22bb", "is_admin": True,
+    "pk_cpu": {"cores": 8, "load": [1.2, 0.9, 0.7], "pct": [15, 11.3, 8.8], "mem": {"total": 16e9, "available": 9e9}, "at": ts},
+}
+HIST = {"history": [{"at": ts, "type": "healthy", "version": "2.0.0", "from_version": "1.0", "detail": "heartbeat e selftest ok"},
+                    {"at": ts, "type": "deferred", "version": "2.0.1", "from_version": "2.0.0", "detail": "1 trabalho(s) em curso"}]}
+html = """<!doctype html><html><head><meta charset="utf-8"><title>AI Image (simulado)</title>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.0/dist/css/bootstrap.min.css">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/bootstrap-icons@1.11.3/font/bootstrap-icons.min.css">
+<script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.0/dist/js/bootstrap.bundle.min.js"></script>
+<script>
+window.__calls = []; const MOCK = %s, HIST = %s;
+window.fetch = async (url, opt) => { window.__calls.push([url, opt && opt.body]);
+  const a = new URL(url, location.href).searchParams.get('action');
+  const body = a === 'list' ? MOCK : a === 'history' ? HIST : {ok: true};
+  return {ok: true, status: 200, json: async () => body}; };
+window.onerror = (m, s, l) => { document.title = 'ERR ' + m + ' @' + l; };
+</script></head><body><header style="background:#ffcc00;padding:10px">Cabeçalho do PK (simulado)</header><main style="padding:20px">%s</main></body></html>
+""" % (json.dumps(MOCK), json.dumps(HIST), tab)
+
+root = tempfile.mkdtemp(prefix="aiimg-ui-")
+shutil.copytree(os.path.join(REPO, "assets", "aiimage", "app"), os.path.join(root, "assets", "aiimage", "app"))
+open(os.path.join(root, "index.html"), "w", encoding="utf-8").write(html)
+os.chdir(root)
+print("http://127.0.0.1:%d/#/overview  (Ctrl+C para parar)" % PORT, flush=True)
+try:
+    http.server.ThreadingHTTPServer(("127.0.0.1", PORT), http.server.SimpleHTTPRequestHandler).serve_forever()
+except KeyboardInterrupt:
+    pass
+finally:
+    shutil.rmtree(root, ignore_errors=True)

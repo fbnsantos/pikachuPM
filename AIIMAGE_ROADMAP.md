@@ -21,6 +21,9 @@ Arquitectura e contratos: [AIIMAGE_ARCHITECTURE.md](AIIMAGE_ARCHITECTURE.md). Es
 - [x] Releases versionadas e imutáveis, manifesto com SHA-256, tamanho e requisitos, assinatura Ed25519
 - [x] Validação antes de instalar (assinatura, requisitos, sha256, sintaxe, selftest), instalação atómica
 - [x] Verificação de saúde, rollback automático, versões falhadas não repetidas
+- [x] **Verificações obrigatórias no PK** antes de criar/testar/aprovar/instalar (ficheiros completos e estáveis, sem conflitos, placeholders, `--selftest` real, integridade na BD); ficheiros do disco nunca distribuídos sem passar nelas
+- [x] Compatibilidade verificada no PK (Python, versão do agente para pacotes) além do agente
+- [x] Agent Updates: instalada / disponível / estado / última actualização e último erro por servidor, verificações por release
 - [x] Actualização adiada durante treino/inferência; modo urgente sem terminar processos
 - [x] Supervisor / agente de comunicação / worker separados
 - [x] **Agente modular (2.1)**: bootstrap pequeno (emparelhamento, supervisor, rollback) + módulos `pkagent_comm`, `updates`, `monitor`, `install`, `tasks`, `storage`, `models`, `packages`, `plugins`; instalador continua a ser um só ficheiro (módulos embebidos); compatível com agentes 1.0 e 2.0 instalados
@@ -68,6 +71,7 @@ Nada disto foi testado fora de WSL com PK simulado:
 - [ ] Instalação com systemd: serviço de utilizador (com `loginctl enable-linger`), serviço de sistema com `--user`/`--create-user`, arranque depois de reboot, `--uninstall`.
 - [ ] Migração de agentes 1.0 e 2.0.0 **já instalados como serviço** para a 2.1 modular (o teste cobre os processos, não o systemd): confirmar que o supervisor estável passa a ter os módulos embebidos e que o serviço de utilizador recebe `KillMode=process`.
 - [ ] Serviço de sistema reinstalado com `sudo … --install --user …` (KillMode=process) e um treino longo a sobreviver a `systemctl restart pk-aiimage-agent`.
+- [ ] "Criar release" no PK real: confirmar que o `--selftest` corre (python3 e `proc_open` disponíveis para o PHP; senão aparece "não executado") e que demora < 30 s.
 - [ ] Criar/aprovar o pacote `imgtools` no PK real (pastas `assets/aiimage/packages/` legíveis pelo PHP, tamanho em `aiimg_package_files`) e correr o plugin num servidor com imagens reais.
 - [ ] `nvidia-smi` em máquinas reais: várias GPUs, MIG, drivers sem `temperature.gpu`, processos de outros utilizadores em `--query-compute-apps`, máquinas sem GPU.
 - [ ] Treino longo real durante uma actualização normal (adia) e urgente (não interrompe); trabalhos do worker lançados por SSH num servidor com serviço de sistema.

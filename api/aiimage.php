@@ -44,7 +44,8 @@ function ai_err(int $code, string $msg): void {
     echo json_encode(['error' => $msg], JSON_UNESCAPED_UNICODE);
     exit;
 }
-function ai_json($data): void {
+function ai_json($data, int $code = 200): void {
+    if ($code !== 200) http_response_code($code);
     header('Content-Type: application/json; charset=utf-8');
     echo json_encode($data, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
     exit;
@@ -330,6 +331,157 @@ function ai_build_package_manifest(array $meta, array $files): string {
         'plugins' => (object)$plugins,
     ], JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
 }
+// ── Verificações obrigatórias (release/pacote só é criada, testada, aprovada ou instalada se todas passarem) ──
+const AI_STABLE_SECS = 10;   // ficheiros alterados há menos do que isto contam como "em edição"
+const AI_REQUIRED = ['pk_aiimage_agent.py', 'pk_aiimage_worker.py', 'pkagent_comm.py', 'pkagent_updates.py', 'pkagent_install.py', 'pkagent_tasks.py'];
+function ai_check(array &$out, string $id, bool $ok, string $detail): bool {
+    $out[] = ['check' => $id, 'ok' => $ok, 'detail' => mb_substr($detail, 0, 300)];
+    return $ok;
+}
+// Problemas de texto num ficheiro (vazio, binário, conflitos de merge, cortado a meio)
+function ai_text_problem(string $name, string $c): ?string {
+    if ($c === '') return "$name está vazio";
+    if (strpos($c, "\0") !== false || !mb_check_encoding($c, 'UTF-8')) return "$name não é texto UTF-8";
+    if (preg_match('/^(<{7}|>{7}) |^={7}$/m', $c)) return "$name tem marcas de conflito de merge";
+    if (substr($c, -1) !== "\n") return "$name não termina com uma linha completa (gravação a meio?)";
+    return null;
+}
+// Directório de onde vieram os ficheiros (para a idade), se vierem do disco
+function ai_stable_problem(string $dir, array $names): ?string {
+    clearstatcache();
+    foreach ($names as $n) {
+        $t = @filemtime($dir . $n);
+        if ($t !== false && time() - $t < AI_STABLE_SECS) return "$n foi alterado há " . (time() - $t) . " s (espera " . AI_STABLE_SECS . " s depois de gravar)";
+    }
+    return null;
+}
+function ai_python(): ?string {
+    if (defined('PK_AIIMAGE_PYTHON')) return is_executable(PK_AIIMAGE_PYTHON) ? PK_AIIMAGE_PYTHON : null;
+    if (DIRECTORY_SEPARATOR !== '/' || !function_exists('proc_open')) return null;
+    foreach (array_merge(explode(':', (string)getenv('PATH')), ['/usr/bin', '/usr/local/bin', '/bin']) as $d)
+        if ($d !== '' && is_executable("$d/python3")) return "$d/python3";
+    return null;
+}
+// Corre um comando com tempo limite; devolve [código, saída] (código null = não terminou a tempo)
+function ai_run(array $cmd, array $env, string $cwd, int $timeout): array {
+    $p = @proc_open($cmd, [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['redirect', 1]], $pipes, $cwd, $env);
+    if (!is_resource($p)) return [null, 'proc_open falhou'];
+    fclose($pipes[0]);
+    stream_set_blocking($pipes[1], false);
+    $out = ''; $t0 = microtime(true); $code = null;
+    while (true) {
+        $out .= (string)stream_get_contents($pipes[1]);
+        $st = proc_get_status($p);
+        if (!$st['running']) { $code = $st['exitcode']; $out .= (string)stream_get_contents($pipes[1]); break; }
+        if (microtime(true) - $t0 > $timeout) { proc_terminate($p, 9); break; }
+        usleep(50000);
+    }
+    fclose($pipes[1]);
+    proc_close($p);
+    return [$code, substr($out, -1500)];
+}
+function ai_rmtree(string $d): void {
+    if (!is_dir($d) || is_link($d)) { @unlink($d); return; }
+    foreach (scandir($d) ?: [] as $n) if ($n !== '.' && $n !== '..') ai_rmtree("$d/$n");
+    @rmdir($d);
+}
+// Release do agente: $dir = pasta de onde os ficheiros foram lidos (verifica que não estão a ser editados)
+function ai_release_checks(array $files, ?string $dir = null): array {
+    $out = [];
+    $miss = array_values(array_diff(AI_REQUIRED, array_keys($files)));
+    ai_check($out, 'files', !$miss, $miss ? 'em falta: ' . implode(', ', $miss) : count($files) . ' ficheiros');
+    $bad = array_filter(array_keys($files), fn($n) => !preg_match('/^[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}$/', $n));
+    ai_check($out, 'names', !$bad, $bad ? 'nomes não aceites pelos agentes 2.0: ' . implode(', ', $bad) : 'nomes planos');
+    $probs = array_filter(array_map(fn($n) => ai_text_problem($n, $files[$n]), array_keys($files)));
+    ai_check($out, 'text', !$probs, $probs ? implode('; ', $probs) : 'texto completo, sem conflitos');
+    if ($dir !== null) {
+        $pr = ai_stable_problem($dir, array_keys($files));
+        ai_check($out, 'stable', !$pr, $pr ?? 'nenhum ficheiro alterado nos últimos ' . AI_STABLE_SECS . ' s');
+    }
+    $src = (string)($files[AI_ENTRY] ?? '');
+    $v = ai_file_const($src, 'VERSION');
+    $vok = (bool)preg_match('/^\d+(\.\d+){1,3}$/', $v) && preg_match('/^\d+(\.\d+){0,2}$/', ai_file_const($src, 'REQUIRES_PYTHON', '3.6'));
+    ai_check($out, 'version', $vok, $vok ? "VERSION $v, Python ≥ " . ai_file_const($src, 'REQUIRES_PYTHON', '3.6') : "VERSION ou REQUIRES_PYTHON inválidos ($v)");
+    $ph = [];
+    foreach (['__PK_API_URL__', '__PK_PAIR_CODE__', '__PK_DEVICE__', '__PK_RUN_AS__', '__PK_PUBKEY__'] as $t)
+        if (strpos($src, $t) === false) $ph[] = $t;
+    if (!preg_match('/^BUNDLE = "__PK_BUNDLE__"/m', $src) || substr_count($src, '__PK_BUNDLE__') !== 1) $ph[] = 'BUNDLE = "__PK_BUNDLE__" (uma vez)';
+    ai_check($out, 'placeholders', !$ph, $ph ? 'em falta: ' . implode(', ', $ph) : 'instalador preenchível');
+    // Execução real: --selftest do bootstrap (importa e verifica todos os módulos) numa pasta temporária isolada
+    $py = ai_python();
+    if (!$py) {
+        ai_check($out, 'selftest', true, 'não executado: sem python3/proc_open no servidor do PK (o agente faz o --selftest antes de instalar)');
+        return $out;
+    }
+    if (array_filter($out, fn($c) => !$c['ok'])) return $out;
+    $tmp = sys_get_temp_dir() . '/pk-aiimg-check-' . bin2hex(random_bytes(6));
+    @mkdir("$tmp/rel", 0700, true);
+    foreach ($files as $n => $c) file_put_contents("$tmp/rel/$n", $c);
+    $env = ['HOME' => $tmp, 'PATH' => '/usr/bin:/bin:/usr/local/bin', 'PYTHONDONTWRITEBYTECODE' => '1', 'LANG' => 'C.UTF-8',
+            'PK_AIIMAGE_CONFIG_DIR' => "$tmp/config", 'PK_AIIMAGE_INSTALL_DIR' => "$tmp/install"];
+    [$code, $log] = ai_run([$py, '-I', '-B', "$tmp/rel/" . AI_ENTRY, '--selftest'], $env, "$tmp/rel", 30);
+    ai_rmtree($tmp);
+    $line = trim((string)preg_replace('/\s+/', ' ', $log));
+    ai_check($out, 'selftest', $code === 0, $code === 0 ? ($line ?: 'ok') : ($code === null ? '--selftest não terminou em 30 s' : "--selftest falhou ($code): " . substr($line, -280)));
+    return $out;
+}
+function ai_package_checks(array $meta, array $files, ?string $dir = null): array {
+    $out = [];
+    $probs = [];
+    foreach ($files as $n => $c) if (preg_match('/\.(py|json|txt|md|cfg|ini|ya?ml)$/', $n) && ($e = ai_text_problem($n, $c))) $probs[] = $e;
+    ai_check($out, 'text', !$probs, $probs ? implode('; ', $probs) : count($files) . ' ficheiros, texto completo');
+    if ($dir !== null) {
+        $pr = ai_stable_problem($dir, array_merge(['package.json'], array_keys($files)));
+        ai_check($out, 'stable', !$pr, $pr ?? 'nenhum ficheiro alterado nos últimos ' . AI_STABLE_SECS . ' s');
+    }
+    $bad = [];
+    foreach (is_array($meta['plugins'] ?? null) ? $meta['plugins'] : [] as $id => $p) {
+        $mod = is_array($p) ? (string)($p['module'] ?? '') : '';
+        $fn = is_array($p) ? (string)($p['function'] ?? '') : '';
+        $file = str_replace('.', '/', $mod) . '.py';
+        if (!preg_match('/^[A-Za-z_][\w.]{0,127}$/', $mod) || !isset($files[$file])) $bad[] = "$id: módulo $mod não está no pacote";
+        elseif (!preg_match('/^[A-Za-z_]\w*$/', $fn) || !preg_match('/^def ' . preg_quote($fn, '/') . '\s*\(/m', $files[$file])) $bad[] = "$id: função $fn não existe em $file";
+    }
+    ai_check($out, 'plugins', !$bad, $bad ? implode('; ', $bad) : count((array)($meta['plugins'] ?? [])) . ' plugins declarados e encontrados');
+    $py = ai_python();
+    $pyfiles = array_filter(array_keys($files), fn($n) => substr($n, -3) === '.py');
+    if (!$py || !$pyfiles || array_filter($out, fn($c) => !$c['ok'])) {
+        if (!$py) ai_check($out, 'compile', true, 'não executado: sem python3/proc_open no servidor do PK (o agente compila antes de instalar)');
+        return $out;
+    }
+    $tmp = sys_get_temp_dir() . '/pk-aiimg-check-' . bin2hex(random_bytes(6));
+    foreach ($files as $n => $c) { @mkdir(dirname("$tmp/$n"), 0700, true); file_put_contents("$tmp/$n", $c); }
+    $code = "import sys\nfor f in sys.argv[1:]:\n    compile(open(f, 'rb').read(), f, 'exec')\nprint('ok')\n";
+    [$rc, $log] = ai_run(array_merge([$py, '-I', '-B', '-c', $code], array_values($pyfiles)), ['PATH' => '/usr/bin:/bin', 'PYTHONDONTWRITEBYTECODE' => '1'], $tmp, 20);
+    ai_rmtree($tmp);
+    ai_check($out, 'compile', $rc === 0, $rc === 0 ? count($pyfiles) . ' ficheiros Python compilam' : 'erro de sintaxe: ' . substr(trim((string)preg_replace('/\s+/', ' ', $log)), -280));
+    return $out;
+}
+function ai_checks_failed(array $checks): array {
+    return array_values(array_map(fn($c) => $c['check'] . ': ' . $c['detail'], array_filter($checks, fn($c) => !$c['ok'])));
+}
+// Integridade do que está na BD (antes de testar/aprovar/servir): assinatura válida e ficheiros = manifesto
+function ai_stored_problem(string $manifest, string $sig, array $files): ?string {
+    if (!@sodium_crypto_sign_verify_detached((string)base64_decode($sig), $manifest, (string)base64_decode(ai_pubkey()))) return 'assinatura não confere com a chave actual';
+    $m = json_decode($manifest, true);
+    if (!is_array($m) || !is_array($m['files'] ?? null)) return 'manifesto ilegível';
+    $names = [];
+    foreach ($m['files'] as $f) {
+        $n = (string)($f['name'] ?? '');
+        $names[] = $n;
+        if (!isset($files[$n]) || hash('sha256', $files[$n]) !== ($f['sha256'] ?? '') || strlen($files[$n]) !== (int)($f['size'] ?? -1)) return "ficheiro $n não confere com o manifesto";
+    }
+    if (array_diff(array_keys($files), $names)) return 'ficheiros a mais na BD';
+    return null;
+}
+// Compatibilidade conhecida no PK (o agente volta a verificar): Python e versão do agente reportados
+function ai_compat_problem(array $req, ?array $metrics, ?string $agentVersion): ?string {
+    $py = is_array($metrics) ? (string)($metrics['python'] ?? '') : '';
+    if (!empty($req['python']) && $py !== '' && version_compare($py, (string)$req['python'], '<')) return "Python $py < {$req['python']}";
+    if (!empty($req['agent']) && $agentVersion && preg_match('/^\d+(\.\d+)*$/', $agentVersion) && version_compare($agentVersion, (string)$req['agent'], '<'))
+        return "agente $agentVersion < {$req['agent']}";
+    return null;
+}
 function ai_disk_version(): string {
     return ai_file_const((string)@file_get_contents(AI_ASSETS . AI_ENTRY), 'VERSION', '0');
 }
@@ -346,7 +498,7 @@ try {
 
 // ── Schema ───────────────────────────────────────────────────────
 // Só corre quando AI_SCHEMA muda (sobe-o ao alterar tabelas/colunas abaixo); o normal é uma consulta por pedido.
-const AI_SCHEMA = '3';
+const AI_SCHEMA = '4';
 $aiSchemaOk = false;
 try { $aiSchemaOk = $pdo->query("SELECT v FROM aiimg_settings WHERE k='schema'")->fetchColumn() === AI_SCHEMA; } catch (PDOException $e) {}
 if (!$aiSchemaOk) {
@@ -448,6 +600,11 @@ $pdo->exec("CREATE TABLE IF NOT EXISTS aiimg_package_files (
     PRIMARY KEY (package_id, name(190))
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
 $pdo->exec("CREATE TABLE IF NOT EXISTS aiimg_settings (k VARCHAR(40) PRIMARY KEY, v TEXT NULL) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
+foreach (['aiimg_releases', 'aiimg_packages'] as $tb) {   // resultado das verificações obrigatórias (JSON)
+    $st = $pdo->prepare("SELECT 1 FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=? AND COLUMN_NAME='checks_json'");
+    $st->execute([$tb]);
+    if (!$st->fetchColumn()) $pdo->exec("ALTER TABLE `$tb` ADD COLUMN checks_json TEXT NULL");
+}
 $pdo->prepare("REPLACE INTO aiimg_settings (k, v) VALUES ('schema', ?)")->execute([AI_SCHEMA]);
 }
 
@@ -493,7 +650,7 @@ function ai_release_files(PDO $pdo, int $rid): array {
     return $st->fetchAll(PDO::FETCH_KEY_PAIR);
 }
 function ai_releases(PDO $pdo, ?array $status = null): array {
-    $rows = $pdo->query("SELECT id, version, manifest_sha, signature, status, urgent, notes, canary_server_id, test_ok, test_result,
+    $rows = $pdo->query("SELECT id, version, manifest_sha, signature, status, urgent, notes, canary_server_id, test_ok, test_result, checks_json,
                                 created_by, created_at, approved_by, approved_at FROM aiimg_releases")->fetchAll();
     if ($status) $rows = array_values(array_filter($rows, fn($r) => in_array($r['status'], $status, true)));
     usort($rows, fn($a, $b) => version_compare($b['version'], $a['version']));   // mais recente primeiro
@@ -516,6 +673,9 @@ function ai_target(PDO $pdo, array $s): array {
         $why = 'aprovada';
     }
     if ($s['failed_version'] && $s['failed_version'] === $r['version']) return [null, 'v' . $r['version'] . ' falhou neste servidor'];
+    $m = json_decode((string)$r['manifest'], true);
+    $met = $s['metrics_json'] ? json_decode($s['metrics_json'], true) : null;
+    if ($p = ai_compat_problem(is_array($m['requires'] ?? null) ? $m['requires'] : [], $met, null)) return [null, 'v' . $r['version'] . ' incompatível: ' . $p];
     return [$r, $why];
 }
 // Script para instalar/migrar: placeholders preenchidos (o conteúdo assinado fica intacto na BD)
@@ -529,10 +689,22 @@ function ai_fill(array $files, array $s, string $pairCode): string {
         '__PK_PUBKEY__'    => ai_pubkey(),
     ]);
 }
-function ai_installer_files(PDO $pdo): array {   // última release aprovada, ou os ficheiros do disco
+// Última release aprovada; sem nenhuma, os ficheiros do disco só se passarem nas verificações (nunca ficheiros a meio de uma edição)
+function ai_installer_files(PDO $pdo): array {
     $ap = ai_releases($pdo, ['approved']);
     if ($ap && ($f = ai_release_files($pdo, (int)$ap[0]['id'])) && isset($f[AI_ENTRY])) return $f;
-    return ai_agent_files();
+    $f = ai_agent_files();
+    if ($bad = ai_checks_failed(ai_release_checks($f, AI_ASSETS)))
+        ai_err(503, "Ainda não há release aprovada e os ficheiros do agente no PK não passam nas verificações:\n- " . implode("\n- ", $bad));
+    return $f;
+}
+function ai_release_problem(PDO $pdo, array $r): ?string {   // a release guardada continua íntegra e verificada?
+    $ck = $r['checks_json'] ? json_decode($r['checks_json'], true) : null;
+    if (is_array($ck) && ($bad = ai_checks_failed($ck))) return 'falhou nas verificações: ' . implode('; ', $bad);
+    $st = $pdo->prepare("SELECT manifest, signature FROM aiimg_releases WHERE id=?");
+    $st->execute([$r['id']]);
+    $row = $st->fetch();
+    return ai_stored_problem((string)$row['manifest'], (string)$row['signature'], ai_release_files($pdo, (int)$r['id']));
 }
 // Pacotes: última versão aprovada de cada nome
 function ai_pkg_targets(PDO $pdo): array {
@@ -799,6 +971,8 @@ if (str_starts_with($action, 'agent_')) {
             $h = is_array($have[$name] ?? null) ? $have[$name] : [];
             $failedP = is_array($h['failed'] ?? null) ? $h['failed'] : [];
             if ((($h['sha'] ?? null) === $p['manifest_sha'] && !empty($h['active'])) || (in_array($p['version'], $failedP, true) && empty($res['clear_pkg_failed']))) continue;
+            $pm = json_decode($p['manifest'], true);
+            if (ai_compat_problem(is_array($pm['requires'] ?? null) ? $pm['requires'] : [], ai_norm_metrics($in['metrics'] ?? null), $ver)) continue;   // incompatível: não oferecer
             $res['packages'][] = ['name' => $name, 'version' => $p['version'], 'manifest' => $p['manifest'], 'signature' => $p['signature']];
         }
     }
@@ -842,10 +1016,22 @@ function ai_names(PDO $pdo): array {
     try { return $pdo->query("SELECT user_id, username FROM user_tokens")->fetchAll(PDO::FETCH_KEY_PAIR); }
     catch (PDOException $e) { return []; }
 }
-function ai_public(PDO $pdo, array $s, int $uid, array $names, bool $isAdmin): array {
+// Último evento de sucesso e último erro de actualização de cada servidor (2 consultas para todos)
+function ai_last_events(PDO $pdo, ?int $sid = null): array {
+    $out = [];
+    $w = $sid ? ' AND server_id=' . (int)$sid : '';
+    foreach (['ok' => "'healthy','installed','adopted','pkginstalled'", 'error' => "'failed','rollback','pkgfailed','crash'"] as $k => $types)
+        foreach ($pdo->query("SELECT h.server_id, h.at, h.type, h.version, h.from_version, h.detail FROM aiimg_history h
+                              JOIN (SELECT MAX(id) id FROM aiimg_history WHERE type IN ($types)$w GROUP BY server_id) m ON m.id = h.id")->fetchAll() as $e)
+            $out[(int)$e['server_id']][$k] = ['at' => $e['at'], 'type' => $e['type'], 'version' => $e['version'], 'from' => $e['from_version'], 'detail' => (string)$e['detail']];
+    return $out;
+}
+function ai_public(PDO $pdo, array $s, int $uid, array $names, bool $isAdmin, ?array $last = null): array {
     $manage = (int)$s['owner_id'] === $uid || $isAdmin;
     [$t, $why] = ai_target($pdo, $s);
     $rt = $s['runtime_json'] ? json_decode($s['runtime_json'], true) : null;
+    $last = $last ?? (ai_last_events($pdo, (int)$s['id'])[(int)$s['id']] ?? []);
+    $ap = ai_releases($pdo, ['approved']);
     $out = [
         'id' => (int)$s['id'], 'name' => $s['name'], 'notes' => (string)$s['notes'], 'run_as' => (string)($s['run_as'] ?? ''),
         'owner' => $names[(int)$s['owner_id']] ?? ('user' . $s['owner_id']), 'mine' => (int)$s['owner_id'] === $uid, 'can_manage' => $manage,
@@ -853,7 +1039,8 @@ function ai_public(PDO $pdo, array $s, int $uid, array $names, bool $isAdmin): a
         'online' => $s['token_hash'] && $s['last_seen'] && (time() - strtotime($s['last_seen'])) < AI_ONLINE_SECS,
         'hostname' => $s['hostname'], 'os' => $s['os_info'], 'agent_user' => $s['agent_user'], 'agent_version' => $s['agent_version'],
         'proto' => (int)$s['proto'], 'release_version' => $s['release_version'], 'signed' => (bool)$s['release_sha'],
-        'target_version' => $t['version'] ?? null, 'target_why' => $why,
+        'target_version' => $t['version'] ?? null, 'target_why' => $why, 'available_version' => $ap[0]['version'] ?? null,
+        'last_ok' => $last['ok'] ?? null, 'last_error' => $last['error'] ?? null,
         'up_to_date' => $t ? ($t['manifest_sha'] === $s['release_sha']) : null,
         'updates_paused' => (bool)$s['updates_paused'], 'failed_version' => $s['failed_version'],
         'metrics' => $s['metrics_json'] ? json_decode($s['metrics_json'], true) : null, 'runtime' => $rt,
@@ -872,7 +1059,7 @@ function ai_public(PDO $pdo, array $s, int $uid, array $names, bool $isAdmin): a
     return $out;
 }
 function ai_packages_public(PDO $pdo, array $names): array {
-    $rows = $pdo->query("SELECT p.id, p.name, p.version, p.manifest, p.manifest_sha, p.status, p.notes, p.created_by, p.created_at, p.approved_by, p.approved_at
+    $rows = $pdo->query("SELECT p.id, p.name, p.version, p.manifest, p.manifest_sha, p.status, p.notes, p.created_by, p.created_at, p.approved_by, p.approved_at, p.checks_json
                          FROM aiimg_packages p")->fetchAll();
     usort($rows, fn($a, $b) => strcmp($a['name'], $b['name']) ?: version_compare($b['version'], $a['version']));
     return array_map(function ($p) use ($names) {
@@ -881,6 +1068,7 @@ function ai_packages_public(PDO $pdo, array $names): array {
                 'sha' => $p['manifest_sha'], 'description' => (string)($m['description'] ?? ''), 'files' => count($m['files'] ?? []),
                 'size' => array_sum(array_map(fn($f) => (int)($f['size'] ?? 0), $m['files'] ?? [])),
                 'plugins' => array_keys((array)($m['plugins'] ?? [])), 'requires' => $m['requires'] ?? (object)[],
+                'checks' => $p['checks_json'] ? json_decode($p['checks_json'], true) : null,
                 'created_at' => $p['created_at'], 'created_by' => $names[(int)$p['created_by']] ?? '',
                 'approved_at' => $p['approved_at'], 'approved_by' => $p['approved_by'] ? ($names[(int)$p['approved_by']] ?? '') : null];
     }, $rows);
@@ -916,11 +1104,13 @@ switch ($action) {
             return ['id' => (int)$r['id'], 'version' => $r['version'], 'status' => $r['status'], 'urgent' => (bool)$r['urgent'],
                     'notes' => (string)$r['notes'], 'sha' => $r['manifest_sha'], 'canary_server_id' => $r['canary_server_id'] ? (int)$r['canary_server_id'] : null,
                     'test_ok' => $r['test_ok'] === null ? null : (bool)$r['test_ok'], 'test_result' => $r['test_result'],
+                    'checks' => $r['checks_json'] ? json_decode($r['checks_json'], true) : null,
                     'created_at' => $r['created_at'], 'created_by' => $names[(int)$r['created_by']] ?? '',
                     'approved_at' => $r['approved_at'], 'approved_by' => $r['approved_by'] ? ($names[(int)$r['approved_by']] ?? '') : null];
         }, ai_releases($pdo));
         $disk = ai_disk_version();
-        ai_json(['servers' => array_map(fn($s) => ai_public($pdo, $s, $uid, $names, $isAdmin), $rows),
+        $last = ai_last_events($pdo);
+        ai_json(['servers' => array_map(fn($s) => ai_public($pdo, $s, $uid, $names, $isAdmin, $last[(int)$s['id']] ?? []), $rows),
                  'releases' => $rels, 'disk_version' => $disk,
                  'disk_is_new' => !array_filter($rels, fn($r) => version_compare($r['version'], $disk, '>=')),
                  'paused' => ai_setting($pdo, 'updates_paused') === '1',
@@ -946,10 +1136,13 @@ switch ($action) {
         if (!preg_match('/^\d+(\.\d+){1,3}$/', $ver)) ai_err(400, "VERSION inválida em " . AI_ENTRY . " ($ver)");
         foreach (ai_releases($pdo) as $r)
             if (version_compare($ver, $r['version'], '<=')) ai_err(409, "A versão do ficheiro (v$ver) não é maior que a release v{$r['version']}. Sobe VERSION em assets/aiimage/" . AI_ENTRY . '.');
+        $checks = ai_release_checks($files, AI_ASSETS);
+        if ($bad = ai_checks_failed($checks)) ai_json(['error' => "A release v$ver não foi criada: falhou nas verificações.\n- " . implode("\n- ", $bad), 'checks' => $checks], 422);
+        if (ai_agent_files() !== $files) ai_err(409, 'Os ficheiros mudaram durante as verificações. Espera que a edição termine e tenta de novo.');
         $manifest = ai_build_manifest($files);
         $pdo->beginTransaction();
-        $pdo->prepare("INSERT INTO aiimg_releases (version, manifest, manifest_sha, signature, notes, created_by) VALUES (?,?,?,?,?,?)")
-            ->execute([$ver, $manifest, hash('sha256', $manifest), ai_sign($manifest), ai_str($in['notes'] ?? '', 5000), $uid]);
+        $pdo->prepare("INSERT INTO aiimg_releases (version, manifest, manifest_sha, signature, notes, created_by, checks_json) VALUES (?,?,?,?,?,?,?)")
+            ->execute([$ver, $manifest, hash('sha256', $manifest), ai_sign($manifest), ai_str($in['notes'] ?? '', 5000), $uid, json_encode($checks, JSON_UNESCAPED_UNICODE)]);
         $rid = (int)$pdo->lastInsertId();
         $ins = $pdo->prepare("INSERT INTO aiimg_release_files (release_id, name, sha256, content) VALUES (?,?,?,?)");
         foreach ($files as $n => $c) {
@@ -957,7 +1150,7 @@ switch ($action) {
             $ins->execute();
         }
         $pdo->commit();
-        ai_json(['ok' => true, 'id' => $rid, 'version' => $ver]);
+        ai_json(['ok' => true, 'id' => $rid, 'version' => $ver, 'checks' => $checks]);
     }
     case 'release_test': {   // experimentar num servidor antes de aprovar
         $POST(); ai_need_admin($isAdmin);
@@ -965,6 +1158,10 @@ switch ($action) {
         $s = ai_server($pdo, (int)($in['server_id'] ?? 0), $uid, $isAdmin);
         if (!in_array($r['status'], ['draft', 'testing'], true)) ai_err(409, 'Só releases em rascunho ou em teste');
         if (!$s['token_hash']) ai_err(409, 'O servidor não está emparelhado');
+        if ($p = ai_release_problem($pdo, $r)) ai_err(409, "A release v{$r['version']} não pode ser distribuída: $p");
+        $m = json_decode((string)$r['manifest'], true);
+        if ($p = ai_compat_problem(is_array($m['requires'] ?? null) ? $m['requires'] : [], $s['metrics_json'] ? json_decode($s['metrics_json'], true) : null, null))
+            ai_err(409, "Servidor incompatível com a v{$r['version']}: $p");
         $pdo->prepare("UPDATE aiimg_releases SET status='draft' WHERE status='testing' AND id<>? AND canary_server_id=?")->execute([$r['id'], $s['id']]);
         $pdo->prepare("UPDATE aiimg_releases SET status='testing', canary_server_id=?, test_ok=NULL, test_result=? WHERE id=?")
             ->execute([$s['id'], 'a aguardar o agente (' . date('Y-m-d H:i') . ')', $r['id']]);
@@ -976,6 +1173,7 @@ switch ($action) {
         $POST(); ai_need_admin($isAdmin);
         $r = ai_release($pdo, (int)($in['id'] ?? 0));
         if (!in_array($r['status'], ['draft', 'testing'], true)) ai_err(409, 'Esta release não pode ser aprovada');
+        if ($p = ai_release_problem($pdo, $r)) ai_err(409, "A release v{$r['version']} não pode ser aprovada: $p");
         if ((int)$r['test_ok'] !== 1 && empty($in['force'])) ai_err(409, 'A release ainda não passou o teste num servidor. Testa primeiro ou aprova sem teste.');
         $pdo->prepare("UPDATE aiimg_releases SET status='approved', urgent=?, approved_by=?, approved_at=NOW() WHERE id=?")
             ->execute([!empty($in['urgent']) ? 1 : 0, $uid, $r['id']]);
@@ -997,10 +1195,13 @@ switch ($action) {
         $st->execute([$name]);
         foreach ($st->fetchAll(PDO::FETCH_COLUMN) as $v)
             if (version_compare($ver, $v, '<=')) ai_err(409, "A versão no disco (v$ver) não é maior que a v$v do pacote $name. Sobe version em packages/$name/package.json.");
+        $checks = ai_package_checks($meta, $files, AI_ASSETS . "packages/$name/");
+        if ($bad = ai_checks_failed($checks)) ai_json(['error' => "O pacote $name v$ver não foi criado: falhou nas verificações.\n- " . implode("\n- ", $bad), 'checks' => $checks], 422);
+        if (ai_disk_package($name)[1] !== $files) ai_err(409, 'Os ficheiros do pacote mudaram durante as verificações. Tenta de novo.');
         $manifest = ai_build_package_manifest($meta, $files);
         $pdo->beginTransaction();
-        $pdo->prepare("INSERT INTO aiimg_packages (name, version, manifest, manifest_sha, signature, notes, created_by) VALUES (?,?,?,?,?,?,?)")
-            ->execute([$name, $ver, $manifest, hash('sha256', $manifest), ai_sign($manifest), ai_str($in['notes'] ?? '', 5000), $uid]);
+        $pdo->prepare("INSERT INTO aiimg_packages (name, version, manifest, manifest_sha, signature, notes, created_by, checks_json) VALUES (?,?,?,?,?,?,?,?)")
+            ->execute([$name, $ver, $manifest, hash('sha256', $manifest), ai_sign($manifest), ai_str($in['notes'] ?? '', 5000), $uid, json_encode($checks, JSON_UNESCAPED_UNICODE)]);
         $pid = (int)$pdo->lastInsertId();
         $ins = $pdo->prepare("INSERT INTO aiimg_package_files (package_id, name, sha256, content) VALUES (?,?,?,?)");
         foreach ($files as $n => $c) {
@@ -1019,6 +1220,13 @@ switch ($action) {
         if (!$p) ai_err(404, 'Pacote não encontrado');
         if ($action === 'package_approve') {
             if ($p['status'] !== 'draft') ai_err(409, 'Só pacotes em rascunho podem ser aprovados');
+            $ck = $p['checks_json'] ? json_decode($p['checks_json'], true) : null;
+            if (is_array($ck) && ($bad = ai_checks_failed($ck))) ai_err(409, 'O pacote falhou nas verificações: ' . implode('; ', $bad));
+            $pf = [];
+            $st = $pdo->prepare("SELECT name, content FROM aiimg_package_files WHERE package_id=?");
+            $st->execute([$p['id']]);
+            foreach ($st->fetchAll() as $f) $pf[$f['name']] = $f['content'];
+            if ($e = ai_stored_problem($p['manifest'], $p['signature'], $pf)) ai_err(409, "O pacote não pode ser aprovado: $e");
             $pdo->prepare("UPDATE aiimg_packages SET status='approved', approved_by=?, approved_at=NOW() WHERE id=?")->execute([$uid, $p['id']]);
         } else {
             $pdo->prepare("UPDATE aiimg_packages SET status='retired' WHERE id=?")->execute([$p['id']]);

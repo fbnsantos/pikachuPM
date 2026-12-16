@@ -49,12 +49,13 @@
 
       <h6>Releases</h6>
       ${d.releases.length ? `<div class="table-responsive"><table class="table table-sm align-middle">
-        <thead><tr><th>Versão</th><th>Estado</th><th>Teste</th><th>Criada</th><th>Notas</th><th></th></tr></thead><tbody>
+        <thead><tr><th>Versão</th><th>Estado</th><th>Verificações</th><th>Teste</th><th>Criada</th><th>Notas</th><th></th></tr></thead><tbody>
         ${d.releases.map(r => {
           const [c, t] = ST[r.status] || ['light', r.status];
           return `<tr>
             <td><strong>v${esc(r.version)}</strong>${r.urgent ? ' <span class="badge bg-danger" title="Instala mesmo com treino/inferência em curso (os processos não são terminados)">urgente</span>' : ''}<div class="ai-meta"><code title="sha256 do manifesto">${esc(r.sha.slice(0, 12))}</code></div></td>
             <td><span class="badge bg-${c}">${t}</span>${r.approved_at ? `<div class="ai-meta">${esc(r.approved_at)} · ${esc(r.approved_by || '')}</div>` : ''}</td>
+            <td class="small">${checksHtml(r.checks)}</td>
             <td class="small">${r.canary_server_id ? srvName(r.canary_server_id) + ': ' : ''}${r.test_ok === true ? '<i class="bi bi-check-circle text-success"></i> ' : r.test_ok === false ? '<i class="bi bi-x-circle text-danger"></i> ' : ''}${esc(r.test_result || (r.status === 'draft' ? 'por testar' : ''))}</td>
             <td class="small">${esc(r.created_at)}<div class="ai-meta">${esc(r.created_by)}</div></td>
             <td class="small" style="max-width:260px">${esc(r.notes)}</td>
@@ -65,12 +66,14 @@
 
       <h6 class="mt-3">Servidores</h6>
       ${paired.length ? `<div class="table-responsive"><table class="table table-sm align-middle">
-        <thead><tr><th>Servidor</th><th>Em uso</th><th>Alvo</th><th>Estado</th><th></th></tr></thead><tbody>
+        <thead><tr><th>Servidor</th><th>Instalada</th><th>Disponível</th><th>Estado</th><th>Última actualização / erro</th><th></th></tr></thead><tbody>
         ${paired.map(s => `<tr>
           <td><span class="ai-dot ${A.stateOf(s)[0]}"></span> ${esc(s.name)}</td>
           <td>v${esc(s.release_version || s.agent_version || '?')}${s.proto >= 2 && !s.signed ? ' <span class="ai-meta" title="Instalada pelo instalador/migração; o PK envia a versão assinada">(sem assinatura)</span>' : ''}</td>
-          <td>${s.target_version ? 'v' + esc(s.target_version) : '—'}</td>
+          <td>${s.target_version ? 'v' + esc(s.target_version) + (s.target_version !== s.available_version ? ` <span class="ai-meta">(${esc(s.target_why)})</span>` : '')
+                : s.available_version ? `<span class="ai-meta">v${esc(s.available_version)}</span>` : '—'}</td>
           <td>${srvState(s)}${pkgState(s)}</td>
+          <td class="small">${lastHtml(s)}</td>
           <td class="text-end text-nowrap">
             <button class="btn btn-sm btn-link" data-act="history" data-id="${s.id}"><i class="bi bi-clock-history"></i> Histórico</button>
             ${s.can_manage && s.failed_version ? `<button class="btn btn-sm btn-outline-warning" data-act="retry" data-id="${s.id}">Tentar de novo</button>` : ''}
@@ -78,6 +81,21 @@
             ${s.can_manage ? `<button class="btn btn-sm btn-outline-secondary" data-act="pause" data-id="${s.id}" data-p="${s.updates_paused ? 0 : 1}">${s.updates_paused ? '<i class="bi bi-play-fill"></i> Retomar' : '<i class="bi bi-pause-fill"></i> Suspender'}</button>` : ''}
           </td></tr>`).join('')}</tbody></table></div>` : '<div class="ai-meta">Sem servidores emparelhados.</div>'}
       <div class="ai-meta mt-2">Uma actualização normal espera que terminem os trabalhos do worker e os processos na GPU; uma release <em>urgente</em> instala na mesma, sem terminar esses processos (só o agente de comunicação reinicia).</div>`;
+  }
+  // Verificações obrigatórias feitas pelo PK ao criar (ficheiros completos e estáveis, nomes, placeholders, --selftest)
+  function checksHtml(ck) {
+    if (!ck) return '<span class="ai-meta" title="Criada antes das verificações obrigatórias">—</span>';
+    const bad = ck.filter(c => !c.ok), skip = ck.filter(c => c.ok && /^não executado/.test(c.detail));
+    const tip = esc(ck.map(c => (c.ok ? '✓ ' : '✗ ') + c.check + ': ' + c.detail).join('\n'));
+    if (bad.length) return `<span class="badge bg-danger" title="${tip}">${bad.length} falharam</span>`;
+    return `<span class="badge bg-light text-success border" title="${tip}"><i class="bi bi-shield-check"></i> ${ck.length - skip.length}/${ck.length}</span>${skip.length ? ` <span class="ai-meta" title="${tip}">(${skip.map(c => esc(c.check)).join(', ')} no agente)</span>` : ''}`;
+  }
+  function lastHtml(s) {
+    const ok = s.last_ok, er = s.last_error;
+    const recent = er && (!ok || er.at >= ok.at);
+    return (ok ? `<div><span class="text-success">${esc(EV[ok.type] || ok.type)}</span>${ok.version ? ' v' + esc(ok.version) : ''} <span class="ai-meta">${esc(ok.at)}</span></div>` : '')
+      + (er ? `<div class="${recent ? 'text-danger' : 'ai-meta'}" title="${esc(er.detail)}"><i class="bi bi-exclamation-triangle"></i> ${esc(EV[er.type] || er.type)}${er.version ? ' v' + esc(er.version) : ''}: ${esc(er.detail.slice(0, 90))}${er.detail.length > 90 ? '…' : ''} <span class="ai-meta">${esc(er.at)}</span></div>` : '')
+      || '<span class="ai-meta">—</span>';
   }
   const pkgFailed = s => Object.entries(s.runtime?.packages || {}).filter(([, e]) => e.failed?.length).map(([n, e]) => n + ' ' + e.failed.join(', '));
   function pkgState(s) {
@@ -97,7 +115,7 @@
         <thead><tr><th>Pacote</th><th>Estado</th><th>Plugins</th><th>Requisitos</th><th>Criado</th><th></th></tr></thead><tbody>
         ${P.map(p => { const [c, t] = PST[p.status] || ['light', p.status]; return `<tr>
           <td><strong>${esc(p.name)}</strong> v${esc(p.version)}<div class="ai-meta">${esc(p.description)} · ${p.files} ficheiro(s), ${(p.size / 1024).toFixed(0)} KB · <code title="sha256 do manifesto">${esc(p.sha.slice(0, 12))}</code></div></td>
-          <td><span class="badge bg-${c}">${t}</span>${p.approved_at ? `<div class="ai-meta">${esc(p.approved_at)} · ${esc(p.approved_by || '')}</div>` : ''}</td>
+          <td><span class="badge bg-${c}">${t}</span>${p.approved_at ? `<div class="ai-meta">${esc(p.approved_at)} · ${esc(p.approved_by || '')}</div>` : ''}<div>${checksHtml(p.checks)}</div></td>
           <td class="small">${p.plugins.map(x => `<code>${esc(p.name)}.${esc(x)}</code>`).join('<br>') || '—'}</td>
           <td class="small">${Object.entries(p.requires || {}).map(([k, v]) => `${esc(k)} ${esc(Array.isArray(v) ? v.join(' ') : v)}`).join('<br>')}</td>
           <td class="small">${esc(p.created_at)}<div class="ai-meta">${esc(p.created_by)}</div></td>

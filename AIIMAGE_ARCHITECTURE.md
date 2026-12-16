@@ -1,6 +1,6 @@
 # AI Image — arquitectura actual
 
-Estado em 2026-12-16 (agente 2.1.0 modular, esquema `AI_SCHEMA = '3'`). Funcionalidades e planos: [AIIMAGE_ROADMAP.md](AIIMAGE_ROADMAP.md).
+Estado em 2026-12-16 (agente 2.1.0 modular, esquema `AI_SCHEMA = '4'`). Funcionalidades e planos: [AIIMAGE_ROADMAP.md](AIIMAGE_ROADMAP.md).
 
 ## 1. Componentes
 
@@ -58,10 +58,10 @@ Criado/migrado pela própria API quando `aiimg_settings.schema` ≠ `AI_SCHEMA` 
 | Tabela | Conteúdo |
 |---|---|
 | `aiimg_servers` | id, owner_id, name, notes, run_as, pair_code/pair_expires (uso único, 24 h), `token_hash` (sha256 do `pka_…`), hostname/os_info/agent_user/agent_version, `proto` (1 = agente 1.0, 2 = 2.x), `release_version`, `release_sha` (sha256 do manifesto em uso; NULL = sem assinatura), `metrics_json`, `runtime_json` (normalizados), `updates_paused`, `failed_version`, `clear_failed`, `clear_pkg_failed`, last_ip/last_seen/paired_at. Colunas antigas sem uso: `agent_sha`, `update_fail_sha`, `update_msg` |
-| `aiimg_releases` | version (única), `manifest` (texto exacto assinado), `manifest_sha`, `signature` (base64 Ed25519), status `draft/testing/approved/retired`, urgent, notes, `canary_server_id`, `test_ok`, `test_result`, created_by/at, approved_by/at |
+| `aiimg_releases` | version (única), `manifest` (texto exacto assinado), `manifest_sha`, `signature` (base64 Ed25519), status `draft/testing/approved/retired`, urgent, notes, `canary_server_id`, `test_ok`, `test_result`, `checks_json` (verificações obrigatórias), created_by/at, approved_by/at |
 | `aiimg_release_files` | (release_id, name) → sha256, content (MEDIUMBLOB, imutável) |
 | `aiimg_history` | server_id, `eid` (id do evento; único por servidor), at, type, version, from_version, detail. Máx. 500 por servidor (limpeza ocasional) |
-| `aiimg_packages` | name, version (únicos juntos), `manifest` (texto assinado), `manifest_sha`, `signature`, status `draft/approved/retired`, notes, created_by/at, approved_by/at |
+| `aiimg_packages` | name, version (únicos juntos), `manifest` (texto assinado), `manifest_sha`, `signature`, status `draft/approved/retired`, notes, `checks_json`, created_by/at, approved_by/at |
 | `aiimg_package_files` | (package_id, name) → sha256, content (MEDIUMBLOB, máx. 16 MB por ficheiro). `name` pode ter subpastas |
 | `aiimg_settings` | `schema`, `updates_paused` (pausa global) |
 
@@ -91,7 +91,25 @@ O agente (filho) faz `agent_poll` a cada `interval` s (PK: 30; mín. 10, máx. 3
 release_create ──▶ draft ──release_test(servidor)──▶ testing ──release_approve──▶ approved ──release_retire──▶ retired
                     (só o canário a recebe; eventos do canário → test_ok/test_result)   (todos os não suspensos)   (voltam à aprovada anterior)
 ```
-`release_create` exige `VERSION` do ficheiro maior que todas as existentes. `release_approve` exige `test_ok = 1` ou `force` (aprovar sem teste); `urgent` faz instalar mesmo com trabalhos em curso.
+`release_create` exige `VERSION` do ficheiro maior que todas as existentes **e que passem as verificações obrigatórias** (`ai_release_checks`, guardadas em `checks_json` e mostradas em Agent Updates); se alguma falhar responde `422 {error, checks}` e não cria nada:
+
+| Verificação | Recusa |
+|---|---|
+| `files` | falta o bootstrap, o worker ou um módulo base (`AI_REQUIRED`) |
+| `names` | nomes com `/` ou caracteres fora de `[A-Za-z0-9_.-]` (a 2.0 recusa-os) |
+| `text` | ficheiro vazio, binário/não UTF-8, com marcas de conflito de merge, ou sem `\n` no fim (gravação a meio) |
+| `stable` | algum ficheiro alterado há menos de `AI_STABLE_SECS` = 10 s (edição em curso); depois das verificações os ficheiros são relidos e têm de ser iguais |
+| `version` | `VERSION`/`REQUIRES_PYTHON` inválidos |
+| `placeholders` | instalador sem `__PK_API_URL__`… ou sem a linha `BUNDLE = "__PK_BUNDLE__"` (uma só vez) |
+| `selftest` | `python3 -I -B pk_aiimage_agent.py --selftest` (importa e verifica todos os módulos) numa pasta temporária com `HOME`/config isolados, 30 s. Sem `python3`/`proc_open` no PK (ex.: Windows) fica "não executado" e só o agente o faz antes de instalar |
+
+Os pacotes passam por `ai_package_checks` (`text`, `stable`, `plugins` = cada plugin aponta para um módulo e uma `def` que existem, `compile` de todos os `.py`).
+
+`release_test` e `release_approve` (e `package_approve`) verificam de novo a integridade do que está na BD (`ai_stored_problem`: assinatura com a chave actual, sha256 e tamanho de cada ficheiro, sem ficheiros a mais). `release_approve` exige `test_ok = 1` ou `force` (aprovar sem teste — decisão explícita de um admin, nunca automática); `urgent` faz instalar mesmo com trabalhos em curso.
+
+**Nada sai do disco sem verificação**: o instalador usa a última release aprovada; só quando ainda não há nenhuma usa os ficheiros do disco, e apenas se passarem nas mesmas verificações (senão `503`). As releases e os pacotes oferecidos aos agentes são sempre o conteúdo imutável e assinado da BD, nunca os ficheiros de `assets/`.
+
+**Compatibilidade no PK** (`ai_compat_problem`, o agente volta a verificar tudo): uma release cujo `requires.python` é maior que o Python reportado pelo servidor não é oferecida (`target_why` = "vX incompatível: Python 3.5 < 3.6"), e não pode ser posta em teste nesse servidor; um pacote não é oferecido a agentes com versão menor que `requires.agent` nem com Python insuficiente.
 
 Alvo de cada servidor (`ai_target`): pausa global → nenhum; servidor suspenso → nenhum; release em teste neste servidor → essa; senão a aprovada com maior versão; se for a `failed_version` → nenhum. É oferecido quando o `manifest_sha` do alvo ≠ `release.current_sha` reportado e não está já `pending`.
 
@@ -250,6 +268,9 @@ Variáveis para testes: `PK_AIIMAGE_CONFIG_DIR`, `PK_AIIMAGE_INSTALL_DIR`.
 
 Compatibilidade verificada: a navegação antiga (página única) foi substituída; não restam listeners globais além do de copiar (`[data-copy]`, limitado a `#aiimg`/`#aiModal`) e um único timer de polling, que pára quando o PK troca de separador (o elemento sai do DOM). As ligações entre módulos usam `#/…` (sem recarregar o PK).
 
+### 7.0 Agent Updates
+Releases (versão, estado, **verificações** ✓ n/n com o detalhe de cada uma ao passar o rato, teste no canário, notas, acções Testar em…/Aprovar/Retirar), Pacotes (idem) e Servidores: **Instalada** (`release_version`, "sem assinatura" se veio do instalador), **Disponível** (alvo deste servidor; se não houver, a última aprovada com o motivo: suspenso, falhou, incompatível…), **Estado** (actualizado / a actualizar / a verificar / adiada (ocupado) / falhou / suspenso + pacotes), **Última actualização / erro** (`last_ok` / `last_error` de `ai_last_events`: último `healthy|installed|adopted|pkginstalled` e último `failed|rollback|pkgfailed|crash`, a vermelho se for mais recente que o sucesso), Histórico completo, Tentar de novo, Repetir pacotes, Suspender/Retomar.
+
 ### 7.1 Recursos do servidor do PK (Overview)
 `list` (e `pk_cpu`) devolvem `pk_cpu` = `ai_pk_stats()`:
 
@@ -297,6 +318,7 @@ Custo: leitura de 3–4 ficheiros pequenos de `/proc` + um JSON de ≤ ~7 KB (< 
 |---|---|---|
 | `tests/aiimage/test_agent_e2e.py` | processos reais: 1.0 → 2.1 e 2.0.0 → 2.1, actualizações/rollback, pacotes, plugin, reconstrução pelo supervisor estável; PK simulado com o contrato de §5; manifestos, módulos embebidos e assinaturas do PHP real (`sign_helper.php`) | sim (≈ 5 min) |
 | `tests/aiimage/test_api_integration.py` | `api/aiimage.php` real servido por `php -S` com uma BD de teste MySQL/MariaDB (releases, pacotes, normalização, permissões, canal 1.0) + agente real instalado pelo instalador da API, que recebe a release e um pacote | não — precisa de `PK_TEST_DB_*`, `pdo_mysql`, `sodium` |
+| `tests/aiimage/test_release_checks.php` | `ai_release_checks`/`ai_package_checks`/`ai_stored_problem`/`ai_compat_problem` com cópias dos ficheiros reais: aceita os actuais e recusa ficheiros em edição, cortados, com conflitos, sem placeholders, com erro de sintaxe/import/selftest, adulterados na BD | sim |
 | `tests/aiimage/test_pk_stats.php` | `ai_pk_stats()` com um `/proc` simulado (médias, rede, cache, reinício) e com o `/proc` real | sim |
 | `tests/aiimage/ui_harness.py` | `tabs/aiimage.php` + módulos com API simulada, servido em 127.0.0.1 para testar no browser | sim (manual) |
 | `tests/aiimage/run_all.sh` | lint + os dois primeiros (o da API é saltado, código 77, sem BD) | — |

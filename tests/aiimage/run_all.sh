@@ -8,6 +8,8 @@ python3 -c "import ast,sys; [ast.parse(open(f).read(), f) for f in sys.argv[1:]]
 PYTHONDONTWRITEBYTECODE=1 python3 assets/aiimage/pk_aiimage_agent.py --selftest >/dev/null || rc=1
 echo "== recursos do servidor do PK (/proc simulado) =="
 php tests/aiimage/test_pk_stats.php || rc=1
+echo "== verificações obrigatórias das releases/pacotes =="
+php tests/aiimage/test_release_checks.php || rc=1
 echo "== agente (PK simulado, ~4 min) =="
 python3 -I tests/aiimage/test_agent_e2e.py || rc=1
 echo "== API real + MySQL =="

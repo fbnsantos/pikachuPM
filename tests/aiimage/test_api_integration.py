@@ -49,7 +49,7 @@ os.makedirs(os.path.join(W, "assets", "aiimage"))
 shutil.copy(os.path.join(REPO, "api", "aiimage.php"), os.path.join(W, "api"))
 for n in os.listdir(os.path.join(REPO, "assets", "aiimage")):
     if n.endswith(".py"):
-        shutil.copy(os.path.join(REPO, "assets", "aiimage", n), os.path.join(W, "assets", "aiimage"))
+        shutil.copy2(os.path.join(REPO, "assets", "aiimage", n), os.path.join(W, "assets", "aiimage"))   # copy2: mantém a data (verificação "não está a ser editado")
 shutil.copytree(os.path.join(REPO, "assets", "aiimage", "packages"), os.path.join(W, "assets", "aiimage", "packages"))
 SK = subprocess.check_output(["php", "-r", "echo base64_encode(sodium_crypto_sign_secretkey(sodium_crypto_sign_keypair()));"]).decode()
 q = lambda v: "'" + v.replace("\\", "\\\\").replace("'", "\\'") + "'"
@@ -161,8 +161,28 @@ try:
     ok(s["target_why"] == "sem release aprovada", "alvo: sem release aprovada")
 
     ok(call(ana, "release_create", {"notes": "x"})[0] == 403, "não-admin não cria releases")
+    WA = os.path.join(W, "assets", "aiimage")
+    old = lambda f: os.utime(f, (time.time() - 60, time.time() - 60))
+    for n in os.listdir(WA):
+        if n.endswith(".py"):
+            old(os.path.join(WA, n))
+    os.utime(os.path.join(WA, "pkagent_comm.py"))   # "acabado de gravar"
+    c, j, _ = call(admin, "release_create", {"notes": "a meio"})
+    ok(c == 422 and any(k["check"] == "stable" and not k["ok"] for k in j.get("checks", [])), "ficheiro em edição → release recusada (422)")
+    c, t, _ = call(ANON, "installer", params={"code": code})
+    ok(c == 503, "sem release aprovada e ficheiros em edição → instalador recusado (503)")
+    old(os.path.join(WA, "pkagent_comm.py"))
+    keep = open(os.path.join(WA, "pkagent_tasks.py"), "rb").read()
+    open(os.path.join(WA, "pkagent_tasks.py"), "wb").write(keep + b"def partido(:\n")
+    old(os.path.join(WA, "pkagent_tasks.py"))
+    c, j, _ = call(admin, "release_create", {"notes": "partida"})
+    ok(c == 422 and [k["check"] for k in j["checks"] if not k["ok"]] in (["selftest"], ["text"]), "módulo com erro de sintaxe → release recusada")
+    open(os.path.join(WA, "pkagent_tasks.py"), "wb").write(keep)
+    old(os.path.join(WA, "pkagent_tasks.py"))
+    ok(not [r for r in call(admin, "list")[1]["releases"]], "nenhuma release ficou criada pelas tentativas recusadas")
     c, j, _ = call(admin, "release_create", {"notes": "primeira"})
-    ok(c == 200 and j["version"] == agent.VERSION, "criar release v%s" % agent.VERSION)
+    ok(c == 200 and j["version"] == agent.VERSION and all(k["ok"] for k in j["checks"]), "criar release v%s (verificações: %s)"
+       % (agent.VERSION, ", ".join(k["check"] for k in j.get("checks", []))))
     RID, V = j["id"], j["version"]
     ok(call(admin, "release_create", {})[0] == 409, "versão repetida → 409")
     ok("release" not in ag(TOK, "agent_poll", beat)[1], "rascunho não é oferecido")
@@ -190,11 +210,15 @@ try:
     ok(len(call(ana, "history", params={"id": s1["id"]})[1]["history"]) == n1, "evento reenviado não duplica (e outro utilizador lê o histórico)")
 
     ok(call(admin, "release_approve", {"id": RID})[0] == 200, "aprovar (teste ok)")
+    s = srv_of(admin, s1["id"])
+    ok(s["available_version"] == V and s["last_ok"]["type"] == "healthy" and s["last_error"] is None, "Agent Updates: disponível, última actualização, sem erro")
+    rl = next(x for x in call(admin, "list")[1]["releases"] if x["id"] == RID)
+    ok(rl["checks"] and all(k["ok"] for k in rl["checks"]), "verificações guardadas com a release")
     ok(len(man["files"]) >= 10 and all(__import__("re").match(upd.FLAT_NAME, f["name"]) for f in man["files"]),
        "release com bootstrap + módulos (%d ficheiros, nomes aceites pela 2.0)" % len(man["files"]))
 
     # pacotes
-    beatP = dict(beat, features=["packages", "plugins"], release={"current": V, "current_sha": MSHA})
+    beatP = dict(beat, version=V, features=["packages", "plugins"], release={"current": V, "current_sha": MSHA})
     ok(call(ana, "package_create", {"name": "imgtools"})[0] == 403, "não-admin não cria pacotes")
     ok(call(admin, "package_create", {"name": "../x"})[0] == 400, "nome de pacote inválido → 400")
     c, j, _ = call(admin, "package_create", {"name": "imgtools", "notes": "1.º"})
@@ -208,6 +232,7 @@ try:
     r = ag(TOK, "agent_poll", beatP)[1]
     po = (r.get("packages") or [None])[0]
     ok(po and po["name"] == "imgtools" and r["packages_wanted"] == ["imgtools"], "pacote aprovado oferecido")
+    ok(ag(TOK, "agent_poll", dict(beatP, version="2.0.5"))[1]["packages"] == [], "pacote que exige agente 2.1 não é oferecido a um agente mais antigo")
     pm, psha = upd.verify_signed(po["manifest"], po["signature"], PUB, "pk-aiimage-package", upd.PATH_NAME)
     ok(pm["plugins"]["image_stats"]["function"] == "image_stats", "manifesto do pacote assinado, com plugins")
     for f in pm["files"]:
@@ -233,6 +258,8 @@ try:
     fev = {"id": "b1b2c3d4e5f60708", "at": int(time.time()), "type": "failed", "version": V, "from": "2.0.0", "detail": "x"}
     ag(TOK, "agent_poll", dict(beat, events=[fev]))
     ok(srv_of(admin, s1["id"])["failed_version"] == V and "release" not in ag(TOK, "agent_poll", beat)[1], "versão falhada não é oferecida")
+    le = srv_of(admin, s1["id"])["last_error"]
+    ok(le and le["type"] == "failed" and le["version"] == V, "Agent Updates mostra o último erro")
     call(admin, "retry_update", {"id": s1["id"]})
     r = ag(TOK, "agent_poll", beat)[1]
     ok(r.get("clear_failed") == V and r.get("release"), "Tentar de novo → clear_failed + nova oferta")
@@ -271,7 +298,8 @@ try:
 
     # (a versão 1.0.0 já existe e está retirada: cria-se uma 1.0.1 no webroot para o agente real a receber)
     pj = os.path.join(W, "assets", "aiimage", "packages", "imgtools", "package.json")
-    pm = json.load(open(pj)); pm["version"] = "1.0.1"; json.dump(pm, open(pj, "w"))
+    pm = json.load(open(pj)); pm["version"] = "1.0.1"; json.dump(pm, open(pj, "w")); f_ = open(pj, "a"); f_.write("\n"); f_.close()
+    old(pj)
     PID2 = call(admin, "package_create", {"name": "imgtools"})[1]["id"]
     call(admin, "package_approve", {"id": PID2})
     logp = os.path.join(W, "agent.log")

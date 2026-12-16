@@ -895,6 +895,7 @@ if ($has_local_auth) {
         'broker'                     => 'MQTT & WebRTC',
         'shellmq'                    => 'ShellMQ',
         's3'                         => 'Object Storage (S3)',
+        'aiimage'                    => 'AI image',
         'prototypes/prototypesv2'    => 'Prototypes',
         'projectos'                  => 'Projects',
         'sprints'                    => 'Sprints',

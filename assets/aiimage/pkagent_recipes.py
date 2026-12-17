@@ -532,10 +532,42 @@ def _repo_spec(repo):
             raise RecipeError("codename da distribuição desconhecido")
         key = "/etc/apt/keyrings/docker.asc"
         return {"key_url": "https://download.docker.com/linux/%s/gpg" % base, "key": key, "list": "/etc/apt/sources.list.d/docker.list",
-                "text": "deb [signed-by=%s] https://download.docker.com/linux/%s %s stable\n" % (key, base, code)}
+                "text": "deb [signed-by=%s] https://download.docker.com/linux/%s %s stable\n" % (key, base, code),
+                "uri": "https://download.docker.com/linux/%s" % base, "suite": code}
     key = "/etc/apt/keyrings/nvidia-container-toolkit.asc"
     return {"key_url": "https://nvidia.github.io/libnvidia-container/gpgkey", "key": key, "list": "/etc/apt/sources.list.d/nvidia-container-toolkit.list",
-            "text": "deb [signed-by=%s] https://nvidia.github.io/libnvidia-container/stable/deb/$(ARCH) /\n" % key}
+            "text": "deb [signed-by=%s] https://nvidia.github.io/libnvidia-container/stable/deb/$(ARCH) /\n" % key,
+            "uri": "https://nvidia.github.io/libnvidia-container/stable/deb", "suite": None}
+
+
+def apt_source_with(uri, suite):
+    """Ficheiro apt (sources.list, *.list ou *.sources em deb822) que já activa este repositório — configurado à mão
+    ou pelas instruções oficiais (ex.: /etc/apt/sources.list.d/docker.sources). None se nenhum."""
+    d = "/etc/apt/sources.list.d"
+    try:
+        names = sorted(os.listdir(sysroot(d)))
+    except OSError:
+        names = []
+    files = ["/etc/apt/sources.list"] + [d + "/" + n for n in names if n.endswith((".list", ".sources"))]
+    uri = uri.rstrip("/")
+
+    def has(text):
+        return re.search(re.escape(uri) + r"/?(\s|$)", text) and (not suite or re.search(r"(^|\s)" + re.escape(suite) + r"(\s|$)", text))
+    for p in files:
+        t = read_text(p)
+        if not t:
+            continue
+        if p.endswith(".sources"):   # deb822: estrofes separadas por linhas vazias
+            for st in re.split(r"\n\s*\n", t):
+                st = "\n".join(l for l in st.splitlines() if not l.lstrip().startswith("#"))
+                if re.search(r"(?im)^Types:.*\bdeb\b", st) and has(st) and not re.search(r"(?im)^Enabled:\s*no\b", st):
+                    return p
+        else:
+            for l in t.splitlines():
+                l = l.strip()
+                if l.startswith("deb ") and has(l):
+                    return p
+    return None
 
 
 @op("apt_repo", True)
@@ -544,8 +576,12 @@ class AptRepo(Op):
 
     def check(self):
         s = _repo_spec(self.a["repo"])
-        ok = read_text(s["list"]) == s["text"] and read_text(s["key"]) is not None
-        return ok, ("repositório %s configurado" % self.a["repo"]) if ok else ""
+        if read_text(s["list"]) == s["text"] and read_text(s["key"]) is not None:
+            return True, "repositório %s configurado" % self.a["repo"]
+        other = apt_source_with(s["uri"], s["suite"])   # já existe noutro ficheiro: não se acrescenta outro (o apt queixava-se de duplicados)
+        if other:
+            return True, "repositório %s já configurado em %s" % (self.a["repo"], other)
+        return False, ""
 
     def plan(self):
         s = _repo_spec(self.a["repo"])
@@ -1116,6 +1152,23 @@ def execute(iid):
             ok = all(c["ok"] for c in got)
             res["deps"].append({"recipe": d["recipe"], "ok": ok, "detail": "; ".join(c["detail"] for c in got if not c["ok"]) or "verificada"})
             ctx.log("%s dependência %s: %s" % ("✓" if ok else "✗", d["recipe"], res["deps"][-1]["detail"]))
+        # sem root/sudo só é bloqueio se algum passo privilegiado tiver de mudar alguma coisa (ex.: Docker já instalado à mão)
+        priv_req = [q for q in res["requirements"] if q["check"] in ("sudo", "root") and not q["ok"]]
+        if priv_req and mode != "verify":
+            pend = []
+            for s in steps:
+                if not OPS[s["op"]][0] or (s.get("when") and not vals.get(s["when"])) or s.get("only_if_changed"):
+                    continue
+                try:
+                    if not OPS[s["op"]][1](ctx, s["args"]).check()[0]:
+                        pend.append(s.get("title") or s["id"])
+                except RecipeError:
+                    pend.append(s.get("title") or s["id"])
+            if pend:
+                priv_req[0]["detail"] += " — necessário para: " + ", ".join(pend)
+            else:
+                priv_req[0].update(ok=True, detail="sem sudo sem password, mas não é preciso: os passos que precisam de root já estão feitos")
+                ctx.log("✓ requisito %s: %s" % (priv_req[0]["check"], priv_req[0]["detail"]))
         blockers = [q for q in res["requirements"] + res["deps"] if not q["ok"]]
         if mode == "verify":
             res["verify"] = verify_all(ctx, checks, 10, 95)

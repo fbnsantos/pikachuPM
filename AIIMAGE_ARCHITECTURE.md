@@ -178,7 +178,7 @@ retired ──package_reactivate──▶ draft   (aprovar de novo para voltar a
 
 | Operação | Root | Idempotência (o que verifica antes) | Recuperação |
 |---|---|---|---|
-| `apt_repo` | sim | ficheiro `.list` igual e chave presente | apaga a chave e o `.list` criados |
+| `apt_repo` | sim | ficheiro `.list` igual e chave presente, **ou** o mesmo repositório (URI + codename) já activo noutra fonte apt (`sources.list`, `*.list`, `*.sources` deb822 — ex.: Docker instalado pelas instruções oficiais); nesse caso não cria outro ficheiro | apaga a chave e o `.list` criados |
 | `apt_install` | sim | `dpkg-query` de cada pacote; antes de instalar simula (`apt-get -s`) e **recusa** se a transacção tocar em drivers NVIDIA/kernel | `apt-get remove` só dos pacotes que esta instalação adicionou |
 | `systemd_enable` | sim | `is-enabled` + `is-active` | — |
 | `service_restart` | sim | só corre se um passo anterior mudou algo (`only_if_changed`); recusa com contentores Docker a correr, excepto com o parâmetro `allow_restart` | — |
@@ -195,7 +195,7 @@ retired ──package_reactivate──▶ draft   (aprovar de novo para voltar a
 
 **Execução no agente**: o PK envia no heartbeat um pedido de cada vez por servidor (`installs`, com as receitas das dependências); o agente verifica a assinatura, valida, regista em `installs/<id>.json` e lança `pkagent_recipes.py exec <id>` como trabalho `install` (processo próprio, independente do agente; corre também em manutenção). Progresso (`[ 47%] passo`), comandos e a sua saída vão para o log do trabalho; o diário (`installs/<id>.journal.json`) é gravado antes e depois de cada passo. O agente reporta (`installs`: estado, progresso, fim do log; no fim o resultado completo) a cada 5 s até o PK confirmar (`install_ack`). Histórico: `instreq`, `instok` (PK), `install`, `installfail`.
 
-**Root**: as operações privilegiadas correm com `sudo -n` (nunca pede password) ou directamente se o agente correr como root. Sem isso o requisito `sudo` falha no dry-run e nada é alterado. Exemplo de `/etc/sudoers.d/pk-aiimage` (utilizador `ai`; atenção: estes comandos como root equivalem a dar root ao utilizador do agente — usa só em servidores onde isso é aceitável, ou instala estas receitas à mão):
+**Root**: as operações privilegiadas correm com `sudo -n` (nunca pede password) ou directamente se o agente correr como root. Sem isso o requisito `sudo` falha no dry-run e nada é alterado — mas só se algum passo privilegiado tiver de mudar alguma coisa (o detalhe diz quais); se já estiver tudo feito (ex.: Docker instalado à mão) o requisito passa e a receita fica verificada sem root. Exemplo de `/etc/sudoers.d/pk-aiimage` (utilizador `ai`; atenção: estes comandos como root equivalem a dar root ao utilizador do agente — usa só em servidores onde isso é aceitável, ou instala estas receitas à mão):
 ```
 ai ALL=(root) NOPASSWD: /usr/bin/apt-get, /usr/bin/install, /usr/bin/rm, /usr/bin/systemctl, /usr/sbin/usermod, /usr/bin/gpasswd, /usr/bin/nvidia-ctk, /usr/bin/docker
 ```

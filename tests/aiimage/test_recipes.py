@@ -198,6 +198,25 @@ x = run("docker-engine", "verify")
 ok(x["ok"] and x["verify"], "verificação isolada do Docker ok")
 x = run("docker-engine", "apply", params={"add_agent_to_group": False})
 ok(steps(x).get("group") == "skipped", "parâmetro bool desactiva o passo do grupo")
+# Docker instalado pelas instruções oficiais (repositório em docker.sources, deb822) e agente sem sudo
+os.rename(ROOT + "/etc/apt/sources.list.d/docker.list", T + "/docker.list.bak")
+open(ROOT + "/etc/apt/sources.list.d/docker.sources", "w").write(
+    "Types: deb\nURIs: https://download.docker.com/linux/ubuntu\nSuites: noble\nComponents: stable\nSigned-By: /etc/apt/keyrings/docker.asc\n")
+os.environ["PK_AIIMAGE_TEST_SUDO_DENY"] = "1"
+x = run("docker-engine", "dry_run")
+ok(x["ok"] and steps(x).get("repo") == "ok" and "docker.sources" in json.dumps(x["steps"]) and not x.get("would_change"),
+   "repositório já configurado noutro ficheiro (docker.sources) → passo feito, nada a alterar (%s)" % (x.get("error") or steps(x)))
+ok(any(q["check"] == "sudo" and q["ok"] and "não é preciso" in q["detail"] for q in x["requirements"]), "sem sudo mas tudo feito → o requisito sudo não bloqueia")
+ok(not os.path.exists(ROOT + "/etc/apt/sources.list.d/docker.list"), "não acrescenta um segundo ficheiro do repositório")
+x = run("docker-engine", "apply")
+ok(x["ok"] and not x["changed"], "instalação sem sudo com tudo feito → ok sem alterações (%s)" % (x.get("error") or "ok"))
+open(ROOT + "/etc/apt/sources.list.d/docker.sources", "a").write("Enabled: no\n")
+x = run("docker-engine", "dry_run")
+ok(not x["ok"] and steps(x).get("repo") == "planned" and any(q["check"] == "sudo" and not q["ok"] and "Repositório Docker" in q["detail"] for q in x["requirements"]),
+   "repositório desactivado (Enabled: no) → por fazer; sem sudo bloqueia e diz para que passo")
+del os.environ["PK_AIIMAGE_TEST_SUDO_DENY"]
+os.remove(ROOT + "/etc/apt/sources.list.d/docker.sources")
+os.rename(T + "/docker.list.bak", ROOT + "/etc/apt/sources.list.d/docker.list")
 
 # NVIDIA Container Toolkit
 os.environ["PK_AIIMAGE_NVSMI"] = "/bin/false"

@@ -69,6 +69,14 @@
     ok(up.done.parts.length === 3 && up.done.parts.every((p, i) => p.n === i + 1 && p.etag === 'e' + (i + 1)), 'concluir com as 3 partes por ordem');
     const i3 = window.__imports[2];
     ok(i3.source.kind === 'archive' && i3.source.ref === 'ai-derived/uploads/u1/lote 3.zip' && !i3.source.path && i3.collection_name === 'Do computador', 'importa o arquivo enviado (referência no MinIO)', JSON.stringify(i3.source));
+    // ── Manual (Projects) actualizado ──
+    await sleep(400);
+    location.hash = '#/projects';
+    const mbtn = await until(() => document.querySelector('[data-act="manual"]'), 10000);
+    mbtn.click();
+    const mt = await until(() => [...document.querySelectorAll('.modal')].map(m => m.textContent).find(t => t.includes('Manual')));
+    ok(mt && mt.includes('Do teu computador') && mt.includes('uma importação por pasta') && mt.includes('_Manifest.csv') && mt.includes('pontos-chave') && mt.includes('pincel'),
+       'Manual: ZIP pelo browser, várias pastas S3 e as ferramentas novas do estúdio');
   } catch (e) { R.push({ok: false, name: 'excepção no teste', detail: String(e && e.stack || e)}); }
   finish();
 })();

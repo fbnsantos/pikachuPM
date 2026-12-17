@@ -10,6 +10,11 @@ eval($m[1]);
 $fails = 0;
 function ok($c, $msg) { global $fails; echo ($c ? 'OK   ' : 'FAIL ') . $msg . "\n"; if (!$c) $fails++; }
 
+// ── resultados vindos dos agentes ──
+$t = ai_norm_tree(['steps' => [['detail' => "pip install transformers>=4.40,<6\nlinha 2\x07"]]], 0, true);
+ok($t['steps'][0]['detail'] === "pip install transformers>=4.40,<6\nlinha 2", 'resultado de instalação/tarefa mantém < > e quebras de linha (o browser faz o escape)');
+ok(ai_norm_tree(['x' => '<b>a</b>'])['x'] === 'ba/b', 'inventário e o resto continuam sem < >');
+
 // ── UUID ──
 $u = ai_uuid4();
 ok(preg_match(AI_JOB_UUID, $u) === 1 && $u !== ai_uuid4(), "UUID v4 gerado ($u)");

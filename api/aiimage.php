@@ -1124,16 +1124,18 @@ function ai_norm_reserve($r): ?array {
     return $out ?: null;
 }
 // Inventário: árvore genérica com limites (chaves simples, textos curtos sem <> nem controlo, listas curtas, profundidade 6)
-function ai_norm_tree($v, int $depth = 0) {
+// $text: resultados de instalações/tarefas, mostrados só com escape no browser — mantêm < > (ex.: "transformers>=4.40,<6")
+// e quebras de linha; o resto (inventário…) continua sem < > nem caracteres de controlo.
+function ai_norm_tree($v, int $depth = 0, bool $text = false) {
     if (is_bool($v) || $v === null) return $v;
     if (is_int($v) || is_float($v)) return is_finite((float)$v) ? $v : null;
-    if (is_string($v)) return ai_s($v, 200) ?? '';
+    if (is_string($v)) return ($text ? ai_s($v, 2000, '/[\x00-\x08\x0b-\x1f\x7f]/u') : ai_s($v, 200)) ?? '';
     if (!is_array($v) || $depth > 6) return null;
     $out = [];
     $list = array_keys($v) === range(0, count($v) - 1);
     foreach (array_slice($v, 0, $list ? 64 : 80, true) as $k => $x) {
         if (!$list && !preg_match('/^[A-Za-z0-9_.\-]{1,40}$/', (string)$k)) continue;
-        $out[$k] = ai_norm_tree($x, $depth + 1);
+        $out[$k] = ai_norm_tree($x, $depth + 1, $text);
     }
     return $list ? array_values($out) : $out;
 }
@@ -2355,7 +2357,7 @@ if (str_starts_with($action, 'agent_')) {
                 if ($have !== null) $res['log_ack']["inst:$iid"] = ['out' => $have];
                 if ($lc) $pdo->prepare("UPDATE aiimg_installs SET " . implode(', ', $lc) . " WHERE id=?")->execute(array_merge($lv, [$iid]));
             }
-            $result = $fin && is_array($r['result'] ?? null) ? ai_clean_json(ai_norm_tree($r['result']), 200000) : null;
+            $result = $fin && is_array($r['result'] ?? null) ? ai_clean_json(ai_norm_tree($r['result'], 0, true), 200000) : null;
             $err = $fin && $st === 'failed' ? ai_str(is_array($r['result'] ?? null) ? ($r['result']['error'] ?? 'falhou') : 'falhou', 500) : null;
             $pdo->prepare("UPDATE aiimg_installs SET status=?, progress_json=COALESCE(?, progress_json), log=COALESCE(?, log), result_json=COALESCE(?, result_json),
                            error=?, started_at=COALESCE(started_at, NOW()), ended_at=IF(?, NOW(), NULL) WHERE id=?")
@@ -2684,7 +2686,7 @@ function ai_job_apply(PDO $pdo, int $sid, ?array $job, ?array $run, array $r, ar
         }
         if ($ack) $out['log_ack']["job:$rid"] = $ack;
     } elseif (is_string($r['log'] ?? null)) { $cols[] = 'log=?'; $vals[] = mb_substr($r['log'], -60000); }   // agentes antigos: o fim, substituído
-    if ($fin && is_array($r['result'] ?? null) && ($res = ai_clean_json(ai_norm_tree($r['result']), 200000)) !== null) { $cols[] = 'result_json=?'; $vals[] = $res; }
+    if ($fin && is_array($r['result'] ?? null) && ($res = ai_clean_json(ai_norm_tree($r['result'], 0, true), 200000)) !== null) { $cols[] = 'result_json=?'; $vals[] = $res; }
     if (isset($r['exit_code']) && is_numeric($r['exit_code'])) { $cols[] = 'exit_code=?'; $vals[] = (int)$r['exit_code']; }
     if (is_array($r['gpus'] ?? null) && !$fin && ($g = array_values(array_unique(array_map('intval', array_filter(array_slice($r['gpus'], 0, 16), fn($x) => is_numeric($x) && $x >= 0 && $x < 64)))))) {
         $cols[] = 'planned_gpus=?'; $vals[] = json_encode($g);   // as GPUs que o agente usou de facto

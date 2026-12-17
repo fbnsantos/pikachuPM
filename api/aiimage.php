@@ -46,7 +46,8 @@ const AI_PKG_NAME    = '/^[a-z][a-z0-9_]{1,39}$/';
 require_once __DIR__ . '/broker_lib.php';      // bk_encrypt / bk_decrypt (secret do MinIO cifrada)
 require_once __DIR__ . '/aiimage_store.php';   // armazenamento MinIO do AI Image (funções puras; inclui s3_lib.php)
 require_once __DIR__ . '/aiimage_projects.php';   // Projects: papéis, permissões por projecto, referências partilhadas, auditoria
-require_once __DIR__ . '/aiimage_datasets.php';   // Dataset Manager: colecções de originais, datasets, versões, splits, manifestos
+require_once __DIR__ . '/aiimage_datasets.php';
+require_once __DIR__ . '/aiimage_annotations.php';   // Dataset Manager: colecções de originais, datasets, versões, splits, manifestos
 
 function ai_err(int $code, string $msg): void {
     http_response_code($code);
@@ -609,7 +610,7 @@ try {
 
 // ── Schema ───────────────────────────────────────────────────────
 // Só corre quando AI_SCHEMA muda (sobe-o ao alterar tabelas/colunas abaixo); o normal é uma consulta por pedido.
-const AI_SCHEMA = '12';
+const AI_SCHEMA = '13';
 $aiSchemaOk = false;
 try { $aiSchemaOk = $pdo->query("SELECT v FROM aiimg_settings WHERE k='schema'")->fetchColumn() === AI_SCHEMA; } catch (PDOException $e) {}
 if (!$aiSchemaOk) {
@@ -915,6 +916,7 @@ $pdo->exec("CREATE TABLE IF NOT EXISTS aiimg_store_perms (
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci");
 ai_pj_schema($pdo);   // Projects (schema 11): projectos, membros, registos de datasets/modelos/…, referências, auditoria
 ai_ds_schema($pdo);   // Dataset Manager (schema 12): colecções, itens, datasets, versões, membros (splits)
+ai_an_schema($pdo);   // anotações (schema 13): revisões no formato pk-aiimage-annotation 1.x, dimensões das imagens
 $pdo->prepare("REPLACE INTO aiimg_settings (k, v) VALUES ('schema', ?)")->execute([AI_SCHEMA]);
 }
 
@@ -2889,9 +2891,9 @@ if (in_array($action, AI_PJ_ACTIONS, true)) {
 }
 // Dataset Manager (api/aiimage_datasets.php): permissões do projecto verificadas lá. O manifesto publicado é gravado
 // pelo PK (credenciais só no servidor) com If-None-Match e checksum; nunca substitui um objecto existente.
-if (in_array($action, AI_DS_ACTIONS, true)) {
+if (in_array($action, AI_DS_ACTIONS, true) || in_array($action, AI_AN_ACTIONS, true)) {
     $store = [];
-    if (in_array($action, ['ds_publish', 'ds_verify'], true)) {
+    if (in_array($action, ['ds_publish', 'ds_verify', 'an_put'], true)) {
         [$scfg, $secret] = ai_st_load($pdo);
         if ($scfg['enabled']) {
             $cpk = ai_st_client($scfg, $secret);
@@ -2899,22 +2901,27 @@ if (in_array($action, AI_DS_ACTIONS, true)) {
                 $h = ai_st_head($cpk, $b, $k);
                 return is_array($h) && !isset($h['error']) ? $h : ($h === null ? ['sha256' => null, 'size' => -1] : null);
             };
-            $store['put'] = function (string $b, string $k, string $body, string $sha) use ($cpk, $scfg, $pdo, $uid) {
+            $store['put'] = function (string $b, string $k, string $body, string $sha, string $ctype = 'application/x-ndjson') use ($cpk, $scfg, $pdo, $uid) {
                 if ($p = ai_st_key_problem($b, $k)) return $p;
                 $h = ai_st_head($cpk, $b, $k);
                 if (is_array($h) && isset($h['error'])) return $h['error'];
                 if ($h !== null) return $h['sha256'] === $sha ? null : 'exists';
-                $hd = ai_st_meta_headers($sha, basename($k), 'application/x-ndjson') + ['x-amz-checksum-sha256' => ai_st_b64($sha)]
+                $hd = ai_st_meta_headers($sha, basename($k), $ctype) + ['x-amz-checksum-sha256' => ai_st_b64($sha)]
                     + ($scfg['cond_put'] ? ['if-none-match' => '*'] : []);
                 $r = ai_st_s3($cpk, 'PUT', $b, $k, [], ['body' => $body, 'headers' => $hd, 'timeout' => 120]);
                 if ($r['status'] === 412) return 'exists';
                 if ($r['status'] !== 200) return s3_error_msg($r);
-                (new AiStPdoRepo($pdo))->add(['bucket' => $b, 'key' => $k, 'sha256' => $sha, 'size' => strlen($body), 'name' => basename($k), 'ctype' => 'application/x-ndjson', 'user_id' => $uid]);
+                (new AiStPdoRepo($pdo))->add(['bucket' => $b, 'key' => $k, 'sha256' => $sha, 'size' => strlen($body), 'name' => basename($k), 'ctype' => $ctype, 'user_id' => $uid]);
                 return null;
             };
         }
     }
-    try { $r = ai_ds_api($pdo, $action, $method, $uid, $isAdmin, ai_names($pdo), $method === 'POST' ? ai_body() : [], $_GET, $store); }
+    try {
+        $r = in_array($action, AI_AN_ACTIONS, true)
+            ? ai_an_api($pdo, $action, $method, $uid, $isAdmin, ai_names($pdo), $method === 'POST' ? ai_body() : [], $_GET, $store)
+            : ai_ds_api($pdo, $action, $method, $uid, $isAdmin, ai_names($pdo), $method === 'POST' ? ai_body() : [], $_GET, $store);
+    }
+    catch (AiAnInvalid $e) { http_response_code(422); header('Content-Type: application/json; charset=utf-8'); echo json_encode(['error' => $e->getMessage(), 'errors' => $e->errors], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES); exit; }
     catch (AiPjError $e) { ai_err($e->getCode(), $e->getMessage()); }
     if (isset($r['__raw'])) {
         header('Content-Type: application/x-ndjson; charset=utf-8');

@@ -1,0 +1,137 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://pk.local/schemas/pk-aiimage-annotation/1.0",
+  "title": "PK AI Image — anotações de uma imagem (pk-aiimage-annotation 1.0)",
+  "description": "Documento com todas as anotações de uma imagem original. Especificação completa e regras que o JSON Schema não exprime (limites da imagem, soma do RLE, referências entre anotações, ontologia): AIIMAGE_ANNOTATION_FORMAT.md. Os validadores de referência são api/aiimage_annotation_format.php (PK) e assets/aiimage/pk_annotation.py (agentes/plugins). Este schema descreve 1.0 em modo estrito; um leitor 1.0 aceita 1.m com campos desconhecidos (avisos).",
+  "type": "object",
+  "required": ["format", "schema_version", "image", "annotations"],
+  "additionalProperties": false,
+  "properties": {
+    "format": {"const": "pk-aiimage-annotation"},
+    "schema_version": {"type": "string", "pattern": "^1\\.[0-9]{1,3}$"},
+    "image": {
+      "type": "object",
+      "required": ["sha256", "width", "height"],
+      "additionalProperties": false,
+      "properties": {
+        "sha256": {"$ref": "#/$defs/sha256", "description": "SHA-256 do ficheiro original (chave sha256/<aa>/<bb>/<sha256> no ai-raw)"},
+        "width": {"type": "integer", "minimum": 1, "maximum": 1000000, "description": "largura da imagem original, em píxeis"},
+        "height": {"type": "integer", "minimum": 1, "maximum": 1000000, "description": "altura da imagem original, em píxeis"},
+        "name": {"type": "string", "minLength": 1, "maxLength": 512}
+      }
+    },
+    "annotations": {"type": "array", "maxItems": 10000, "items": {"$ref": "#/$defs/annotation"}},
+    "ext": {"type": "object", "description": "extensões livres do produtor (preservadas)"}
+  },
+  "$defs": {
+    "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "id": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._:\\-]{0,63}$"},
+    "time": {"type": "string", "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(\\.\\d{1,6})?Z$", "description": "UTC, ISO 8601"},
+    "text100": {"type": "string", "minLength": 1, "maxLength": 100},
+    "person": {
+      "type": "object", "additionalProperties": false, "minProperties": 1,
+      "properties": {"id": {"type": ["integer", "null"], "minimum": 1, "description": "utilizador do PK"}, "name": {"$ref": "#/$defs/text100"}}
+    },
+    "model": {
+      "type": "object", "required": ["name", "version"], "additionalProperties": false,
+      "properties": {"name": {"type": "string", "minLength": 1, "maxLength": 200}, "version": {"type": "string", "minLength": 1, "maxLength": 100},
+                     "ref": {"type": "string", "minLength": 1, "maxLength": 900, "description": "ex.: s3:ai-models/<chave>"}, "run_id": {"type": "string", "minLength": 1, "maxLength": 100}}
+    },
+    "confidence": {"type": ["number", "null"], "minimum": 0, "maximum": 1},
+    "bbox": {
+      "type": "object", "required": ["x", "y", "w", "h"], "additionalProperties": false,
+      "description": "canto superior esquerdo (x, y), largura e altura, em píxeis da imagem original",
+      "properties": {"x": {"type": "number"}, "y": {"type": "number"}, "w": {"type": "number", "exclusiveMinimum": 0}, "h": {"type": "number", "exclusiveMinimum": 0}}
+    },
+    "point": {"type": "array", "prefixItems": [{"type": "number"}, {"type": "number"}], "minItems": 2, "maxItems": 2},
+    "ring": {"type": "array", "minItems": 3, "items": {"$ref": "#/$defs/point"}},
+    "polygons": {
+      "type": "array", "minItems": 1,
+      "items": {"type": "object", "required": ["outer"], "additionalProperties": false,
+                "properties": {"outer": {"$ref": "#/$defs/ring"}, "holes": {"type": "array", "items": {"$ref": "#/$defs/ring"}}}}
+    },
+    "mask": {
+      "type": "object", "required": ["encoding", "size"], "additionalProperties": false,
+      "description": "RLE no documento (≤ 20000 números) ou ficheiro no MinIO (ref + sha256). size = [altura, largura] da imagem original.",
+      "properties": {
+        "encoding": {"enum": ["rle", "png"]},
+        "size": {"type": "array", "prefixItems": [{"type": "integer"}, {"type": "integer"}], "minItems": 2, "maxItems": 2},
+        "counts": {"type": "array", "minItems": 1, "maxItems": 20000, "items": {"type": "integer", "minimum": 0},
+                   "description": "comprimentos alternados fundo/objecto, linha a linha (ordem das linhas), a começar pelo fundo"},
+        "ref": {"type": "string", "pattern": "^(ai-datasets|ai-derived)/", "maxLength": 912},
+        "sha256": {"$ref": "#/$defs/sha256"},
+        "bytes": {"type": "integer", "minimum": 1}
+      },
+      "oneOf": [{"required": ["counts"], "not": {"required": ["ref"]}}, {"required": ["ref", "sha256"], "not": {"required": ["counts"]}}]
+    },
+    "attributes": {
+      "type": "object", "maxProperties": 100,
+      "propertyNames": {"pattern": "^[A-Za-z_][A-Za-z0-9_.\\-]{0,63}$"},
+      "additionalProperties": {"oneOf": [{"$ref": "#/$defs/scalar"}, {"type": "array", "maxItems": 100, "items": {"$ref": "#/$defs/scalar"}}]}
+    },
+    "scalar": {"oneOf": [{"type": "string", "maxLength": 500}, {"type": "number"}, {"type": "boolean"}]},
+    "annotation": {
+      "type": "object",
+      "required": ["id", "revision", "image", "type", "origin", "status", "created_at"],
+      "additionalProperties": false,
+      "properties": {
+        "id": {"$ref": "#/$defs/id"},
+        "revision": {"type": "integer", "minimum": 1},
+        "image": {"$ref": "#/$defs/sha256"},
+        "type": {"enum": ["classification", "bbox", "obbox", "polygon", "mask", "semantic", "keypoints", "attributes", "relation", "count"]},
+        "class": {"oneOf": [{"type": "null"}, {"type": "object", "required": ["id"], "additionalProperties": false,
+                  "properties": {"id": {"type": "integer", "minimum": 0, "description": "id da classe na ontologia do dataset"}, "name": {"$ref": "#/$defs/text100"}}}]},
+        "origin": {"enum": ["human", "model", "import"]},
+        "status": {"enum": ["pending", "validated", "rejected"]},
+        "author": {"oneOf": [{"type": "null"}, {"$ref": "#/$defs/person"}]},
+        "model": {"oneOf": [{"type": "null"}, {"$ref": "#/$defs/model"}]},
+        "confidence": {"$ref": "#/$defs/confidence"},
+        "derived_from": {"oneOf": [{"type": "null"}, {"type": "object", "required": ["revision", "origin"], "additionalProperties": false,
+                         "description": "revisão automática/importada que esta revisão humana corrigiu",
+                         "properties": {"revision": {"type": "integer", "minimum": 1}, "origin": {"enum": ["human", "model", "import"]},
+                                        "model": {"$ref": "#/$defs/model"}, "confidence": {"$ref": "#/$defs/confidence"}}}]},
+        "review": {"oneOf": [{"type": "null"}, {"type": "object", "required": ["by", "at"], "additionalProperties": false,
+                   "properties": {"by": {"$ref": "#/$defs/person"}, "at": {"$ref": "#/$defs/time"}, "note": {"type": "string", "minLength": 1, "maxLength": 1000}}}]},
+        "created_at": {"$ref": "#/$defs/time"},
+        "bbox": {"$ref": "#/$defs/bbox"},
+        "obbox": {"type": "object", "required": ["cx", "cy", "w", "h", "angle"], "additionalProperties": false,
+                  "description": "centro, largura, altura e ângulo em graus no sentido horário (y para baixo), em ]-180, 180]",
+                  "properties": {"cx": {"type": "number"}, "cy": {"type": "number"}, "w": {"type": "number", "exclusiveMinimum": 0}, "h": {"type": "number", "exclusiveMinimum": 0},
+                                 "angle": {"type": "number", "exclusiveMinimum": -180, "maximum": 180}}},
+        "polygons": {"$ref": "#/$defs/polygons"},
+        "mask": {"$ref": "#/$defs/mask"},
+        "labels": {"type": "object", "minProperties": 1, "propertyNames": {"pattern": "^(0|[1-9][0-9]{0,4})$"},
+                   "additionalProperties": {"type": ["integer", "null"], "minimum": 0}, "description": "valor do píxel → id da classe (null = fundo/ignorar)"},
+        "keypoints": {"type": "array", "minItems": 1, "maxItems": 500,
+                      "items": {"type": "object", "required": ["name", "v"], "additionalProperties": false,
+                                "properties": {"name": {"type": "string", "minLength": 1, "maxLength": 64}, "x": {"type": ["number", "null"]}, "y": {"type": ["number", "null"]},
+                                               "v": {"enum": [0, 1, 2], "description": "0 não marcado (x, y null), 1 oculto, 2 visível"}}}},
+        "relation": {"type": "object", "required": ["subject", "object", "predicate"], "additionalProperties": false,
+                     "properties": {"subject": {"$ref": "#/$defs/id"}, "object": {"$ref": "#/$defs/id"}, "predicate": {"type": "string", "pattern": "^[a-z][a-z0-9_]{0,63}$"}}},
+        "count": {"type": "integer", "minimum": 0},
+        "region": {"type": "object", "minProperties": 1, "maxProperties": 1, "additionalProperties": false,
+                   "properties": {"bbox": {"$ref": "#/$defs/bbox"}, "polygons": {"$ref": "#/$defs/polygons"}}},
+        "attributes": {"$ref": "#/$defs/attributes"},
+        "track_id": {"$ref": "#/$defs/id"},
+        "ext": {"type": "object"}
+      },
+      "allOf": [
+        {"if": {"properties": {"type": {"enum": ["classification", "bbox", "obbox", "polygon", "mask", "keypoints", "count"]}}},
+         "then": {"required": ["class"], "properties": {"class": {"type": "object"}}}},
+        {"if": {"properties": {"type": {"const": "bbox"}}}, "then": {"required": ["bbox"]}},
+        {"if": {"properties": {"type": {"const": "obbox"}}}, "then": {"required": ["obbox"]}},
+        {"if": {"properties": {"type": {"const": "polygon"}}}, "then": {"required": ["polygons"]}},
+        {"if": {"properties": {"type": {"const": "mask"}}}, "then": {"required": ["mask"]}},
+        {"if": {"properties": {"type": {"const": "semantic"}}}, "then": {"required": ["mask", "labels"], "properties": {"class": {"type": "null"}, "mask": {"properties": {"encoding": {"const": "png"}}}}}},
+        {"if": {"properties": {"type": {"const": "keypoints"}}}, "then": {"required": ["keypoints"]}},
+        {"if": {"properties": {"type": {"const": "relation"}}}, "then": {"required": ["relation"]}},
+        {"if": {"properties": {"type": {"const": "count"}}}, "then": {"required": ["count"]}},
+        {"if": {"properties": {"type": {"const": "attributes"}}}, "then": {"required": ["attributes"], "properties": {"attributes": {"minProperties": 1}}}},
+        {"if": {"properties": {"origin": {"const": "human"}}}, "then": {"required": ["author"], "properties": {"model": {"type": "null"}, "confidence": {"type": "null"}}}},
+        {"if": {"properties": {"origin": {"const": "model"}}}, "then": {"required": ["model"], "properties": {"model": {"type": "object"}}}},
+        {"if": {"properties": {"status": {"enum": ["validated", "rejected"]}}}, "then": {"required": ["review"], "properties": {"review": {"type": "object"}}}},
+        {"if": {"properties": {"status": {"const": "pending"}}}, "then": {"properties": {"review": {"type": "null"}}}}
+      ]
+    }
+  }
+}

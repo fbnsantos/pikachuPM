@@ -1,0 +1,381 @@
+{
+ "format": "pk-aiimage-annotation",
+ "schema_version": "1.0",
+ "image": {
+  "name": "2025-vindima/quinta-a/IMG_1.jpg",
+  "width": 4000,
+  "height": 3000,
+  "sha256": "bbca6d7eca3825e12e5e38d1d4335f9da5c2843078a6874d54ffef0942205ba3"
+ },
+ "annotations": [
+  {
+   "type": "classification",
+   "id": "cls-1",
+   "revision": 1,
+   "image": "bbca6d7eca3825e12e5e38d1d4335f9da5c2843078a6874d54ffef0942205ba3",
+   "class": {
+    "name": "míldio",
+    "id": 1
+   },
+   "origin": "human",
+   "author": {
+    "name": "ana",
+    "id": 2
+   },
+   "status": "pending",
+   "created_at": "2026-12-17T10:00:00Z"
+  },
+  {
+   "id": "box-1",
+   "revision": 1,
+   "image": "bbca6d7eca3825e12e5e38d1d4335f9da5c2843078a6874d54ffef0942205ba3",
+   "type": "bbox",
+   "class": {
+    "id": 1,
+    "name": "míldio"
+   },
+   "origin": "model",
+   "model": {
+    "name": "yolov8-vinha",
+    "version": "3",
+    "ref": "s3:ai-models/yolo/3/w.pt",
+    "run_id": "r-42"
+   },
+   "confidence": 0.87,
+   "status": "pending",
+   "created_at": "2026-12-17T10:00:00Z",
+   "bbox": {
+    "h": 210.25,
+    "w": 340,
+    "y": 900,
+    "x": 1500.5
+   },
+   "attributes": {
+    "severity": 2,
+    "occluded": false
+   },
+   "track_id": "t-7"
+  },
+  {
+   "id": "obb-1",
+   "revision": 3,
+   "image": "bbca6d7eca3825e12e5e38d1d4335f9da5c2843078a6874d54ffef0942205ba3",
+   "type": "obbox",
+   "class": {
+    "id": 3
+   },
+   "origin": "human",
+   "author": {
+    "id": 2,
+    "name": "ana"
+   },
+   "status": "validated",
+   "review": {
+    "note": "ok",
+    "at": "2026-12-17T10:00:00Z",
+    "by": {
+     "id": 3,
+     "name": "rui"
+    }
+   },
+   "created_at": "2026-12-17T10:00:00Z",
+   "obbox": {
+    "cx": 1200.5,
+    "cy": 800,
+    "w": 300,
+    "h": 120,
+    "angle": -35.5
+   }
+  },
+  {
+   "id": "poly-1",
+   "revision": 2,
+   "image": "bbca6d7eca3825e12e5e38d1d4335f9da5c2843078a6874d54ffef0942205ba3",
+   "type": "polygon",
+   "class": {
+    "id": 2
+   },
+   "origin": "human",
+   "author": {
+    "id": 4,
+    "name": "marta"
+   },
+   "status": "pending",
+   "derived_from": {
+    "confidence": 0.55,
+    "model": {
+     "version": "3",
+     "name": "yolov8-vinha"
+    },
+    "origin": "model",
+    "revision": 1
+   },
+   "created_at": "2026-12-17T10:00:00Z",
+   "polygons": [
+    {
+     "holes": [
+      [
+       [
+        120,
+        120
+       ],
+       [
+        180,
+        120
+       ],
+       [
+        150,
+        170
+       ]
+      ]
+     ],
+     "outer": [
+      [
+       100,
+       100
+      ],
+      [
+       300,
+       100
+      ],
+      [
+       300,
+       260
+      ],
+      [
+       100,
+       260
+      ]
+     ]
+    },
+    {
+     "outer": [
+      [
+       3900,
+       2900
+      ],
+      [
+       4000,
+       2900
+      ],
+      [
+       4000,
+       3000
+      ]
+     ]
+    }
+   ]
+  },
+  {
+   "id": "mask-1",
+   "revision": 1,
+   "image": "bbca6d7eca3825e12e5e38d1d4335f9da5c2843078a6874d54ffef0942205ba3",
+   "type": "mask",
+   "class": {
+    "id": 1
+   },
+   "origin": "model",
+   "model": {
+    "name": "yolov8-vinha",
+    "version": "3",
+    "ref": "s3:ai-models/yolo/3/w.pt",
+    "run_id": "r-42"
+   },
+   "confidence": 0.61,
+   "status": "pending",
+   "created_at": "2026-12-17T10:00:00Z",
+   "mask": {
+    "counts": [
+     5000000,
+     200,
+     6999800
+    ],
+    "size": [
+     3000,
+     4000
+    ],
+    "encoding": "rle"
+   },
+   "bbox": {
+    "x": 0,
+    "y": 1250,
+    "w": 200,
+    "h": 1
+   }
+  },
+  {
+   "id": "mask-2",
+   "revision": 1,
+   "image": "bbca6d7eca3825e12e5e38d1d4335f9da5c2843078a6874d54ffef0942205ba3",
+   "type": "mask",
+   "class": {
+    "id": 2
+   },
+   "origin": "human",
+   "author": {
+    "id": 2,
+    "name": "ana"
+   },
+   "status": "pending",
+   "created_at": "2026-12-17T10:00:00Z",
+   "mask": {
+    "encoding": "png",
+    "size": [
+     3000,
+     4000
+    ],
+    "ref": "ai-datasets/annotations/masks/sha256/3b/db/3bdb0d2931d779e4ef3970112691319c30688f193d49d67161c1d4b5a8446599.png",
+    "sha256": "3bdb0d2931d779e4ef3970112691319c30688f193d49d67161c1d4b5a8446599",
+    "bytes": 1234
+   }
+  },
+  {
+   "id": "sem-1",
+   "revision": 1,
+   "image": "bbca6d7eca3825e12e5e38d1d4335f9da5c2843078a6874d54ffef0942205ba3",
+   "type": "semantic",
+   "origin": "model",
+   "model": {
+    "name": "segformer",
+    "version": "2026.1"
+   },
+   "status": "pending",
+   "created_at": "2026-12-17T10:00:00Z",
+   "mask": {
+    "encoding": "png",
+    "size": [
+     3000,
+     4000
+    ],
+    "ref": "ai-derived/segformer/run-9/b6ed813a988e50aea8e580b8a84f73067191a55ee0bf352abf0934a4414a9f33.png",
+    "sha256": "b6ed813a988e50aea8e580b8a84f73067191a55ee0bf352abf0934a4414a9f33"
+   },
+   "labels": {
+    "2": 2,
+    "0": null,
+    "1": 1
+   }
+  },
+  {
+   "id": "kp-1",
+   "revision": 1,
+   "image": "bbca6d7eca3825e12e5e38d1d4335f9da5c2843078a6874d54ffef0942205ba3",
+   "type": "keypoints",
+   "class": {
+    "id": 3,
+    "name": "folha"
+   },
+   "origin": "human",
+   "author": {
+    "id": 5,
+    "name": "joão"
+   },
+   "status": "pending",
+   "created_at": "2026-12-17T10:00:00Z",
+   "keypoints": [
+    {
+     "v": 2,
+     "y": 950.5,
+     "x": 1510,
+     "name": "base"
+    },
+    {
+     "name": "ponta",
+     "x": 1700,
+     "y": 1000,
+     "v": 1
+    },
+    {
+     "name": "pecíolo",
+     "x": null,
+     "y": null,
+     "v": 0
+    }
+   ],
+   "bbox": {
+    "x": 1500,
+    "y": 940,
+    "w": 210,
+    "h": 70
+   }
+  },
+  {
+   "id": "attr-1",
+   "revision": 1,
+   "image": "bbca6d7eca3825e12e5e38d1d4335f9da5c2843078a6874d54ffef0942205ba3",
+   "type": "attributes",
+   "origin": "human",
+   "author": {
+    "id": 2,
+    "name": "ana"
+   },
+   "status": "pending",
+   "created_at": "2026-12-17T10:00:00Z",
+   "attributes": {
+    "weather": "sol",
+    "tags": [
+     "drone",
+     "manhã"
+    ],
+    "altitude_m": 35.5,
+    "blur": false
+   }
+  },
+  {
+   "id": "rel-1",
+   "revision": 1,
+   "image": "bbca6d7eca3825e12e5e38d1d4335f9da5c2843078a6874d54ffef0942205ba3",
+   "type": "relation",
+   "origin": "human",
+   "author": {
+    "id": 2,
+    "name": "ana"
+   },
+   "status": "pending",
+   "created_at": "2026-12-17T10:00:00Z",
+   "relation": {
+    "predicate": "part_of",
+    "object": "kp-1",
+    "subject": "box-1"
+   }
+  },
+  {
+   "id": "cnt-1",
+   "revision": 2,
+   "image": "bbca6d7eca3825e12e5e38d1d4335f9da5c2843078a6874d54ffef0942205ba3",
+   "type": "count",
+   "class": {
+    "id": 2
+   },
+   "origin": "import",
+   "author": {
+    "name": "CVAT"
+   },
+   "confidence": null,
+   "status": "rejected",
+   "review": {
+    "by": {
+     "id": 3,
+     "name": "rui"
+    },
+    "at": "2026-12-17T10:00:00Z",
+    "note": "contagem errada"
+   },
+   "created_at": "2026-12-17T10:00:00Z",
+   "count": 17,
+   "region": {
+    "bbox": {
+     "x": 0,
+     "y": 0,
+     "w": 2000,
+     "h": 1500
+    }
+   }
+  }
+ ],
+ "ext": {
+  "cvat": {
+   "task": 12
+  }
+ }
+}

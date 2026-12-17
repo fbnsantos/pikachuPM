@@ -3,7 +3,7 @@
 cd "$(dirname "$0")/../.." || exit 1
 rc=0
 echo "== lint =="
-php -l api/aiimage.php >/dev/null && php -l api/aiimage_store.php >/dev/null && php -l api/aiimage_projects.php >/dev/null && php -l api/aiimage_datasets.php >/dev/null && php -l api/s3_lib.php >/dev/null && php -l tabs/aiimage.php >/dev/null || rc=1
+php -l api/aiimage.php >/dev/null && php -l api/aiimage_store.php >/dev/null && php -l api/aiimage_projects.php >/dev/null && php -l api/aiimage_datasets.php >/dev/null && php -l api/aiimage_annotation_format.php >/dev/null && php -l api/aiimage_annotations.php >/dev/null && php -l api/s3_lib.php >/dev/null && php -l tabs/aiimage.php >/dev/null || rc=1
 python3 -c "import ast,sys; [ast.parse(open(f).read(), f) for f in sys.argv[1:]]" assets/aiimage/*.py assets/aiimage/packages/*/*.py tests/aiimage/*.py tests/aiimage/fixtures/fake_sys.py || rc=1
 PYTHONDONTWRITEBYTECODE=1 python3 assets/aiimage/pk_aiimage_agent.py --selftest >/dev/null || rc=1
 php tests/aiimage/test_api_consts.php || rc=1
@@ -25,6 +25,10 @@ echo "== Projects (papéis, permissões no servidor, partilha sem duplicar, audi
 php tests/aiimage/test_projects.php || rc=1
 echo "== Dataset Manager (colecções, versões imutáveis, splits sem duplicar, fugas de dados; SQLite + MinIO simulado) =="
 php tests/aiimage/test_datasets.php || rc=1
+echo "== anotações (formato pk-aiimage-annotation 1.x, revisões, propostas/correcções/validação, máscaras no MinIO; SQLite) =="
+php tests/aiimage/test_annotations.php || rc=1
+echo "== compatibilidade do formato de anotação (validadores PHP ↔ Python, bytes canónicos, versões 1.x/2.0) =="
+python3 -I tests/aiimage/test_annotation_compat.py || rc=1
 echo "== executor genérico (pacote pkdemo, processos reais) =="
 python3 -I tests/aiimage/test_executor.py || rc=1
 echo "== Installation Manager (receitas reais, ferramentas de sistema simuladas) =="

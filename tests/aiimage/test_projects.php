@@ -39,7 +39,7 @@ ok(!in_array('delete', ai_pj_caps('manager', $m, false), true) && !in_array('tra
 ok(ai_pj_caps(null, $m, false) === [] && ai_pj_role(['owner_id' => 2], 7, false, null) === null && ai_pj_role(['owner_id' => 2], 7, false, 'chefe') === null, 'sem papel (ou papel desconhecido) = nada');
 [$ov, $e] = ai_pj_perms_input(['researcher' => ['share' => true, 'view' => true], 'viewer' => ['view_audit' => true]]);
 ok($e === null && $ov === ['researcher' => ['share' => true], 'viewer' => ['view_audit' => true]], 'só as diferenças às permissões por omissão se guardam');
-ok(ai_pj_perms(json_encode($ov))['researcher'] === ['view', 'annotate', 'run', 'edit_refs', 'share'], 'matriz com as diferenças aplicadas (ordem canónica)');
+ok(ai_pj_perms(json_encode($ov))['researcher'] === ['view', 'annotate', 'review', 'run', 'edit_refs', 'share'], 'matriz com as diferenças aplicadas (ordem canónica)');
 foreach ([[['viewer' => ['manage_members' => true]], 'consulta não pode gerir membros'], [['manager' => ['share' => false]], 'o papel gestor é fixo'],
           [['researcher' => ['view' => false]], 'ver é obrigatório'], [['annotator' => ['delete' => true]], 'apagar nunca'], [['root' => []], 'papel desconhecido'],
           [['viewer' => ['view_audit' => 'sim']], 'valor não booleano']] as [$in, $why])

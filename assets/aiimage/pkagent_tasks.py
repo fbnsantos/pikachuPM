@@ -115,9 +115,10 @@ def new_id():
     return time.strftime("%Y%m%d-%H%M%S-") + os.urandom(3).hex()
 
 
-def launch(cmd, name=None, kind="other", cwd=None, env=None, meta=None, foreground=False, jid=None, reserve=None, force=False):
+def launch(cmd, name=None, kind="other", cwd=None, env=None, meta=None, foreground=False, jid=None, reserve=None, force=False, timeout=None):
     """Arranca `cmd` num processo próprio. Devolve o id (no processo que chamou; o monitor nunca regressa).
-    reserve: recursos reservados (ver norm_reserve); com gpus, CUDA_VISIBLE_DEVICES fica limitado a essas GPUs."""
+    reserve: recursos reservados (ver norm_reserve); com gpus, CUDA_VISIBLE_DEVICES fica limitado a essas GPUs.
+    timeout: segundos; ao fim, o monitor envia SIGTERM (e SIGKILL 30 s depois) e o trabalho fica failed/timed_out."""
     if not cmd:
         raise ValueError("comando vazio")
     mt = maintenance()
@@ -131,7 +132,8 @@ def launch(cmd, name=None, kind="other", cwd=None, env=None, meta=None, foregrou
     job = {"id": jid, "name": (name or os.path.basename(cmd[0]))[:80], "kind": kind if kind in KINDS else "other",
            "cmd": list(cmd), "cwd": os.path.abspath(cwd or os.getcwd()), "status": "starting", "pid": None,
            "started": int(time.time()), "ended": None, "exit_code": None, "worker": boot.VERSION,
-           "reserve": reserve, "forced": bool(force and mt.get("on"))}
+           "reserve": reserve, "forced": bool(force and mt.get("on")),
+           "timeout": int(timeout) if timeout else None}
     job.update(meta or {})
     save(job)
     if not foreground:
@@ -167,8 +169,20 @@ def _monitor(job, env):
         update(jid, status="running", pid=p.pid, monitor_pid=os.getpid())
         for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
             signal.signal(s, lambda sig, _f: p.send_signal(sig))
-        rc = p.wait()
-    update(jid, status="done" if rc == 0 else "failed", ended=int(time.time()), exit_code=rc)
+        timed_out = False
+        try:
+            rc = p.wait(timeout=job.get("timeout") or None)
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            logf.write(("\npk-worker: tempo limite de %ss esgotado — SIGTERM\n" % job["timeout"]).encode())
+            logf.flush()
+            p.terminate()
+            try:
+                rc = p.wait(timeout=30)
+            except subprocess.TimeoutExpired:
+                p.kill()
+                rc = p.wait()
+    update(jid, status="done" if rc == 0 and not timed_out else "failed", ended=int(time.time()), exit_code=rc, timed_out=timed_out)
 
 
 def all_jobs():
@@ -193,7 +207,7 @@ def all_jobs():
 
 def list_jobs(limit_done=5):
     """Resumo para o PK: em curso + os últimos terminados."""
-    keys = ("id", "name", "kind", "status", "pid", "started", "ended", "exit_code", "plugin", "progress", "reserve")
+    keys = ("id", "name", "kind", "status", "pid", "started", "ended", "exit_code", "plugin", "progress", "reserve", "uuid")
     out = [{k: j.get(k) for k in keys} for j in all_jobs()]
     running = [j for j in out if j["status"] in ("running", "starting")]
     done = sorted([j for j in out if j["status"] not in ("running", "starting")], key=lambda j: j.get("ended") or 0)

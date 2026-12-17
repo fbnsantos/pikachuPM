@@ -10,6 +10,8 @@ echo "== recursos do servidor do PK (/proc simulado) =="
 php tests/aiimage/test_pk_stats.php || rc=1
 echo "== verificações obrigatórias das releases/pacotes =="
 php tests/aiimage/test_release_checks.php || rc=1
+echo "== Job Manager (validação, correspondência, reconciliação) =="
+php tests/aiimage/test_jobs.php || rc=1
 echo "== Installation Manager (receitas reais, ferramentas de sistema simuladas) =="
 python3 -I tests/aiimage/test_recipes.py || rc=1
 echo "== agente (PK simulado, ~4 min) =="

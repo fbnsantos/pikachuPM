@@ -47,6 +47,7 @@ Entram nas releases (`ai_agent_files()`): `pk_aiimage_agent.py`, `pk_aiimage_wor
 | `pkagent_packages.py` | Pacotes assinados do PK: validação, instalação atómica, activação, desactivação, `index.json` | filho |
 | `pkagent_plugins.py` | Descoberta de plugins nos pacotes activos, lançamento como trabalho, processo `exec` do plugin | worker / processo do trabalho |
 | `pkagent_recipes.py` (2.3) | Installation Manager: validação das receitas, operações autorizadas e verificações, dry-run/apply/verify/recover, diário para recuperação, relatório ao PK | filho (recebe) / processo do trabalho `install` (executa) |
+| `pkagent_djobs.py` (2.4) | Job Manager distribuído: aceita/recusa tarefas atribuídas pelo PK (idempotente por `run_id`), escolhe GPUs livres, lança o plugin como trabalho, pára (cancel/abort, SIGKILL ao fim de 60 s), reporta estado/progresso/log/resultado até haver `job_ack`, capacidade | filho |
 
 Regras: só a biblioteca padrão, sem dependências de IA; os módulos importam o bootstrap (`import pk_aiimage_agent as boot`); nenhum trabalho pesado corre no processo do agente.
 
@@ -68,6 +69,8 @@ Criado/migrado pela própria API quando `aiimg_settings.schema` ≠ `AI_SCHEMA` 
 | `aiimg_package_files` | (package_id, name) → sha256, content (MEDIUMBLOB, máx. 16 MB por ficheiro). `name` pode ter subpastas |
 | `aiimg_recipes` | rid + version (únicos juntos, imutáveis), title, `manifest` (texto assinado `{product: "pk-aiimage-recipe", recipe}`), `manifest_sha`, `signature`, status `active/retired`, `checks_json`, created_by/at |
 | `aiimg_installs` | server_id, recipe_id (versão exacta), rid, version, mode `dry_run/apply/verify/recover`, `params_json`, status `awaiting/queued/sent/running/done/failed/cancelled/rejected`, requested_by/at, approved_by/at, `dry_run_id` (o dry-run que a instalação exige), `recover_of`, sent/started/ended_at, `progress_json`, `log` (≤ 60 000 caracteres finais), `result_json`, error |
+| `aiimg_jobs` (schema 7) | `uuid` (único), `type` (plugin `pacote.plugin`), name, `params_json`, `priority` 0–9, `req_json` (gpus, vram_mb, mem_mb, cpus, tags), `pin_server_id` (fixada) / `server_id` (atribuída), status `queued/assigned/running/completed/failed/cancelled/interrupted`, `run_id` (execução actual), `last_run` (execução que pode ser retomada), `recover_of`, `cancel_requested`, `timeout_s`, `inputs_json`/`outputs_json` (referências), `max_attempts`, `auto_recover`, attempts, failures, `progress_json`, `log`, `result_json`, error, exit_code, created_by, `creator_admin`, created/assigned/started/ended_at, `lease_expires`, `last_report` |
+| `aiimg_job_runs` | `run_id` (PK), job_id, server_id, attempt, status (`assigned/running/completed/failed/cancelled/interrupted/rejected/superseded/expired/unreachable`), recover_of, local_id (trabalho no servidor), assigned/started/ended_at, last_report, detail |
 | `aiimg_settings` | `schema`, `updates_paused` (pausa global) |
 
 Também lê `admin_users` (administradores) e `user_tokens` (nomes).
@@ -190,6 +193,35 @@ assets/aiimage/packages/<nome>/package.json + ficheiros ──package_create─�
 ai ALL=(root) NOPASSWD: /usr/bin/apt-get, /usr/bin/install, /usr/bin/rm, /usr/bin/systemctl, /usr/sbin/usermod, /usr/bin/gpasswd, /usr/bin/nvidia-ctk, /usr/bin/docker
 ```
 
+### 4.10 Job Manager distribuído (agente 2.4+, feature `jobs`)
+
+**Modelo.** Uma tarefa (`aiimg_jobs`, UUID) tem tipo, parâmetros, prioridade (0–9), requisitos de hardware (GPUs, VRAM por GPU, RAM, CPUs, etiquetas do servidor), servidor fixado ou não, timeout, referências de entradas e de resultados (`s3:`, `path:`, `model:`, `dataset:`, `job:<UUID>`, `url:`; o PK não copia ficheiros, passa-as ao plugin) e tentativas. Cada atribuição a um servidor é uma **execução** (`aiimg_job_runs`, `run_id` de 32 hex). O tipo é **sempre um plugin de um pacote aprovado e assinado** (`pacote.plugin`, `fn(params, ctx)`): o Job Manager não aceita comandos.
+
+**Estados.** `queued` → `assigned` (o PK escolheu o servidor; lease de 120 s para o agente confirmar) → `running` (lease de 300 s, renovado por cada relatório) → `completed` / `failed` / `cancelled`. `interrupted` = o PK deixou de ter notícias (lease expirado) ou o agente perdeu o processo (reinício do servidor).
+
+**Ligação iniciada pelo agente.** Tudo vai no heartbeat (`agent_poll`): o agente envia `djobs` (estado de cada execução que conhece e ainda não foi confirmada — as activas sempre) e `djobs_cap` (`max`, `running`, `free_gpus`, `accepting`); o PK responde `job_offers`, `job_cancel`, `job_abort` e `job_ack`. Com tarefas activas o heartbeat passa a 10 s.
+
+**Atribuição** (`ai_jobs_poll` → `ai_job_match`): por prioridade e antiguidade, só tarefas que o servidor pode receber (tipo instalado, capacidade, GPUs livres com a VRAM pedida, RAM, CPUs, etiquetas, fixação, manutenção, permissão — quem não é admin só corre tarefas nos servidores de que é dono); uma tarefa que não cabe não bloqueia as seguintes; no máx. 5 por heartbeat; `UPDATE … WHERE status='queued' AND run_id IS NULL` garante que só um servidor fica com cada tarefa; não repete um servidor que a recusou há < 2 min.
+
+**Duplicados e idempotência.**
+- O PK só aceita relatórios da execução actual (`ai_job_decide`): uma execução antiga que reapareça (depois de um retry ou de uma reatribuição) recebe `job_abort` e o resultado dela não substitui o da actual.
+- Ofertas repetidas (resposta perdida → o PK reenvia enquanto o agente não a reportar) têm o mesmo `run_id`: o agente grava `djobs/<run_id>.json` **antes** de arrancar e ignora run_ids que já conhece.
+- Relatórios finais são reenviados até `job_ack`; repetidos só recebem `ack`.
+- `job_create` aceita o UUID do cliente (a UI gera um por formulário): repetir o pedido devolve a mesma tarefa.
+- As transições na BD são condicionais (`WHERE id=? AND status=? AND run_id <=> ?`).
+
+**Perda de comunicação e reconciliação.** O agente nunca pára uma tarefa por falta de PK: a execução é um trabalho do `pkagent_tasks` (processo próprio, sobrevive a reinícios do agente). No PK, passado o lease sem relatórios, a tarefa fica `interrupted` (histórico `jobinterrupt`) mas mantém o `run_id`. Ao voltar, o agente envia `djobs_reconnect: {offline_secs}` enquanto não tiver um heartbeat bem sucedido, e o mesmo heartbeat traz o estado de todas as execuções; o PK reconcilia:
+- execução actual a correr → `running` (`jobreconcile`); já terminada → estado final com o resultado;
+- tarefa que voltou à fila e ainda não foi reatribuída (`last_run` = esta execução) → **retomada** em vez de se arrancar outra (`jobreadopt`);
+- tarefa cancelada, repetida ou reatribuída entretanto → `job_abort`;
+- execução `running` no PK que o agente não reporta → o agente perdeu-a → `interrupted`.
+
+Resumo no histórico do servidor (`jobreconcile`: reportadas, reencontradas, retomadas, paradas, perdidas).
+
+**Lançar, cancelar, retry, recuperação.** `job_create` (em fila), `job_cancel` (em fila/interrompida: já; atribuída/a correr: `job_cancel` ao agente, que envia SIGTERM e SIGKILL 60 s depois → `cancelled`), `job_retry` (falhada/cancelada/interrompida → nova execução do zero, qualquer servidor ou o indicado; a antiga é parada se reaparecer), `job_recover` (interrompida/falhada → fila fixada no mesmo servidor com `recover_of`; se a execução antiga ainda estiver viva é retomada, senão a nova recebe `ctx.resume = {run_id, workdir}` com a pasta — e os checkpoints — da anterior), `job_priority` (em fila). Retry automático: `max_attempts` (falhas). Recuperação automática (`auto_recover`): processo perdido, ou sem notícias há mais de 2 leases → volta à fila com `recover_of` (pode correr noutro servidor). Timeout imposto pelo agente (SIGTERM, SIGKILL 30 s depois → `failed`).
+
+**Agente.** `receive` recusa (`rejected`, o PK volta a pôr em fila) em manutenção, sem capacidade (`djobs_max` em `agent.json`, `PK_AIIMAGE_DJOBS_MAX`, por omissão o nº de GPUs, mín. 1), tipo não instalado ou sem GPUs livres com a VRAM pedida; reserva as GPUs escolhidas (`CUDA_VISIBLE_DEVICES`) e passa ao plugin `ctx.uuid`, `ctx.run_id`, `ctx.inputs`, `ctx.outputs`, `ctx.resume`. Relatórios: estado, progresso, `exit_code`, erro, fim do log (3 000 caracteres a correr, 60 000 no fim) e `result.json` (≤ 200 KB) no fim.
+
 ### 4.7 Execução independente
 Os trabalhos (comandos, treino, plugins) nunca são filhos do agente: `launch()` faz duplo fork + `setsid`; um processo monitor pequeno espera pelo comando e regista o estado final. O serviço usa `KillMode=process`: `systemctl restart/stop` só termina o supervisor (que termina o filho do agente); os trabalhos continuam. O filho do agente termina se o supervisor morrer (não fica órfão a duplicar heartbeats). Serviços de utilizador antigos são corrigidos no arranque (`check_unit`); os de sistema aparecem em Installations como "trabalhos param com o serviço" até serem reinstalados.
 
@@ -261,6 +293,8 @@ Para agentes com a feature `packages` (sem pausas nem manutenção): `"packages_
 
 Agentes 2.3 (feature `recipes`): o corpo traz `"installs": [{"id": 12, "mode": "apply", "status": "running|done|failed", "progress": {"pct", "msg"}, "started", "ended", "log": "<fim do log>", "result": {…}}]` (só operações ainda não confirmadas; `result` no fim: `ok`, `mode`, `params`, `requirements[]`, `deps[]`, `steps[{id,title,op,status: ok|done|planned|skipped|blocked,detail}]`, `verify[]`, `changed`, `would_change`, `recovered[]`, `notes[]`, `error`). A resposta pode trazer `"install_ack": [12]` e `"installs": [{"id", "mode", "recipe": "<texto assinado>", "signature", "deps": [{"recipe", "signature"}], "params": {}, "recover_of": null}]`.
 
+Agentes 2.4 (feature `jobs`): o corpo traz `"djobs": [{"uuid", "run_id", "status": "accepted|running|completed|failed|cancelled|interrupted|rejected", "local_id", "progress": {"pct", "msg"}, "exit_code", "error", "started", "ended", "log": "<fim>", "result": {…}}]`, `"djobs_cap": {"max": 2, "running": 1, "free_gpus": [1], "accepting": true}` e, depois de uma falha de ligação, `"djobs_reconnect": {"offline_secs": 420}`. A resposta pode trazer `"job_offers": [{"uuid", "run_id", "type": "pacote.plugin", "name", "params": {}, "priority", "requirements": {"gpus", "vram_mb", "mem_mb", "cpus", "tags"}, "timeout", "inputs": [{"kind", "ref", "name"}], "outputs": […], "recover_of": null, "attempt", "lease"}]`, `"job_cancel": [{"uuid", "run_id", "reason"}]`, `"job_abort": [{"run_id", "reason"}]` e `"job_ack": ["<run_id>"]`.
+
 ### Receita (texto assinado)
 `{"product": "pk-aiimage-recipe", "recipe": {"id", "version", "title", "description", "requires", "params", "depends", "privileged", "operations", "steps": [{"id", "op", "args", "title", "when", "only_if_changed"}], "verify": [{"check", "args", "title"}], "recover": {"undo", "auto", "notes"}}}`. `args` podem usar `{parâmetro}`.
 
@@ -313,6 +347,7 @@ Gerado por `ai_build_manifest()`. `requires` vem das constantes `REQUIRES_PYTHON
 | `~/.local/share/pk-aiimage/current` | symlink → `releases/<actual>` (caminho estável do worker) |
 | `~/.local/share/pk-aiimage/jobs/<id>.json` / `.log` / `.params.json` / `.result.json` | `{id, name, kind, cmd, cwd, status: starting|running|done|failed, pid, monitor_pid, started, ended, exit_code, worker, reserve{gpus,cpus,mem_mb,vram_mb}, forced, plugin?, package?, package_version?, package_dir?, progress?}` |
 | `~/.local/share/pk-aiimage/installs/<id>.json` / `.req.json` / `.journal.json` | pedido recebido (estado, `acked`), receita e parâmetros, diário do que foi alterado (fica para recuperação; os outros apagam-se 30 dias depois do ack) |
+| `~/.local/share/pk-aiimage/djobs/<run_id>.json` | execução de uma tarefa do Job Manager: `uuid`, `run_id`, `type`, `status` (`accepted/running/completed/failed/cancelled/interrupted/rejected`), `local_id` (o trabalho em `jobs/`), `gpus`, `cancel`, `acked` (apagado 7 dias depois do ack) |
 | `~/.local/share/pk-aiimage/data/envs/<nome>/` | ambientes Python criados pelas receitas (marcador `.pk-venv`) |
 | `~/.config/systemd/user/` ou `/etc/systemd/system/pk-aiimage-agent.service` | serviço (`Restart=always`, `RestartPreventExitStatus=3`, `KillMode=process`) |
 
@@ -333,6 +368,9 @@ Cartões com estado operacional (disponível / ocupado / manutenção / offline)
 
 ### 7.0b Installations
 Receitas publicadas (descrição, root/sem root, operações autorizadas, dependências; admin: publicar as novas do disco, retirar versões), matriz servidor × receita (última verificação/instalação: ✓ versão, ✗ falhou, desfeita; operação em curso com progresso; clicar abre o modal com passos, verificações, recuperação, requisitos e parâmetros e os botões Dry-run / Verificar / Pedir instalação), Operações (estado, progresso, erro, quem pediu/aprovou; "Rever e aprovar" mostra o plano do dry-run e exige marcar a confirmação; Ver mostra requisitos, passos, verificação, recuperação e o log, actualizado a cada 3 s enquanto corre; "Pedir recuperação" numa instalação que alterou algo) e a tabela do agente (versão, release, serviço, pacotes).
+
+### 7.0c Jobs
+Job Manager: botão **Nova tarefa** (tipo = plugins dos servidores com agente 2.4+, nome, parâmetros JSON, prioridade, servidor fixo ou qualquer compatível, timeout, tentativas, GPUs/VRAM/RAM/CPUs/etiquetas, entradas e resultados `tipo:referência`, recuperação automática; um UUID por formulário), filtros Activas / Terminadas / Todas, tabela (estado, progresso, servidor, tentativas, duração, cancelar/repetir) e detalhe (requisitos, referências, execuções com `run_id`, lease, resultado, log; Cancelar, Recuperar, Repetir noutro servidor, Duplicar, prioridade se em fila; actualiza a cada 3 s enquanto activa). Em baixo, recolhidos: os processos que cada agente reporta (inclui os lançados à mão com o worker).
 
 ### 7.0 Agent Updates
 Releases (versão, estado, **verificações** ✓ n/n com o detalhe de cada uma ao passar o rato, teste no canário, notas, acções Testar em…/Aprovar/Retirar), Pacotes (idem) e Servidores: **Instalada** (`release_version`, "sem assinatura" se veio do instalador), **Disponível** (alvo deste servidor; se não houver, a última aprovada com o motivo: suspenso, falhou, incompatível…), **Estado** (actualizado / a actualizar / a verificar / adiada (ocupado) / falhou / suspenso + pacotes), **Última actualização / erro** (`last_ok` / `last_error` de `ai_last_events`: último `healthy|installed|adopted|pkginstalled` e último `failed|rollback|pkgfailed|crash`, a vermelho se for mais recente que o sucesso), Histórico completo, Tentar de novo, Repetir pacotes, Suspender/Retomar.
@@ -380,14 +418,16 @@ Custo: leitura de 3–4 ficheiros pequenos de `/proc` + um JSON de ≤ ~7 KB (< 
 11. **UI**: erros do polling (ex.: sessão expirada) não aparecem; só a acção seguinte mostra o erro.
 
 12. **Installation Manager**: as receitas privilegiadas precisam de `sudo -n` com comandos (apt-get, install, rm, systemctl…) que, como root, equivalem a root; o PK limita *o que* o agente pede (operações fixas, argumentos validados, receitas assinadas e aprovadas por um admin), mas quem tiver o token do agente e a chave de assinatura do PK pode pedir essas operações. Os pacotes apt/pip vêm dos repositórios oficiais sem fixação de versões exactas (só mínimas): duas instalações em dias diferentes podem instalar versões diferentes. A recuperação não remove dependências trazidas pelo apt/pip nem dados (`/var/lib/docker`). Testado com ferramentas simuladas (sem root/GPU); não testado em Ubuntu/Debian reais nem com `download.pytorch.org` real.
+13. **Job Manager**: o lease (300 s) é o compromisso entre detectar cedo um servidor perdido e não marcar como interrompida uma tarefa durante uma falha curta; com `auto_recover`, uma tarefa sem notícias há mais de 2 leases pode correr noutro servidor enquanto a original continua no servidor isolado (a antiga é parada quando voltar, mas os dois correram ao mesmo tempo) — sem `auto_recover` isto só acontece com Repetir explícito. O PK não copia entradas/resultados (são referências para o plugin). Só tipos que sejam plugins de pacotes assinados. As capacidades vêm do agente (GPUs livres = não reservadas por trabalhos; processos alheios na GPU não contam). O caminho com MySQL (`ai_jobs_poll`, acções web) só foi verificado com `php -l` e casos escritos em `test_api_integration.py` que ainda não correram; a lógica de decisão (`ai_job_spec`, `ai_job_match`, `ai_job_decide`) está testada sem BD e o agente ponta a ponta com um PK simulado.
 
 ## 9. Testes
 
 | Teste | O que usa | Corre sem MySQL |
 |---|---|---|
-| `tests/aiimage/test_agent_e2e.py` | processos reais (com um `nvidia-smi` falso para o inventário de GPU; a NVML não é testada sem GPU): 1.0 → 2.1 e 2.0.0 → 2.1, actualizações/rollback, pacotes, plugin, reconstrução pelo supervisor estável; PK simulado com o contrato de §5; manifestos, módulos embebidos e assinaturas do PHP real (`sign_helper.php`) | sim (≈ 5 min) |
+| `tests/aiimage/test_agent_e2e.py` | processos reais (com um `nvidia-smi` falso para o inventário de GPU; a NVML não é testada sem GPU): 1.0 → 2.1 e 2.0.0 → 2.1, actualizações/rollback, pacotes, plugin, reconstrução pelo supervisor estável; PK simulado com o contrato de §5; manifestos, módulos embebidos e assinaturas do PHP real (`sign_helper.php`); Job Manager: ofertas idempotentes por `run_id`, GPU reservada, tarefa a continuar com o PK inacessível, `djobs_reconnect`, `ctx.resume`, cancelamento, abort, timeout, erro do plugin, tipo em falta, processo perdido, manutenção | sim (≈ 5 min) |
 | `tests/aiimage/test_api_integration.py` | `api/aiimage.php` real servido por `php -S` com uma BD de teste MySQL/MariaDB (releases, pacotes, normalização, permissões, canal 1.0) + agente real instalado pelo instalador da API, que recebe a release e um pacote | não — precisa de `PK_TEST_DB_*`, `pdo_mysql`, `sodium` |
 | `tests/aiimage/test_release_checks.php` | `ai_release_checks`/`ai_package_checks`/`ai_stored_problem`/`ai_compat_problem` com cópias dos ficheiros reais: aceita os actuais e recusa ficheiros em edição, cortados, com conflitos, sem placeholders, com erro de sintaxe/import/selftest, adulterados na BD | sim |
+| `tests/aiimage/test_jobs.php` | regras do Job Manager sem BD: validação do pedido (tipo, parâmetros, prioridade, timeout, requisitos, referências), correspondência servidor ↔ tarefa (permissão, fixação, manutenção, capacidade, GPUs/VRAM livres, RAM, CPUs, etiquetas) e a reconciliação (`ai_job_decide`: lease, retry automático, cancelamento, execuções substituídas, retoma depois de reconexão, relatórios repetidos) | sim |
 | `tests/aiimage/test_recipes.py` | as 7 receitas reais verificadas e assinadas pelo PHP real e executadas pelo motor real do agente (receive → trabalho → report → ack) com `sudo`, `apt-get`, `dpkg-query`, `systemctl`, `docker`, `nvidia-ctk`, `usermod`, `id` e `pip` simulados (`fixtures/fake_sys.py`) e ficheiros de sistema numa pasta temporária: dry-run sem alterações, idempotência, conflitos, sudo em falta, driver NVIDIA recusado, reinício do Docker com contentores, recuperação automática e a pedido, dependências, variante CUDA, argumentos com metacaracteres, operação `shell` recusada | sim (≈ 1 min) |
 | `tests/aiimage/test_pk_stats.php` | `ai_pk_stats()` com um `/proc` simulado (médias, rede, cache, reinício) e com o `/proc` real | sim |
 | `tests/aiimage/ui_harness.py` | `tabs/aiimage.php` + módulos com API simulada, servido em 127.0.0.1 para testar no browser | sim (manual) |

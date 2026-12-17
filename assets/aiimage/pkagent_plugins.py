@@ -8,6 +8,9 @@ O plugin "imgtools.image_stats" é uma função  fn(params: dict, ctx) -> dict  
 pkagent_tasks, num processo próprio, nunca dentro do agente:  python3 pkagent_plugins.py exec <job>
 O ctx dá: ctx.job_id, ctx.workdir (data/results/<job>/), ctx.data_dir, ctx.log(msg), ctx.progress(pct, msg),
 ctx.model_path(nome, versão=None). O resultado (dict JSON) fica em jobs/<job>.result.json.
+Tarefas do Job Manager (pkagent_djobs) dão também: ctx.uuid, ctx.run_id, ctx.inputs / ctx.outputs (referências
+[{"kind": "s3"|"path"|"model"|"dataset"|"job"|"url", "ref": "…"}]) e ctx.resume ({"run_id", "workdir"} da execução
+interrompida que se está a recuperar, ou None) — um plugin que guarde checkpoints em ctx.workdir pode continuar daí.
 """
 import json
 import os
@@ -48,27 +51,34 @@ def report():
             for k, v in sorted(discover().items())]
 
 
-def run(plugin_id, params=None, name=None, foreground=False, reserve=None, force=False):
-    """Lança o plugin como trabalho independente. Devolve o id do trabalho."""
+def run(plugin_id, params=None, name=None, foreground=False, reserve=None, force=False, jid=None, timeout=None, meta=None):
+    """Lança o plugin como trabalho independente. Devolve o id do trabalho.
+    meta: campos extra guardados no registo do trabalho (o Job Manager usa "uuid" e "djob")."""
     p = discover().get(plugin_id)
     if not p:
         raise KeyError("plugin %s não instalado (ver: pk_aiimage_worker.py plugins)" % plugin_id)
     if pkagent_tasks.maintenance().get("on") and not force:
         raise pkagent_tasks.Maintenance("Servidor em modo de manutenção no PK. Usa --force para arrancar na mesma.")
-    jid = pkagent_tasks.new_id()
+    jid = jid or pkagent_tasks.new_id()
     os.makedirs(boot.JOBS_DIR, mode=0o700, exist_ok=True)
     with open(pkagent_tasks.jpath(jid, "params.json"), "w") as f:
         json.dump(params or {}, f)
     me = os.path.join(os.path.dirname(os.path.abspath(__file__)), "pkagent_plugins.py")
     return pkagent_tasks.launch([sys.executable, me, "exec", jid], name=name or plugin_id, kind=p["kind"],
                                 cwd=pkagent_storage.area("results"), foreground=foreground, jid=jid, reserve=reserve, force=force,
-                                meta={"plugin": plugin_id, "package": p["package"], "package_version": p["version"],
-                                      "package_dir": p["dir"]})
+                                timeout=timeout, meta=dict(meta or {}, plugin=plugin_id, package=p["package"],
+                                                           package_version=p["version"], package_dir=p["dir"]))
 
 
 class Context:
-    def __init__(self, jid):
+    def __init__(self, jid, job=None):
         self.job_id = jid
+        dj = (job or {}).get("djob") or {}
+        self.uuid = dj.get("uuid")
+        self.run_id = dj.get("run_id")
+        self.inputs = dj.get("inputs") or []
+        self.outputs = dj.get("outputs") or []
+        self.resume = dj.get("resume")
         self.data_dir = boot.DATA_DIR
         self.workdir = os.path.join(pkagent_storage.area("results"), jid)
         os.makedirs(self.workdir, mode=0o700, exist_ok=True)
@@ -104,7 +114,7 @@ def _exec(jid):
     sys.path.insert(0, d)
     import importlib
     fn = getattr(importlib.import_module(spec["module"]), spec["function"])
-    ctx = Context(jid)
+    ctx = Context(jid, job)
     ctx.log("plugin %s (pacote %s %s)" % (job["plugin"], job.get("package"), job.get("package_version")))
     result = fn(params, ctx)
     with open(pkagent_tasks.jpath(jid, "result.json"), "w") as f:

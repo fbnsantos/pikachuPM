@@ -1,37 +1,275 @@
-// AI Image → Jobs: trabalhos de treino/inferência reportados pelos agentes (lançados com pk_aiimage_worker.py).
+// AI Image → Jobs: Job Manager distribuído. As tarefas ficam no PK (UUID, tipo, parâmetros, prioridade, requisitos,
+// timeout, entradas/resultados) e são entregues aos agentes no heartbeat que eles próprios iniciam. Cada atribuição
+// é uma execução (run_id) com lease; sem notícias durante o lease a tarefa fica "interrompida" mas continua a correr
+// no servidor e é reconciliada quando o agente voltar. O tipo é sempre um plugin de um pacote assinado (sem shell).
+// Em baixo: os processos locais de cada servidor (inclui os lançados à mão com pk_aiimage_worker.py).
 (function () {
   const A = window.AIIMG, esc = A.esc;
-  let el = null;
-  const ST = {running: ['primary', 'a correr'], done: ['success', 'terminado'], failed: ['danger', 'erro'], lost: ['warning', 'perdido'], starting: ['info', 'a arrancar']};
+  let el = null, timer = null, filter = 'active';
+  const ST = {queued: ['secondary', 'em fila'], assigned: ['info', 'atribuída'], running: ['primary', 'a correr'], completed: ['success', 'concluída'],
+              failed: ['danger', 'falhou'], cancelled: ['dark', 'cancelada'], interrupted: ['warning text-dark', 'interrompida']};
+  const RUNST = Object.assign({}, ST, {superseded: ['light text-dark border', 'substituída'], rejected: ['secondary', 'recusada'],
+              expired: ['secondary', 'não confirmada'], unreachable: ['warning text-dark', 'sem notícias']});
+  const LOCAL = {running: ['primary', 'a correr'], done: ['success', 'terminado'], failed: ['danger', 'erro'], lost: ['warning', 'perdido'], starting: ['info', 'a arrancar']};
+  const LIVE = ['queued', 'assigned', 'running'];
+  const FILTERS = {active: ['Activas', j => LIVE.includes(j.status) || j.status === 'interrupted'], done: ['Terminadas', j => ['completed', 'failed', 'cancelled'].includes(j.status)],
+                   all: ['Todas', () => true]};
+  const REF_KINDS = ['s3', 'path', 'model', 'dataset', 'job', 'url'];
+  const PRIOS = [9, 8, 7, 6, 5, 4, 3, 2, 1, 0];
+  const badge = (st, map = ST) => { const [c, t] = map[st] || ['secondary', st]; return `<span class="badge bg-${c}">${esc(t)}</span>`; };
+  const supports = s => (s.runtime?.features || []).includes('jobs');
+  const srvName = id => A.server(id)?.name || ('#' + id);
+  const uuid4 = () => {
+    if (crypto.randomUUID) return crypto.randomUUID();
+    const b = crypto.getRandomValues(new Uint8Array(16));
+    b[6] = (b[6] & 15) | 64; b[8] = (b[8] & 63) | 128;
+    const h = [...b].map(x => x.toString(16).padStart(2, '0')).join('');
+    return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`;
+  };
+  const refsTxt = refs => (refs || []).map(r => r.kind + ':' + r.ref).join('\n');
+  const when = dt => dt ? esc(String(dt).slice(5, 16)) : '';
+  const tm = dt => new Date(String(dt).replace(' ', 'T')).getTime();
+  const durOf = j => j.started_at ? A.dur(((j.ended_at ? tm(j.ended_at) : Date.now()) - tm(j.started_at)) / 1000) : '';
 
-  function render(container, data) {
-    el = container.appendChild(document.createElement('div'));
-    onData(data);
+  // tipos disponíveis = plugins dos servidores com agente 2.4+ (pacotes aprovados e assinados)
+  function types(d) {
+    const out = {};
+    for (const s of d.servers.filter(s => s.paired && supports(s)))
+      for (const p of s.runtime?.plugins || []) (out[p.id] = out[p.id] || Object.assign({servers: []}, p)).servers.push(s.name);
+    return Object.values(out).sort((a, b) => a.id.localeCompare(b.id));
   }
-  function onData(d) {
-    if (!el) return;
+  function reqTxt(r) {
+    r = r || {};
+    const p = [];
+    if (r.gpus) p.push(`${r.gpus} GPU${r.gpus > 1 ? 's' : ''}${r.vram_mb ? ` ≥${Math.round(r.vram_mb / 1024)} GB` : ''}`);
+    if (r.mem_mb) p.push(`${Math.round(r.mem_mb / 1024)} GB RAM`);
+    if (r.cpus) p.push(`${r.cpus} CPUs`);
+    if (r.tags?.length) p.push(r.tags.map(t => '#' + t).join(' '));
+    return p.join(' · ');
+  }
+  function where(j) {
+    if (j.server_id) return esc(srvName(j.server_id)) + (j.pin_server_id ? ' <i class="bi bi-pin-angle" title="fixada neste servidor"></i>' : '');
+    return j.pin_server_id ? `<span class="ai-meta"><i class="bi bi-pin-angle"></i> ${esc(srvName(j.pin_server_id))}</span>` : '<span class="ai-meta">qualquer compatível</span>';
+  }
+  function stateCell(j) {
+    let h = badge(j.status);
+    if (j.cancel_requested && LIVE.includes(j.status)) h += ' <span class="badge bg-light text-dark border">a cancelar</span>';
+    if (j.status === 'running' && j.progress?.pct != null) h += `<div class="ai-meta">${Math.round(j.progress.pct)}% ${esc(j.progress.msg || '')}</div>${A.bar(j.progress.pct)}`;
+    if (j.status === 'interrupted') h += `<div class="ai-meta" title="${esc(j.error || '')}">pode continuar no servidor</div>`;
+    else if (j.error && ['failed', 'queued'].includes(j.status)) h += `<div class="ai-meta text-truncate" style="max-width:220px" title="${esc(j.error)}">${esc(j.error)}</div>`;
+    return h;
+  }
+
+  function tableHtml(d) {
+    const all = d.jobs || [];
+    const rows = all.filter(FILTERS[filter][1]);
+    const n = k => all.filter(FILTERS[k][1]).length;
+    return `
+      <div class="d-flex align-items-center gap-2 flex-wrap mb-2">
+        <button class="btn btn-primary btn-sm" data-act="new"><i class="bi bi-plus-lg"></i> Nova tarefa</button>
+        <div class="btn-group btn-group-sm">${Object.entries(FILTERS).map(([k, [t]]) => `<button class="btn btn-outline-secondary${k === filter ? ' active' : ''}" data-filter="${k}">${t} <span class="badge bg-light text-dark">${n(k)}</span></button>`).join('')}</div>
+        <span class="ai-meta ms-auto">${['queued', 'running', 'interrupted'].map(s => `${all.filter(j => j.status === s).length} ${ST[s][1]}`).join(' · ')}</span>
+      </div>
+      ${rows.length ? `<div class="table-responsive"><table class="table table-sm align-middle">
+        <thead><tr><th>Tarefa</th><th>Prior.</th><th>Servidor</th><th>Estado</th><th>Tentativas</th><th>Criada</th><th>Duração</th><th></th></tr></thead><tbody>
+        ${rows.map(j => `<tr>
+          <td><a href="#" data-act="view" data-uuid="${esc(j.uuid)}"><b>${esc(j.name)}</b></a>
+            <div class="ai-meta"><code>${esc(j.type)}</code> · <code title="${esc(j.uuid)}">${esc(j.uuid.slice(0, 8))}</code>${reqTxt(j.requirements) ? ' · ' + esc(reqTxt(j.requirements)) : ''}</div></td>
+          <td>${j.priority}</td>
+          <td>${where(j)}</td>
+          <td>${stateCell(j)}</td>
+          <td class="small">${j.attempts}${j.max_attempts > 1 ? ` <span class="ai-meta">(máx. ${j.max_attempts})</span>` : ''}</td>
+          <td class="small">${when(j.created_at)}<div class="ai-meta">${esc(j.created_by)}</div></td>
+          <td class="small">${durOf(j)}</td>
+          <td class="text-nowrap">${j.can_manage && (LIVE.includes(j.status) || j.status === 'interrupted') && !j.cancel_requested ? `<button class="btn btn-sm btn-outline-danger" data-act="cancel" data-uuid="${esc(j.uuid)}" title="Cancelar"><i class="bi bi-x-lg"></i></button>` : ''}
+            ${j.can_manage && ['failed', 'cancelled'].includes(j.status) ? `<button class="btn btn-sm btn-outline-primary" data-act="retry" data-uuid="${esc(j.uuid)}" title="Repetir (nova execução)"><i class="bi bi-arrow-repeat"></i></button>` : ''}</td>
+        </tr>`).join('')}</tbody></table></div>`
+        : `<div class="ai-empty mb-3">${all.length ? 'Nenhuma tarefa neste filtro.' : 'Ainda não há tarefas. Usa <b>Nova tarefa</b> para lançar um plugin num servidor.'}</div>`}`;
+  }
+
+  function localHtml(d) {
     const jobs = d.servers.filter(s => s.paired).flatMap(s => (s.runtime?.jobs || []).map(j => Object.assign({server: s.name, online: s.online}, j)));
     jobs.sort((a, b) => (a.status === 'running' ? 0 : 1) - (b.status === 'running' ? 0 : 1) || (b.started || 0) - (a.started || 0));
     const worker = '~/.local/share/pk-aiimage/current/pk_aiimage_worker.py';
-    el.innerHTML = `
-      <h4><i class="bi bi-list-task"></i> Jobs</h4>
-      <div class="ai-meta mb-3">Trabalhos de treino e inferência nos servidores. Correm em processos próprios, separados do agente: actualizar o agente não os interrompe, e uma actualização normal espera que terminem.</div>
+    return `<details class="mt-4"${jobs.some(j => j.status === 'running' && !j.uuid) ? ' open' : ''}><summary class="fw-semibold">Processos nos servidores (${jobs.length})</summary>
+      <div class="ai-meta my-2">O que cada agente reporta: as execuções das tarefas acima e os trabalhos lançados à mão no servidor. Correm em processos próprios: actualizar ou reiniciar o agente não os interrompe.</div>
       ${jobs.length ? `<div class="table-responsive"><table class="table table-sm align-middle">
         <thead><tr><th>Trabalho</th><th>Servidor</th><th>Estado</th><th>Início</th><th>Duração</th><th>Código</th></tr></thead><tbody>
-        ${jobs.map(j => { const [c, t] = ST[j.status] || ['light', j.status]; return `<tr>
-          <td><span class="badge bg-light text-dark border">${esc(j.kind || 'other')}</span> ${esc(j.name)}<div class="ai-meta"><code>${esc(j.id)}</code>${j.plugin ? ` · plugin <code>${esc(j.plugin)}</code>` : ''}</div></td>
+        ${jobs.map(j => { const [c, t] = LOCAL[j.status] || ['light', j.status]; return `<tr>
+          <td><span class="badge bg-light text-dark border">${esc(j.kind || 'other')}</span> ${esc(j.name)}<div class="ai-meta"><code>${esc(j.id)}</code>${j.plugin ? ` · plugin <code>${esc(j.plugin)}</code>` : ''}
+            ${j.uuid ? ` · tarefa <a href="#" data-act="view" data-uuid="${esc(j.uuid)}"><code>${esc(j.uuid.slice(0, 8))}</code></a>` : ''}</div></td>
           <td>${esc(j.server)}${j.online ? '' : ' <span class="ai-meta">(offline)</span>'}</td>
           <td><span class="badge bg-${c}">${t}</span>${j.status === 'running' && j.progress?.pct != null ? `<div class="ai-meta">${j.progress.pct}% ${esc(j.progress.msg || '')}</div>${A.bar(j.progress.pct)}` : ''}</td>
           <td class="small">${j.started ? new Date(j.started * 1000).toLocaleString('pt-PT') : ''}</td>
           <td class="small">${j.started ? A.dur((j.ended || Date.now() / 1000) - j.started) : ''}</td>
-          <td class="small">${j.exit_code ?? ''}</td></tr>`; }).join('')}</tbody></table></div>`
-        : '<div class="ai-empty mb-3">Nenhum trabalho reportado pelos servidores.</div>'}
-      <div class="ai-stat mt-3"><div class="fw-semibold">Lançar um trabalho num servidor</div>
-        <div class="ai-meta">Ainda não se lançam trabalhos a partir do PK (ver <a href="#/training">Training</a>). No servidor, com o utilizador do agente:</div>
-        ${A.cmdBlock('Treino', `python3 ${worker} run --name treino-modelo --kind train --cwd ~/projecto -- python train.py`)}
-        ${A.cmdBlock('Plugin de um pacote (ex.: imgtools)', `python3 ${worker} plugins ; python3 ${worker} plugin imgtools.image_stats --params '{"path": "/dados/imagens"}'`)}
-        ${A.cmdBlock('Ver trabalhos / saída / resultado / parar', `python3 ${worker} list ; python3 ${worker} logs ID -f ; python3 ${worker} result ID ; python3 ${worker} stop ID`)}</div>`;
+          <td class="small">${j.exit_code ?? ''}</td></tr>`; }).join('')}</tbody></table></div>` : '<div class="ai-empty">Nenhum processo reportado.</div>'}
+      ${A.cmdBlock('Lançar à mão no servidor (fora do Job Manager)', `python3 ${worker} plugin imgtools.image_stats --params '{"path": "/dados/imagens"}'`)}
+      ${A.cmdBlock('Ver / saída / parar', `python3 ${worker} list ; python3 ${worker} logs ID -f ; python3 ${worker} stop ID`)}</details>`;
   }
 
-  A.register('jobs', {render, onData, destroy() { el = null; }});
+  // ── lançamento ──
+  function launch(preset) {
+    clearTimeout(timer);
+    const d = A.data, T = types(d), p = preset || {};
+    const srvs = d.servers.filter(s => s.paired && supports(s) && s.can_manage);
+    const r = p.requirements || {};
+    const num = (id, label, val, attrs = '') => `<div class="col-6 col-md-3"><label class="form-label small mb-0" for="${id}">${label}</label>
+      <input class="form-control form-control-sm" type="number" id="${id}" value="${val ?? ''}" ${attrs}></div>`;
+    const typeOpts = T.map(t => `<option value="${esc(t.id)}"${t.id === p.type ? ' selected' : ''}>${esc(t.id)} — ${esc(t.description || '')} (${t.servers.length} servidor${t.servers.length > 1 ? 'es' : ''})</option>`).join('');
+    const known = !p.type || T.some(t => t.id === p.type);
+    const body = A.modal(preset ? 'Nova tarefa (a partir de ' + (p.name || '') + ')' : 'Nova tarefa', `
+      ${T.length ? '' : '<div class="alert alert-warning small">Nenhum servidor com agente 2.4+ tem plugins instalados. Os tipos de tarefa são os plugins dos pacotes aprovados em <a href="#/updates">Agent Updates → Pacotes</a>.</div>'}
+      <div class="row g-2">
+        <div class="col-md-8"><label class="form-label small mb-0" for="jType">Tipo (plugin)</label>
+          <select class="form-select form-select-sm" id="jType">${typeOpts}${known ? '' : `<option value="${esc(p.type)}" selected>${esc(p.type)} (não instalado em nenhum servidor)</option>`}</select></div>
+        <div class="col-md-4"><label class="form-label small mb-0" for="jName">Nome</label><input class="form-control form-control-sm" id="jName" maxlength="80" value="${esc(p.name || '')}" placeholder="(o tipo)"></div>
+        <div class="col-12"><label class="form-label small mb-0" for="jParams">Parâmetros (objecto JSON passado ao plugin)</label>
+          <textarea class="form-control form-control-sm font-monospace" id="jParams" rows="4">${esc(JSON.stringify(p.params || {}, null, 1))}</textarea></div>
+        <div class="col-6 col-md-3"><label class="form-label small mb-0" for="jPrio">Prioridade</label><select class="form-select form-select-sm" id="jPrio">
+          ${PRIOS.map(n => `<option value="${n}"${n === (p.priority ?? 5) ? ' selected' : ''}>${n}${n === 9 ? ' (alta)' : n === 0 ? ' (baixa)' : ''}</option>`).join('')}</select></div>
+        <div class="col-6 col-md-5"><label class="form-label small mb-0" for="jSrv">Servidor</label><select class="form-select form-select-sm" id="jSrv">
+          <option value="">qualquer servidor compatível</option>${srvs.map(s => `<option value="${s.id}"${s.id === p.pin_server_id ? ' selected' : ''}>${esc(s.name)}${s.online ? '' : ' (offline)'}${s.maintenance ? ' (manutenção)' : ''}</option>`).join('')}</select></div>
+        ${num('jTimeout', 'Timeout (horas)', p.timeout ? +(p.timeout / 3600).toFixed(2) : 24, 'min="0.02" step="0.5"')}
+        <div class="col-6 col-md-1"><label class="form-label small mb-0" for="jAtt" title="tentativas em caso de falha">Tent.</label><input class="form-control form-control-sm" type="number" id="jAtt" min="1" max="10" value="${p.max_attempts || 1}"></div>
+        <div class="col-12 fw-semibold small mt-2">Requisitos de hardware</div>
+        ${num('jGpus', 'GPUs', r.gpus || 0, 'min="0" max="16"')}${num('jVram', 'VRAM por GPU (GB)', r.vram_mb ? Math.round(r.vram_mb / 1024) : '', 'min="0"')}
+        ${num('jMem', 'RAM (GB)', r.mem_mb ? Math.round(r.mem_mb / 1024) : '', 'min="0"')}${num('jCpus', 'CPUs', r.cpus || '', 'min="0"')}
+        <div class="col-12"><label class="form-label small mb-0" for="jTags">Etiquetas do servidor (todas obrigatórias)</label><input class="form-control form-control-sm" id="jTags" value="${esc((r.tags || []).join(', '))}" placeholder="gpu, laboratório"></div>
+        <div class="col-md-6"><label class="form-label small mb-0" for="jIn">Entradas (uma por linha: tipo:referência)</label>
+          <textarea class="form-control form-control-sm font-monospace" id="jIn" rows="3" placeholder="s3:bucket/dataset/&#10;path:/dados/imagens">${esc(refsTxt(p.inputs))}</textarea></div>
+        <div class="col-md-6"><label class="form-label small mb-0" for="jOut">Resultados (destinos)</label>
+          <textarea class="form-control form-control-sm font-monospace" id="jOut" rows="3" placeholder="s3:bucket/resultados/">${esc(refsTxt(p.outputs))}</textarea></div>
+        <div class="col-12 ai-meta">Tipos de referência: ${REF_KINDS.join(', ')}. São passadas ao plugin (ctx.inputs / ctx.outputs); o PK não copia ficheiros.</div>
+        <div class="col-12"><div class="form-check"><input class="form-check-input" type="checkbox" id="jAuto"${p.auto_recover ? ' checked' : ''}><label class="form-check-label small" for="jAuto">
+          Recuperação automática: se a execução se perder (reinício do servidor) ou o servidor ficar sem comunicação mais de ${Math.round((d.job_lease || 300) * 2 / 60)} min, volta à fila com <code>ctx.resume</code>
+          (pode correr noutro servidor; se a execução antiga voltar antes, é retomada em vez de duplicada).</label></div></div>
+      </div>
+      <div class="d-flex gap-2 align-items-center mt-3"><button class="btn btn-primary btn-sm" id="jGo"${T.length || p.type ? '' : ' disabled'}>Lançar</button><span class="small" id="jMsg"></span></div>`);
+    const uuid = uuid4();   // um UUID por formulário: clicar duas vezes (ou repetir o pedido) não cria duas tarefas
+    const v = id => body.querySelector('#' + id).value.trim();
+    body.querySelector('#jGo').onclick = async ev => {
+      const msg = body.querySelector('#jMsg'), gb = x => x === '' ? 0 : Math.round(parseFloat(x) * 1024);
+      let params;
+      try { params = v('jParams') ? JSON.parse(v('jParams')) : {}; } catch (e) { msg.innerHTML = '<span class="text-danger">Parâmetros: JSON inválido.</span>'; return; }
+      ev.target.disabled = true;
+      try {
+        const j = await A.api('job_create', {uuid, type: v('jType'), name: v('jName'), params, priority: +v('jPrio'), server_id: v('jSrv') ? +v('jSrv') : null,
+          timeout: Math.round(parseFloat(v('jTimeout') || '24') * 3600), max_attempts: +v('jAtt') || 1, auto_recover: body.querySelector('#jAuto').checked,
+          requirements: {gpus: +v('jGpus') || 0, vram_mb: gb(v('jVram')), mem_mb: gb(v('jMem')), cpus: +v('jCpus') || 0, tags: v('jTags')},
+          inputs: v('jIn'), outputs: v('jOut')});
+        await A.refresh();
+        if (j.warning) alert(j.warning);
+        view(j.uuid);
+      } catch (e) { msg.innerHTML = `<span class="text-danger">${esc(e.message)}</span>`; ev.target.disabled = false; }
+    };
+  }
+
+  // ── detalhe ──
+  function refsHtml(refs) {
+    return refs?.length ? refs.map(r => `<div><span class="badge bg-light text-dark border">${esc(r.kind)}</span> <code>${esc(r.ref)}</code>${r.name ? ' ' + esc(r.name) : ''}</div>`).join('') : '<span class="ai-meta">—</span>';
+  }
+  async function view(uuid) {
+    clearTimeout(timer);
+    let j;
+    try { j = (await A.api('job_get', null, {uuid})).job; } catch (e) { return alert(e.message); }
+    const live = LIVE.includes(j.status);
+    const srvs = A.data.servers.filter(s => s.paired && supports(s) && s.can_manage);
+    const kv = (k, v) => `<tr><th class="ai-meta fw-normal text-nowrap pe-3">${k}</th><td>${v}</td></tr>`;
+    const produced = Array.isArray(j.result?.outputs) ? j.result.outputs.filter(r => r && r.kind && r.ref) : [];
+    const body = A.modal(`${j.name} — ${ST[j.status]?.[1] || j.status}`, `
+      <div class="mb-2">${stateCell(j)}</div>
+      ${j.status === 'interrupted' ? `<div class="alert alert-warning small py-2">${esc(j.error || 'interrompida')}<br>
+        A execução pode continuar no servidor: se o agente voltar a reportá-la, a tarefa é reconciliada sozinha. <b>Recuperar</b> retoma-a no mesmo servidor
+        (ou arranca outra lá, com <code>ctx.resume</code> a apontar para os checkpoints desta); <b>Repetir</b> começa do zero e a execução antiga é parada quando reaparecer.</div>`
+        : j.error && j.status !== 'completed' ? `<div class="alert alert-${j.status === 'cancelled' ? 'secondary' : j.status === 'queued' ? 'warning' : 'danger'} small py-1">${esc(j.error)}</div>` : ''}
+      <div class="row">
+        <div class="col-md-7"><table class="table table-sm small mb-2"><tbody>
+          ${kv('UUID', `<code>${esc(j.uuid)}</code>`)}${kv('Tipo', `<code>${esc(j.type)}</code>`)}
+          ${kv('Prioridade', j.status === 'queued' && j.can_manage ? `<select class="form-select form-select-sm d-inline-block w-auto" id="jvPrio">${PRIOS.map(n => `<option${n === j.priority ? ' selected' : ''}>${n}</option>`).join('')}</select>` : j.priority)}
+          ${kv('Servidor', where(j))}${kv('Requisitos', esc(reqTxt(j.requirements)) || '<span class="ai-meta">nenhum</span>')}
+          ${kv('Timeout', A.dur(j.timeout))}${kv('Tentativas', `${j.attempts} atribuição(ões) · ${j.failures} falha(s) · máx. ${j.max_attempts}${j.auto_recover ? ' · recuperação automática' : ''}`)}
+          ${kv('Criada', `${esc(j.created_at)} por ${esc(j.created_by)}`)}
+          ${j.started_at ? kv('Execução', `${esc(j.started_at)}${j.ended_at ? ' → ' + esc(j.ended_at) : ''} · ${durOf(j)}`) : ''}
+          ${j.run_id ? kv('Execução actual', `<code>${esc(j.run_id)}</code>`) : ''}
+          ${j.status === 'running' && j.lease_expires ? kv('Lease', `até ${when(j.lease_expires)} · último relatório há ${esc(A.ago(j.last_report))}`) : ''}
+          ${j.recover_of ? kv('Recupera', `<code>${esc(j.recover_of.slice(0, 8))}</code>`) : ''}
+        </tbody></table></div>
+        <div class="col-md-5 small"><div class="fw-semibold">Parâmetros</div><pre class="small bg-light border p-1 mb-2" style="max-height:120px;overflow:auto">${esc(JSON.stringify(j.params, null, 1))}</pre>
+          <div class="fw-semibold">Entradas</div>${refsHtml(j.inputs)}<div class="fw-semibold mt-1">Resultados</div>${refsHtml(j.outputs)}
+          ${produced.length ? `<div class="fw-semibold mt-1">Produzidos pelo plugin</div>${refsHtml(produced)}` : ''}</div>
+      </div>
+      <div class="d-flex flex-wrap gap-2 mb-3">
+        ${j.can_manage && (live || j.status === 'interrupted') && !j.cancel_requested ? '<button class="btn btn-outline-danger btn-sm" data-a="cancel"><i class="bi bi-x-lg"></i> Cancelar</button>' : ''}
+        ${j.can_manage && ['interrupted', 'failed'].includes(j.status) && (j.server_id || j.runs.length) ? '<button class="btn btn-outline-warning btn-sm" data-a="recover"><i class="bi bi-bandaid"></i> Recuperar</button>' : ''}
+        ${j.can_manage && ['failed', 'cancelled', 'interrupted'].includes(j.status) ? `<div class="input-group input-group-sm w-auto"><button class="btn btn-outline-primary" data-a="retry"><i class="bi bi-arrow-repeat"></i> Repetir</button>
+          <select class="form-select form-select-sm" id="jvSrv"><option value="">qualquer servidor</option>${srvs.map(s => `<option value="${s.id}"${s.id === j.pin_server_id ? ' selected' : ''}>${esc(s.name)}</option>`).join('')}</select></div>` : ''}
+        <button class="btn btn-outline-secondary btn-sm" data-a="dup"><i class="bi bi-files"></i> Duplicar</button>
+        <span class="small" id="jvMsg"></span>
+      </div>
+      ${j.runs.length ? `<div class="fw-semibold small">Execuções</div><div class="table-responsive"><table class="table table-sm small">
+        <thead><tr><th>run_id</th><th>#</th><th>Servidor</th><th>Estado</th><th>Atribuída</th><th>Início → fim</th><th>Detalhe</th></tr></thead><tbody>
+        ${j.runs.map(r => `<tr${r.current ? ' class="table-active"' : ''}><td><code title="${esc(r.run_id)}">${esc(r.run_id.slice(0, 8))}</code>${r.current ? ' <span class="ai-meta">actual</span>' : ''}${r.recover_of ? ` <span class="ai-meta" title="recupera ${esc(r.recover_of)}">↺</span>` : ''}</td>
+          <td>${r.attempt}</td><td>${esc(srvName(r.server_id))}</td><td>${badge(r.status, RUNST)}</td><td>${when(r.assigned_at)}</td>
+          <td>${when(r.started_at)}${r.ended_at ? ' → ' + when(r.ended_at) : ''}</td><td class="ai-meta">${esc(r.detail || '')}${r.local_id ? ` <code>${esc(r.local_id)}</code>` : ''}</td></tr>`).join('')}</tbody></table></div>` : ''}
+      ${j.result ? `<div class="fw-semibold small">Resultado</div><pre class="small bg-light border p-2" style="max-height:200px;overflow:auto">${esc(JSON.stringify(j.result, null, 1))}</pre>` : ''}
+      <div class="fw-semibold small">Log${live ? ' <span class="ai-meta">(últimas linhas; completo no fim)</span>' : ''}</div>
+      <pre class="small bg-light border p-2" style="max-height:320px;overflow:auto;white-space:pre-wrap">${esc(j.log || (live ? '(ainda sem saída)' : '(sem log)'))}</pre>`);
+    const pre = body.querySelectorAll('pre');
+    pre[pre.length - 1].scrollTop = 1e9;
+    const pr = body.querySelector('#jvPrio');
+    if (pr) pr.onchange = async () => { try { await A.api('job_priority', {uuid: j.uuid, priority: +pr.value}); await A.refresh(); } catch (e) { alert(e.message); } };
+    body.onclick = async ev => {
+      const b = ev.target.closest('[data-a]');
+      if (!b) return;
+      const msg = body.querySelector('#jvMsg');
+      if (b.dataset.a === 'dup') return launch(j);
+      if (b.dataset.a === 'cancel' && !confirm('Cancelar esta tarefa?' + (j.status !== 'queued' ? ' O agente pára o processo no próximo heartbeat.' : ''))) return;
+      if (b.dataset.a === 'retry' && j.status === 'interrupted' && !confirm('Repetir do zero? Se a execução actual ainda estiver a correr no servidor, é parada quando o agente voltar a comunicar.')) return;
+      b.disabled = true;
+      try {
+        if (b.dataset.a === 'cancel') await A.api('job_cancel', {uuid: j.uuid});
+        if (b.dataset.a === 'retry') { const sv = body.querySelector('#jvSrv').value; await A.api('job_retry', {uuid: j.uuid, server_id: sv ? +sv : null}); }
+        if (b.dataset.a === 'recover') await A.api('job_recover', {uuid: j.uuid});
+        await A.refresh();
+        view(j.uuid);
+      } catch (e) { msg.innerHTML = `<span class="text-danger">${esc(e.message)}</span>`; b.disabled = false; }
+    };
+    const title = document.getElementById('aiModalTitle').textContent;
+    if (live) timer = setTimeout(() => { if (A.modalOpen() && document.getElementById('aiModalTitle').textContent === title) view(j.uuid); }, 3000);
+  }
+
+  function render(container, data, params) {
+    el = container.appendChild(document.createElement('div'));
+    el.addEventListener('click', async ev => {
+      const f = ev.target.closest('[data-filter]');
+      if (f) { filter = f.dataset.filter; return onData(A.data); }
+      const b = ev.target.closest('[data-act]');
+      if (!b) return;
+      ev.preventDefault();
+      const a = b.dataset.act, uuid = b.dataset.uuid;
+      if (a === 'new') return launch();
+      if (a === 'view') return view(uuid);
+      try {
+        if (a === 'cancel' && !confirm('Cancelar esta tarefa?')) return;
+        if (a === 'cancel') await A.api('job_cancel', {uuid});
+        if (a === 'retry') await A.api('job_retry', {uuid});
+        await A.refresh();
+      } catch (e) { alert(e.message); }
+    });
+    onData(data);
+    if (params?.job) view(params.job);
+  }
+  function onData(d) {
+    if (!el) return;
+    const old = d.servers.filter(s => s.paired && !supports(s)).length;
+    el.innerHTML = `
+      <h4><i class="bi bi-list-task"></i> Jobs</h4>
+      <div class="ai-meta mb-3">Job Manager distribuído: as tarefas ficam em fila no PK e cada agente vai buscá-las no seu heartbeat (a ligação parte sempre do servidor).
+        Cada atribuição tem um identificador de execução e um lease de ${Math.round((d.job_lease || 300) / 60)} min; uma falha de comunicação não pára a tarefa — fica
+        <i>interrompida</i> no PK e é reconciliada quando o agente voltar. Os tipos são plugins de pacotes assinados: não se executam comandos livres.
+        ${old ? `<br><span class="text-warning">${old} servidor(es) com agente anterior à 2.4 não recebem tarefas.</span>` : ''}</div>
+      ${tableHtml(d)}${localHtml(d)}`;
+  }
+
+  A.register('jobs', {render, onData, destroy() { el = null; clearTimeout(timer); }});
 })();

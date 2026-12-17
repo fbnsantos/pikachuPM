@@ -10,7 +10,7 @@ Arquitectura e contratos: [AIIMAGE_ARCHITECTURE.md](AIIMAGE_ARCHITECTURE.md). Es
 - [x] **Overview** — servidores (online/offline/por emparelhar), GPUs (uso, VRAM), trabalhos, estado dos agentes, CPU 1/5/15 min e memória do servidor do PK
 - [x] **Servers** — emparelhamento (instalador de uso único), monitorização (CPU, load, memória, disco, GPUs NVIDIA, ocupação), editar, re-emparelhar, revogar, remover
 - [x] **Installations** — Installation Manager (receitas, estado por servidor, dry-run, pedidos, aprovação, progresso, logs, recuperação) + versão do agente, release, serviço e pacotes por servidor
-- [x] **Jobs** — trabalhos do worker reportados pelos servidores (em curso e recentes)
+- [x] **Jobs** — Job Manager distribuído: lançar, prioridade, requisitos, cancelar, repetir, recuperar, execuções, progresso, logs, resultados; processos reportados pelos servidores
 - [x] **Agent Updates** — releases assinadas, teste num servidor, aprovação (normal/urgente), retirar, pausa global e por servidor, "Tentar de novo", histórico por servidor
 - [x] Placeholders "Em desenvolvimento" para os outros módulos
 
@@ -29,6 +29,7 @@ Arquitectura e contratos: [AIIMAGE_ARCHITECTURE.md](AIIMAGE_ARCHITECTURE.md). Es
 - [x] Heartbeat delta (partes lentas e inventário só quando mudam)
 - [x] Servers: capacidades, disponibilidade, estado; descrição, tags, filtro, modo de manutenção
 - [x] **Installation Manager** (2.3): receitas versionadas e assinadas (requisitos, parâmetros, dependências, operações autorizadas, verificações, recuperação) para Docker Engine, NVIDIA Container Toolkit, ambiente virtual Python, PyTorch com CUDA, OpenCV, Transformers e MinIO SDK; dry-run, progresso, logs, aprovação de um admin, verificação após instalação, idempotentes; sem shell nem drivers NVIDIA/kernel
+- [x] **Job Manager distribuído** (2.4): tarefas com UUID, tipo (plugin assinado), parâmetros, prioridade, requisitos de hardware, servidor, timeout, referências de entradas/resultados; estados queued/assigned/running/completed/failed/cancelled/interrupted; entregues no heartbeat iniciado pelo agente; execuções com `run_id`, leases, ofertas e relatórios idempotentes; a tarefa continua sem PK e é reconciliada ao reconectar; retry (manual e automático) e recuperação (`ctx.resume`)
 - [x] Actualização adiada durante treino/inferência; modo urgente sem terminar processos
 - [x] Supervisor / agente de comunicação / worker separados
 - [x] **Agente modular (2.1)**: bootstrap pequeno (emparelhamento, supervisor, rollback) + módulos `pkagent_comm`, `updates`, `monitor`, `install`, `tasks`, `storage`, `models`, `packages`, `plugins`; instalador continua a ser um só ficheiro (módulos embebidos); compatível com agentes 1.0 e 2.0 instalados
@@ -57,7 +58,7 @@ Arquitectura e contratos: [AIIMAGE_ARCHITECTURE.md](AIIMAGE_ARCHITECTURE.md). Es
 | Settings | preferências da aplicação | — |
 
 ### Próximos passos técnicos
-1. **Lançar trabalhos e plugins a partir do PK** (base de Training/Pipelines): fila no PK entregue no heartbeat → `pkagent_plugins.run()` / `pkagent_tasks.launch()` (já existem e já correm à parte); escolher o servidor pelo inventário e pelos recursos livres/reservados, respeitando a manutenção; saída e resultados por blocos para o PK.
+1. **Job Manager**: copiar entradas/resultados de e para o Storage S3 do PK (hoje são só referências), log completo por blocos (hoje: o fim), dependências entre tarefas (`job:` como entrada → esperar), quotas por utilizador, VRAM livre real (processos alheios) na escolha das GPUs; base para Training e Pipelines.
 2. **Installation Manager**: fixar versões exactas por receita (lockfile), receitas para outros sistemas (RHEL/dnf), escolher a receita a partir do inventário (sugerir o que falta), aplicar a vários servidores de uma vez.
 3. **Pacotes**: teste num servidor (canário) antes de aprovar, como nas releases; dependências entre pacotes; mostrar o resultado dos plugins no PK.
 4. **Modelos**: sincronizar o registo local com o Storage (S3) do PK.
@@ -71,6 +72,7 @@ Arquitectura e contratos: [AIIMAGE_ARCHITECTURE.md](AIIMAGE_ARCHITECTURE.md). Es
 
 Nada disto foi testado fora de WSL com PK simulado:
 
+- [ ] Job Manager com MySQL real: os casos de `test_api_integration.py` (atribuição concorrente com dois servidores, leases, reconciliação, retry, recuperação automática) e um agente real com uma falha de rede de minutos (cabo/firewall) e com reinício do servidor a meio de uma tarefa.
 - [ ] `tests/aiimage/test_api_integration.py` contra uma BD MySQL/MariaDB de teste. Ainda não correu: esta máquina não tem MySQL nem `pdo_mysql`. Valida a API real, a migração do esquema, as permissões, a normalização, o canal 1.0 e um agente real instalado pelo instalador.
 - [ ] A API em produção: versão do MySQL/MariaDB (ENUM, `INSERT IGNORE`, `REPLACE`), extensão **sodium** no PHP, permissão de escrita em `files/aiimage/`, cópia de segurança da chave.
 - [ ] Apache/nginx + PHP-FPM a passar `Authorization` ou `X-PK-Agent-Token`, HTTPS com certificado real e `X-Forwarded-Proto` atrás de proxy (o URL do instalador vem de `HTTP_HOST` + `SCRIPT_NAME`).

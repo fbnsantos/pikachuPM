@@ -60,7 +60,7 @@ open(os.path.join(W, "api", "_test_login.php"), "w").write("<?php session_start(
 open(os.path.join(W, "setup.php"), "w").write("""<?php
 require __DIR__ . '/config.php';
 $pdo = new PDO("mysql:host=$db_host;dbname=$db_name;charset=utf8mb4", $db_user, $db_pass, [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION]);
-foreach (['aiimg_servers','aiimg_releases','aiimg_release_files','aiimg_history','aiimg_settings','aiimg_packages','aiimg_package_files','aiimg_recipes','aiimg_installs','admin_users','user_tokens'] as $t) $pdo->exec("DROP TABLE IF EXISTS $t");
+foreach (['aiimg_servers','aiimg_releases','aiimg_release_files','aiimg_history','aiimg_settings','aiimg_packages','aiimg_package_files','aiimg_recipes','aiimg_installs','aiimg_jobs','aiimg_job_runs','admin_users','user_tokens'] as $t) $pdo->exec("DROP TABLE IF EXISTS $t");
 $pdo->exec("CREATE TABLE admin_users (id INT AUTO_INCREMENT PRIMARY KEY, user_id INT NOT NULL)");
 $pdo->exec("INSERT INTO admin_users (user_id) VALUES (1)");
 $pdo->exec("CREATE TABLE user_tokens (user_id INT PRIMARY KEY, username VARCHAR(50))");
@@ -68,6 +68,12 @@ $pdo->exec("INSERT INTO user_tokens VALUES (1,'admin'),(2,'ana')");
 echo "ok";
 """)
 ok(subprocess.check_output(["php", os.path.join(W, "setup.php")]).decode() == "ok", "BD de teste preparada")
+open(os.path.join(W, "sql.php"), "w").write("""<?php
+require __DIR__ . '/config.php';
+$pdo = new PDO("mysql:host=$db_host;dbname=$db_name;charset=utf8mb4", $db_user, $db_pass, [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION]);
+echo $pdo->exec($argv[1]);
+""")
+sql = lambda q: subprocess.check_output(["php", os.path.join(W, "sql.php"), q]).decode()
 
 sock = socket.socket()
 sock.bind(("127.0.0.1", 0))
@@ -429,6 +435,88 @@ try:
     ok(call(admin, "install_cancel", {"id": j["id"]})[0] == 409, "já enviada: não se cancela")
     h = [e["type"] for e in call(admin, "history", params={"id": s1["id"]})[1]["history"]]
     ok("instreq" in h and "instok" in h and "install" in h and "installfail" in h, "Installation Manager no histórico")
+
+    # Job Manager distribuído
+    PLG = [{"id": "imgtools.image_stats", "version": "1.0.0", "kind": "infer", "description": "x"}]
+    beatJ = dict(beatR, features=beatR["features"] + ["jobs"], plugins=PLG, djobs=[], djobs_cap={"max": 1, "running": 0, "free_gpus": [0], "accepting": True})
+    beatJ.pop("digests", None)
+    jp = lambda **k: ag(TOK, "agent_poll", dict(beatJ, **k))[1]
+    jg = lambda u: call(admin, "job_get", params={"uuid": u})[1]["job"]
+    U1, U2, U3 = (str(__import__("uuid").uuid4()) for _ in range(3))
+    ok(call(admin, "job_create", {"type": "rm -rf /"})[0] == 422, "tipo que não é plugin → 422")
+    ok(call(ana, "job_create", {"type": "imgtools.image_stats", "server_id": s1["id"]})[0] == 403, "não-dono não fixa tarefas no servidor de outro")
+    c, j, _ = call(admin, "job_create", {"uuid": U1, "type": "imgtools.image_stats", "name": "<b>stats</b>", "params": {"path": "/d"}, "priority": 3,
+                                          "inputs": "path:/d", "outputs": "s3:res/x", "timeout": 600, "max_attempts": 2})
+    ok(c == 200 and j["uuid"] == U1, "lançar tarefa (UUID do cliente)")
+    c, j2, _ = call(admin, "job_create", {"uuid": U1, "type": "imgtools.image_stats"})
+    ok(c == 200 and j2.get("existing") and j2["id"] == j["id"], "repetir o pedido com o mesmo UUID → a mesma tarefa (idempotente)")
+    ok(call(ana, "job_create", {"uuid": U1, "type": "imgtools.image_stats"})[0] == 409, "UUID de outro utilizador → 409")
+    call(admin, "job_create", {"uuid": U2, "type": "imgtools.image_stats", "priority": 9, "requirements": {"gpus": 2}})
+    c, j3, _ = call(ana, "job_create", {"uuid": U3, "type": "imgtools.image_stats", "priority": 9})
+    ok(c == 200, "outro utilizador lança uma tarefa sem servidor fixo")
+    r = jp()
+    offs = r.get("job_offers") or []
+    ok([o["uuid"] for o in offs] == [U1] and len(offs[0]["run_id"]) == 32 and offs[0]["params"] == {"path": "/d"} and offs[0]["inputs"][0]["ref"] == "/d",
+       "atribuição: a de prioridade 9 com 2 GPUs não cabe, a da ana não corre no servidor do admin → só U1")
+    R1 = offs[0]["run_id"] if offs else ""
+    J = jg(U1)
+    ok(J["status"] == "assigned" and J["run_id"] == R1 and J["server_id"] == s1["id"] and "<" not in J["name"], "tarefa atribuída (nome sem HTML)")
+    r = jp()
+    ok([(o["uuid"], o["run_id"]) for o in r.get("job_offers") or []] == [(U1, R1)], "sem confirmação do agente → reenvia a mesma execução (mesmo run_id)")
+    rp = lambda st, rid=R1, u=U1, **k: dict({"uuid": u, "run_id": rid, "status": st, "local_id": "dj-x"}, **k)
+    r = jp(djobs=[rp("running", progress={"pct": 30, "msg": "<i>a"}, log="linha 1")], djobs_cap={"max": 1, "running": 1, "free_gpus": [0], "accepting": False})
+    J = jg(U1)
+    ok(J["status"] == "running" and J["progress"] == {"pct": 30, "msg": "ia"} and J["log"] == "linha 1" and J["lease_expires"] and not r.get("job_offers"),
+       "relatório running → lease renovado, progresso normalizado, sem novas ofertas (sem capacidade)")
+    sql("UPDATE aiimg_jobs SET lease_expires = NOW() - INTERVAL 1 SECOND WHERE uuid='%s'" % U1)
+    ok(jg(U1)["status"] == "interrupted", "lease expirado (servidor sem comunicação) → interrupted")
+    r = jp(djobs=[rp("running", progress={"pct": 60, "msg": ""})], djobs_reconnect={"offline_secs": 400}, djobs_cap={"max": 1, "running": 1, "free_gpus": [0], "accepting": False})
+    ok(jg(U1)["status"] == "running", "agente volta e reporta a mesma execução → reconciliada (running)")
+    h = call(admin, "history", params={"id": s1["id"]})[1]["history"]
+    ok(any(e["type"] == "jobinterrupt" for e in h) and any(e["type"] == "jobreconcile" for e in h), "interrupção e reconciliação no histórico")
+    ok(call(admin, "job_cancel", {"uuid": U1})[0] == 200 and jg(U1)["cancel_requested"], "cancelar a correr → pedido ao agente")
+    r = jp(djobs=[rp("running")])
+    ok((r.get("job_cancel") or [{}])[0].get("run_id") == R1, "job_cancel enviado no heartbeat")
+    r = jp(djobs=[rp("cancelled", error="cancelada no PK", log="fim")])
+    ok(r.get("job_ack") == [R1] and jg(U1)["status"] == "cancelled", "relatório cancelled → ack e estado final")
+    ok(jp(djobs=[rp("cancelled")]).get("job_ack") == [R1], "relatório final repetido → só ack")
+    ok(call(admin, "job_cancel", {"uuid": U1})[0] == 409, "já terminada: não se cancela")
+    ok(call(admin, "job_retry", {"uuid": U1})[0] == 200 and jg(U1)["status"] == "queued", "retry → em fila")
+    r = jp()
+    R2 = ((r.get("job_offers") or [{}])[0]).get("run_id")
+    ok(R2 and R2 != R1 and jg(U1)["attempts"] == 2, "nova execução com outro run_id")
+    r = jp(djobs=[rp("running"), rp("running", rid=R2)])
+    ok([a["run_id"] for a in r.get("job_abort") or []] == [R1] and jg(U1)["run_id"] == R2, "execução antiga que reaparece → job_abort (não duplica)")
+    r = jp(djobs=[rp("failed", rid=R2, error="código 1")])
+    J = jg(U1)
+    ok(J["status"] == "queued" and J["failures"] == 1, "falhou com tentativas restantes → retry automático")
+    r = jp()
+    R3 = ((r.get("job_offers") or [{}])[0]).get("run_id")
+    jp(djobs=[rp("running", rid=R3)])
+    jp(djobs=[rp("completed", rid=R3, result={"images": 5, "x": "<script>"}, log="ok")])
+    J = jg(U1)
+    ok(J["status"] == "completed" and J["result"]["images"] == 5 and "<script>" not in json.dumps(J["result"]) and len(J["runs"]) == 3,
+       "concluída: resultado normalizado e 3 execuções no histórico da tarefa")
+    U4 = str(__import__("uuid").uuid4())
+    call(admin, "job_create", {"uuid": U4, "type": "imgtools.image_stats", "auto_recover": True})
+    R4 = ((jp().get("job_offers") or [{}])[0]).get("run_id")
+    jp(djobs=[rp("running", rid=R4, u=U4)])
+    sql("UPDATE aiimg_jobs SET lease_expires = NOW() - INTERVAL 700 SECOND WHERE uuid='%s'" % U4)
+    call(admin, "list")
+    call(admin, "list")
+    J = jg(U4)
+    ok(J["status"] == "queued" and J["last_run"] == R4 and J["recover_of"] == R4, "recuperação automática: sem notícias há mais de 2 leases → em fila")
+    r = jp(djobs=[rp("running", rid=R4, u=U4)])
+    ok(jg(U4)["status"] == "running" and jg(U4)["run_id"] == R4 and not r.get("job_offers"), "execução antiga volta antes da reatribuição → retomada, sem duplicar")
+    jp(djobs=[rp("interrupted", rid=R4, u=U4, error="o processo terminou sem registar o fim")])
+    J = jg(U4)
+    ok(J["status"] == "queued" and J["recover_of"] == R4, "processo perdido + recuperação automática → em fila com recover_of")
+    o = (jp().get("job_offers") or [{}])[0]
+    ok(o.get("recover_of") == R4, "nova execução leva recover_of (ctx.resume no agente)")
+    ok(call(ana, "job_cancel", {"uuid": U4})[0] == 403, "outro utilizador não cancela")
+    ok(call(admin, "job_priority", {"uuid": U3, "priority": 1})[0] == 200, "mudar a prioridade de uma tarefa em fila")
+    L = call(admin, "list")[1]
+    ok({j["uuid"] for j in L["jobs"]} >= {U1, U2, U3, U4} and L["job_lease"] == 300, "list: tarefas e lease")
 
     call(admin, "revoke", {"id": s1["id"]})
     ok(ag(TOK, "agent_poll", beat)[0] == 401, "token revogado → 401")

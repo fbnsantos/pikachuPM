@@ -14,6 +14,7 @@ retirar), plugin como trabalho independente, reconstrução da release a partir 
 Fase B (agente 2.0.0 instalado): actualização 2.0.0 → 2.1 modular pelo mecanismo da 2.0.
 """
 import base64, hashlib, http.server, json, os, shutil, signal, struct, subprocess, sys, tempfile, threading, time
+import uuid as uuidlib
 
 sys.dont_write_bytecode = True   # não deixar __pycache__ em assets/
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -64,6 +65,39 @@ def mkrel(ver, patch=None):
     return j
 
 
+DJTEST = {"package.json": json.dumps({"name": "djtest", "version": "1.0.0", "description": "Plugins de teste do Job Manager",
+                                       "requires": {"python": "3.6", "agent": "2.4.0", "min_free_mb": 1},
+                                       "plugins": {"slow": {"module": "djtest", "function": "slow", "kind": "train", "description": "espera"},
+                                                   "fail": {"module": "djtest", "function": "fail", "kind": "infer", "description": "falha"}}}),
+          "djtest.py": """import os, time
+
+
+def slow(params, ctx):
+    n = float(params.get("secs", 5))
+    t0 = time.time()
+    while time.time() - t0 < n:
+        ctx.progress(100.0 * (time.time() - t0) / n, "a trabalhar")
+        open(os.path.join(ctx.workdir, "checkpoint.txt"), "w").write(str(time.time()))
+        time.sleep(0.5)
+    return {"ok": True, "uuid": ctx.uuid, "run_id": ctx.run_id, "inputs": ctx.inputs, "outputs": ctx.outputs,
+            "resume": ctx.resume, "cuda": os.environ.get("CUDA_VISIBLE_DEVICES"), "workdir": ctx.workdir}
+
+
+def fail(params, ctx):
+    raise RuntimeError("falha de teste")
+"""}
+
+
+def mkdj():
+    d = os.path.join(T, "pkgsrc-djtest")
+    os.makedirs(os.path.join(d, "packages", "djtest"))
+    for n, c in DJTEST.items():
+        open(os.path.join(d, "packages", "djtest", n), "w").write(c + ("" if c.endswith("\n") else "\n"))
+    j = helper("package", d, "djtest")
+    j["files"] = {n: base64.b64decode(c) for n, c in j["files"].items()}
+    return j
+
+
 def mkpkg(version=None, tamper=False):
     d = os.path.join(T, "pkgsrc-%s-%s" % (version, tamper))
     shutil.copytree(os.path.join(ASSETS, "packages"), os.path.join(d, "packages"))
@@ -101,7 +135,8 @@ def reset():
     S.clear()
     S.update(target=None, failed=None, history=[], proto=None, release_sha=None, clear=None, rel={}, body={},
              pkgs={}, clear_pkg=False, slow={}, dig={}, raw=[], maint=None, refresh=False,
-             inst_offer=[], inst_rep={}, inst_seen=[])
+             inst_offer=[], inst_rep={}, inst_seen=[],
+             dj_rep={}, dj_seen=[], dj_bodies=[], job_offers=[], job_cancel=[], job_abort=[], down=False)
 
 
 def fill(t):
@@ -124,6 +159,8 @@ class H(http.server.BaseHTTPRequestHandler):
         b = json.loads(self.rfile.read(int(self.headers["Content-Length"])) or b"{}")
         if self.headers.get("Authorization") != "Bearer pka_x":
             return self.send(401, {"error": "revogado"})
+        if S["down"] and act == "agent_poll":   # PK inacessível (falha de rede / manutenção do PK)
+            return self.send(503, {"error": "indisponível"})
         t = S["target"]
         if act == "agent_release_file":
             if t and b.get("version") == t["version"] and b.get("name") in t["files"]:
@@ -179,6 +216,17 @@ class H(http.server.BaseHTTPRequestHandler):
                 res["install_ack"] = fin
             if S["inst_offer"]:
                 res["installs"], S["inst_offer"] = S["inst_offer"], []
+        if "jobs" in feats and not b.get("status_only"):   # Job Manager: relatórios → ack dos finais; ofertas/paragens pendentes
+            S["dj_bodies"].append({k: b.get(k) for k in ("djobs", "djobs_cap", "djobs_reconnect")})
+            for r in b.get("djobs") or []:
+                S["dj_rep"][r["run_id"]] = r
+                S["dj_seen"].append(r["run_id"])
+            fin = [r["run_id"] for r in b.get("djobs") or [] if r["status"] not in ("accepted", "running")]
+            if fin:
+                res["job_ack"] = fin
+            for k in ("job_offers", "job_cancel", "job_abort"):
+                if S[k]:
+                    res[k], S[k] = S[k], []
         if S["clear"]:
             res["clear_failed"], S["clear"] = S["clear"], None
         if t and t["version"] != S["failed"]:
@@ -382,8 +430,7 @@ try:
     rec = json.loads(php(HERE + "/sign_helper.php", API, "recipe", ASSETS + "/", os.path.join(ASSETS, "recipes", "python-venv.json")))
     ok(not rec["failed"], "receita python-venv assinada pelo PK")
     ok("recipes" in S["body"].get("features", []), "agente anuncia a feature recipes")
-    S["inst_offer"] = [{"id": 901, "mode": "dry_run", "recipe": rec["manifest"], "signature": rec["signature"], "deps": [], "params": {"venv": "e2e"}},
-                       {"id": 902, "mode": "dry_run", "recipe": rec["manifest"] + " ", "signature": rec["signature"], "deps": [], "params": {}}]
+    S["inst_offer"] = [{"id": 901, "mode": "dry_run", "recipe": rec["manifest"], "signature": rec["signature"], "deps": [], "params": {"venv": "e2e"}}]
     E.wait(lambda: (S["inst_rep"].get(901) or {}).get("status") in ("done", "failed"), 60, "dry-run pedido pelo PK corre e é reportado")
     r9 = S["inst_rep"].get(901) or {}
     res9 = r9.get("result") or {}
@@ -392,6 +439,7 @@ try:
     ok(not os.path.exists(os.path.join(E.inst, "data", "envs", "e2e")), "dry-run pelo heartbeat não criou o ambiente")
     ok(any(json.load(open(os.path.join(E.inst, "jobs", f))).get("install_id") == 901 and json.load(open(os.path.join(E.inst, "jobs", f))).get("kind") == "install"
            for f in os.listdir(os.path.join(E.inst, "jobs")) if f.endswith(".json") and f.count(".") == 1), "corre como trabalho do tipo install")
+    S["inst_offer"] = [{"id": 902, "mode": "dry_run", "recipe": rec["manifest"] + " ", "signature": rec["signature"], "deps": [], "params": {}}]
     E.wait(lambda: (S["inst_rep"].get(902) or {}).get("status") == "failed", 30, "pedido com manifesto alterado → recusado e reportado")
     ok("assinatura" in json.dumps(S["inst_rep"][902].get("result")), "motivo: assinatura")
     n = len(S["inst_seen"])
@@ -427,6 +475,93 @@ try:
     ok(job.get("status") == "done" and job.get("kind") == "infer" and (job.get("progress") or {}).get("pct") == 100
        and job.get("package_version") == "1.0.0", "registo do trabalho: done, progresso 100%, versão do pacote")
     ok(job.get("monitor_pid") not in (None, E.proc.pid), "o trabalho não é filho do agente")
+
+    # ── Job Manager distribuído (contrato do agent_poll: djobs / djobs_cap / job_offers / job_cancel / job_abort / job_ack) ──
+    ok("jobs" in S["body"].get("features", []), "agente anuncia a feature jobs")
+    cap = (S["dj_bodies"][-1] if S["dj_bodies"] else {}).get("djobs_cap") or {}
+    ok(cap.get("max") == 1 and cap.get("accepting") is True and cap.get("free_gpus") == [0], "capacidade reportada: %s" % cap)
+    S["pkgs"] = {"imgtools": S["pkgs"]["imgtools"], "djtest": mkdj()}
+    E.wait(lambda: {"djtest.slow", "djtest.fail"} <= {p["id"] for p in S["body"].get("plugins", [])}, 40, "pacote de teste djtest instalado")
+    rid = lambda: os.urandom(16).hex()
+    djrep = lambda r: S["dj_rep"].get(r) or {}
+
+    def offer(typ, params, **kw):
+        o = dict({"uuid": str(uuidlib.uuid4()), "run_id": rid(), "type": typ, "name": "e2e " + typ, "params": params,
+                  "requirements": {}, "timeout": 600, "inputs": [], "outputs": [], "attempt": 1, "lease": 300}, **kw)
+        S["job_offers"] = [o]
+        return o
+    local = lambda u: [n for n in os.listdir(os.path.join(E.inst, "jobs")) if n.endswith(".json") and n.count(".") == 1
+                       and json.load(open(os.path.join(E.inst, "jobs", n))).get("uuid") == u]
+
+    o1 = offer("imgtools.image_stats", {"path": imgs}, inputs=[{"kind": "path", "ref": imgs}], outputs=[{"kind": "s3", "ref": "res/x"}])
+    E.wait(lambda: djrep(o1["run_id"]).get("status") == "completed", 40, "tarefa atribuída pelo PK corre e é reportada completed")
+    ok((djrep(o1["run_id"]).get("result") or {}).get("images") == 5 and djrep(o1["run_id"]).get("uuid") == o1["uuid"], "resultado e UUID no relatório")
+    n = len(S["dj_seen"])
+    S["job_offers"] = [o1]   # oferta repetida (resposta perdida): mesmo run_id → não arranca outro processo
+    time.sleep(22)
+    ok(len(local(o1["uuid"])) == 1, "oferta repetida com o mesmo run_id não duplica a execução")
+    ok(o1["run_id"] not in S["dj_seen"][n:], "depois do job_ack a execução deixa de ser reportada")
+
+    o2 = offer("djtest.slow", {"secs": 30}, requirements={"gpus": 1}, inputs=[{"kind": "s3", "ref": "dados/a"}])
+    E.wait(lambda: djrep(o2["run_id"]).get("status") == "running" and (djrep(o2["run_id"]).get("progress") or {}).get("pct"), 30, "tarefa longa a correr com progresso")
+    E.wait(lambda: (S["body"].get("busy") or {}).get("reserved", {}).get("gpus") == [0], 20, "GPU 0 reservada para a tarefa")
+    ok((S["dj_bodies"][-1].get("djobs_cap") or {}).get("accepting") is False, "capacidade esgotada (1/1): não aceita mais")
+    S["down"] = True
+    t_down = time.time()
+    lj = lambda: json.load(open(os.path.join(E.inst, "jobs", djrep(o2["run_id"])["local_id"] + ".json")))
+    p0 = (lj().get("progress") or {}).get("pct") or 0
+    time.sleep(14)
+    ok(lj().get("status") == "running" and ((lj().get("progress") or {}).get("pct") or 0) > p0, "PK inacessível há %ds: a tarefa continua a correr" % (time.time() - t_down))
+    ok("as tarefas em curso continuam" in open(E.logp).read(), "o agente regista a falha e não pára a tarefa")
+    S["down"] = False
+    nb = len(S["dj_bodies"])
+    E.wait(lambda: any((x.get("djobs_reconnect") or {}).get("offline_secs", 0) > 0 for x in S["dj_bodies"][nb:]), 40, "ao reconectar envia djobs_reconnect (reconciliação)")
+    rb = [x for x in S["dj_bodies"][nb:] if x.get("djobs_reconnect")][0]
+    ok(any(r["run_id"] == o2["run_id"] and r["status"] in ("running", "completed") for r in rb.get("djobs") or []), "e o estado da execução no mesmo heartbeat")
+    ok(not any(x.get("djobs_reconnect") for x in S["dj_bodies"][-1:]) or len(S["dj_bodies"]) == nb + 1, "djobs_reconnect só até um heartbeat correr bem")
+    E.wait(lambda: djrep(o2["run_id"]).get("status") == "completed", 40, "tarefa longa terminou depois da falha de rede")
+    r2 = djrep(o2["run_id"]).get("result") or {}
+    ok(r2.get("cuda") == "0" and r2.get("inputs") == [{"kind": "s3", "ref": "dados/a", "name": ""}] and r2.get("run_id") == o2["run_id"],
+       "plugin recebeu CUDA_VISIBLE_DEVICES=0, entradas e run_id: %s" % {k: r2.get(k) for k in ("cuda", "inputs")})
+
+    o3 = offer("djtest.slow", {"secs": 600}, recover_of=o2["run_id"])
+    E.wait(lambda: djrep(o3["run_id"]).get("status") == "running", 30, "recuperação: nova execução a correr")
+    ctxr = json.load(open(os.path.join(E.inst, "jobs", djrep(o3["run_id"])["local_id"] + ".json"))).get("djob", {}).get("resume") or {}
+    ok(ctxr.get("run_id") == o2["run_id"] and ctxr.get("workdir") == r2.get("workdir") and os.path.exists(os.path.join(ctxr["workdir"], "checkpoint.txt")),
+       "ctx.resume aponta para a pasta (checkpoints) da execução anterior")
+    S["job_cancel"] = [{"uuid": o3["uuid"], "run_id": o3["run_id"]}]
+    E.wait(lambda: djrep(o3["run_id"]).get("status") == "cancelled", 40, "job_cancel → processo parado e reportado cancelled")
+
+    o4 = offer("djtest.slow", {"secs": 600})
+    E.wait(lambda: djrep(o4["run_id"]).get("status") == "running", 30, "outra execução a correr")
+    S["job_abort"] = [{"run_id": o4["run_id"], "reason": "execução substituída"}]
+    E.wait(lambda: djrep(o4["run_id"]).get("status") == "cancelled", 40, "job_abort (execução substituída) → parada")
+    ok("substituída" in (djrep(o4["run_id"]).get("error") or ""), "motivo do abort no relatório")
+
+    o5 = offer("djtest.slow", {"secs": 600}, timeout=3)
+    E.wait(lambda: djrep(o5["run_id"]).get("status") == "failed", 50, "timeout da tarefa imposto pelo agente")
+    ok("tempo limite" in (djrep(o5["run_id"]).get("error") or ""), "motivo: tempo limite")
+    o6 = offer("djtest.fail", {})
+    E.wait(lambda: djrep(o6["run_id"]).get("status") == "failed", 30, "plugin com erro → failed")
+    ok("RuntimeError" in (djrep(o6["run_id"]).get("log") or ""), "log com o erro do plugin")
+    o7 = offer("nao.existe", {})
+    E.wait(lambda: djrep(o7["run_id"]).get("status") == "rejected", 30, "tipo não instalado → rejected")
+    o8 = offer("djtest.slow", {"secs": 600})
+    E.wait(lambda: djrep(o8["run_id"]).get("status") == "running", 30, "execução para simular perda do processo")
+    jj = json.load(open(os.path.join(E.inst, "jobs", djrep(o8["run_id"])["local_id"] + ".json")))
+    for pid in (jj.get("monitor_pid"), jj.get("pid")):
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except (OSError, TypeError):
+            pass
+    E.wait(lambda: djrep(o8["run_id"]).get("status") == "interrupted", 40, "processo morto sem registar o fim → interrupted")
+    S["maint"] = {"on": True, "note": "teste"}
+    E.wait(lambda: S["body"].get("maintenance") is True, 30, "manutenção activada")
+    o9 = offer("djtest.slow", {"secs": 1})
+    E.wait(lambda: djrep(o9["run_id"]).get("status") == "rejected" and "manutenção" in djrep(o9["run_id"]).get("error", ""), 30, "em manutenção → recusa tarefas")
+    S["maint"] = {"on": False, "note": ""}
+    S["pkgs"] = {"imgtools": S["pkgs"]["imgtools"]}
+    E.wait(lambda: not (S["body"].get("packages") or {}).get("djtest", {}).get("active"), 30, "pacote djtest retirado")
 
     S["pkgs"] = {"imgtools": mkpkg("1.0.1", tamper=True)}
     E.wait(lambda: ("pkgfailed", "1.0.1") in types(), 40, "pacote adulterado (sha256) rejeitado")

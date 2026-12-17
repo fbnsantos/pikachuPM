@@ -50,12 +50,12 @@ MOCK = {
                      "gpus": [{"name": "NVIDIA RTX 4090", "util": 88, "mem_used": 20000, "mem_total": 24564, "temp": 71, "power_w": 380}, {"name": "NVIDIA RTX 4090", "util": 0, "mem_used": 300, "mem_total": 24564, "temp": 35, "power_w": 22}]},
             runtime={"busy": {"busy": True, "jobs": 2, "gpu_procs": 1, "per_gpu": {"0": {"procs": 1, "mem": 20000}},
                               "reserved": {"gpus": [0], "cpus": 16, "mem_mb": 65536, "vram_mb": 20480, "jobs": 1}},
-                     "features": ["packages", "plugins", "delta", "inventory", "maintenance", "reserve", "recipes"],
+                     "features": ["packages", "plugins", "delta", "inventory", "maintenance", "reserve", "recipes", "jobs"],
                      "packages": {"imgtools": {"version": "1.0.0", "active": True, "failed": []}},
                      "plugins": [{"id": "imgtools.image_stats", "version": "1.0.0", "kind": "infer", "description": "Conta imagens por formato"}],
                      "install": {"mode": "system", "kill_mode": "control-group", "systemd": True},
                      "jobs": [{"id": "20261216-1", "name": "treino-yolo", "kind": "train", "status": "running", "started": now - 5000},
-                              {"id": "20261216-2", "name": "stats", "kind": "infer", "plugin": "imgtools.image_stats", "status": "running",
+                              {"id": "dj-20261216-2", "name": "stats", "kind": "infer", "plugin": "imgtools.image_stats", "status": "running", "uuid": "3f1c2b9a-7d4e-4a1b-9c2d-1e2f3a4b5c6d",
                                "progress": {"pct": 42.5, "msg": "425/1000"}, "started": now - 60},
                               {"id": "20261215-9", "name": "infer", "kind": "infer", "status": "failed", "started": now - 90000, "ended": now - 88000, "exit_code": 1}],
                      "release": {"current": "2.0.0", "previous": None, "failed": [], "deferred": "2.0.1"}}),
@@ -119,6 +119,26 @@ _dry = {"ok": True, "mode": "dry_run", "changed": False, "would_change": ["repo"
 INST = {str(x["id"]): dict(x, log="10:00:01 Receita %s · modo %s\n10:00:02 [ 10%%] requisitos\n" % (x["rid"], x["mode"]),
                            result=_dry if x["id"] in (5, 6) else None) for x in MOCK["installs"]}
 INST["8"] = dict(INST["5"], id=8, rid="docker-engine", status="running", result=None, ended_at=None, progress={"pct": 30, "msg": "Repositório Docker"})
+_J = lambda **k: dict({"type": "imgtools.image_stats", "params": {"path": "/dados/imagens"}, "priority": 5, "requirements": {}, "pin_server_id": None,
+                       "server_id": 1, "run_id": None, "last_run": None, "recover_of": None, "cancel_requested": False, "timeout": 86400, "inputs": [{"kind": "path", "ref": "/dados/imagens", "name": ""}],
+                       "outputs": [{"kind": "s3", "ref": "resultados/stats/", "name": ""}], "max_attempts": 1, "auto_recover": False, "attempts": 1, "failures": 0, "progress": None,
+                       "error": None, "exit_code": None, "created_by": "admin", "created_at": "2026-12-17 09:00:00", "assigned_at": "2026-12-17 09:00:05",
+                       "started_at": "2026-12-17 09:00:06", "ended_at": None, "lease_expires": None, "last_report": ts, "can_manage": True}, **k)
+R = lambda c: c * 32
+MOCK["jobs"] = [
+    _J(id=7, uuid="3f1c2b9a-7d4e-4a1b-9c2d-1e2f3a4b5c6d", name="stats imagens", status="running", run_id=R("a"), progress={"pct": 42.5, "msg": "425/1000"}, lease_expires="2026-12-17 23:59:00"),
+    _J(id=6, uuid="8a7b6c5d-4e3f-4a2b-8c1d-0e9f8a7b6c5d", name="treino yolo", type="djtest.slow", status="interrupted", run_id=R("b"), priority=8,
+       requirements={"gpus": 2, "vram_mb": 20480, "tags": ["gpu"]}, error="sem notícias do servidor há mais de 300 s (a execução pode continuar; é reconciliada quando o agente voltar)", auto_recover=True),
+    _J(id=5, uuid="1b2c3d4e-5f6a-4b7c-8d9e-0f1a2b3c4d5e", name="inferência lote 3", status="queued", server_id=None, pin_server_id=2, priority=9, attempts=0, started_at=None, assigned_at=None),
+    _J(id=4, uuid="9e8d7c6b-5a4f-4e3d-9c2b-1a0f9e8d7c6b", name="stats antigas", status="completed", ended_at="2026-12-17 09:03:00", progress={"pct": 100, "msg": "concluído"}),
+    _J(id=3, uuid="2c3d4e5f-6a7b-4c8d-9e0f-1a2b3c4d5e6f", name="avaliação", status="failed", error="o plugin terminou com o código 1", attempts=3, failures=3, max_attempts=3, ended_at="2026-12-17 08:00:00", can_manage=False),
+]
+MOCK["job_lease"] = 300
+JOBS = {j["uuid"]: dict(j, log="09:00:06 plugin %s (pacote imgtools 1.0.0)\n09:00:07 a processar…\n" % j["type"],
+                        result={"images": 1000, "outputs": [{"kind": "s3", "ref": "resultados/stats/sumario.json"}]} if j["status"] == "completed" else None,
+                        runs=[{"run_id": j["run_id"] or R("c"), "server_id": 1, "attempt": 1, "status": "running" if j["status"] == "running" else j["status"], "recover_of": None,
+                               "local_id": "dj-20261217-090005-aaaaaaaa", "assigned_at": "2026-12-17 09:00:05", "started_at": "2026-12-17 09:00:06", "ended_at": j["ended_at"],
+                               "last_report": ts, "detail": j["error"], "current": bool(j["run_id"])}] if j["attempts"] else []) for j in MOCK["jobs"]}
 HIST = {"history": [{"at": ts, "type": "healthy", "version": "2.0.0", "from_version": "1.0", "detail": "heartbeat e selftest ok"},
                     {"at": ts, "type": "deferred", "version": "2.0.1", "from_version": "2.0.0", "detail": "1 trabalho(s) em curso"}]}
 html = """<!doctype html><html><head><meta charset="utf-8"><title>AI Image (simulado)</title>
@@ -126,15 +146,16 @@ html = """<!doctype html><html><head><meta charset="utf-8"><title>AI Image (simu
 <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/bootstrap-icons@1.11.3/font/bootstrap-icons.min.css">
 <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.0/dist/js/bootstrap.bundle.min.js"></script>
 <script>
-window.__calls = []; const MOCK = %s, HIST = %s, INST = %s;
+window.__calls = []; const MOCK = %s, HIST = %s, INST = %s, JOBS = %s;
 window.fetch = async (url, opt) => { window.__calls.push([url, opt && opt.body]);
   const a = new URL(url, location.href).searchParams.get('action');
   const q = new URL(url, location.href).searchParams;
-  const body = a === 'list' ? MOCK : a === 'history' ? HIST : a === 'install_get' ? {install: INST[q.get('id')]} : a === 'install_create' ? {ok: true, id: 8, status: 'queued'} : {ok: true};
+  const body = a === 'list' ? MOCK : a === 'history' ? HIST : a === 'install_get' ? {install: INST[q.get('id')]} : a === 'install_create' ? {ok: true, id: 8, status: 'queued'}
+    : a === 'job_get' ? {job: JOBS[q.get('uuid')]} : a === 'job_create' ? {ok: true, uuid: '3f1c2b9a-7d4e-4a1b-9c2d-1e2f3a4b5c6d', id: 8} : {ok: true};
   return {ok: true, status: 200, json: async () => body}; };
 window.onerror = (m, s, l) => { document.title = 'ERR ' + m + ' @' + l; };
 </script></head><body><header style="background:#ffcc00;padding:10px">Cabeçalho do PK (simulado)</header><main style="padding:20px">%s</main></body></html>
-""" % (json.dumps(MOCK), json.dumps(HIST), json.dumps(INST), tab)
+""" % (json.dumps(MOCK), json.dumps(HIST), json.dumps(INST), json.dumps(JOBS), tab)
 
 root = tempfile.mkdtemp(prefix="aiimg-ui-")
 shutil.copytree(os.path.join(REPO, "assets", "aiimage", "app"), os.path.join(root, "assets", "aiimage", "app"))

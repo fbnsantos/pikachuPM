@@ -11,8 +11,10 @@ que não responda "delta" recebe tudo em todos os heartbeats (compatível com PK
 """
 import os
 import threading
+import time
 
 import pk_aiimage_agent as boot
+import pkagent_djobs
 import pkagent_gpu
 import pkagent_install
 import pkagent_inventory
@@ -25,8 +27,8 @@ import pkagent_storage
 import pkagent_tasks
 import pkagent_updates
 
-MODULE_VERSION = "3"
-FEATURES = ["delta", "inventory", "maintenance", "reserve", "recipes"]
+MODULE_VERSION = "4"
+FEATURES = ["delta", "inventory", "maintenance", "reserve", "recipes", "jobs"]
 SLOW = ("packages", "plugins", "storage", "models", "install", "inventory")
 
 
@@ -48,6 +50,7 @@ class Agent:
         self.stop = threading.Event()
         self.delta = False     # o PK aceita digests em vez das partes completas
         self.sent = {}         # parte → digest que o PK já tem
+        self.offline_since = None   # 1.ª falha de ligação seguida (reconciliação das tarefas ao voltar)
 
     def slow_parts(self):
         inv, isha = self.inventory.get()
@@ -66,6 +69,10 @@ class Agent:
         inst = pkagent_recipes.report()
         if inst:
             b["installs"] = inst
+        b["djobs"] = pkagent_djobs.report()
+        b["djobs_cap"] = pkagent_djobs.capacity((b["metrics"] or {}).get("gpus"), self.cfg)
+        if self.offline_since:
+            b["djobs_reconnect"] = {"offline_secs": int(time.time() - self.offline_since)}
         parts, dig = self.slow_parts()
         b["digests"] = dig
         for k, v in parts.items():
@@ -114,6 +121,15 @@ class Agent:
             pkagent_recipes.ack(r["install_ack"])
         if r.get("installs"):
             pkagent_recipes.receive(r["installs"], self.cfg.get("release_pubkey"))
+        # Job Manager: confirmações e paragens antes das ofertas novas (libertam capacidade)
+        if r.get("job_ack"):
+            pkagent_djobs.ack(r["job_ack"])
+        if r.get("job_abort"):
+            pkagent_djobs.abort(r["job_abort"])
+        if r.get("job_cancel"):
+            pkagent_djobs.cancel(r["job_cancel"])
+        if r.get("job_offers"):
+            pkagent_djobs.receive(r["job_offers"], self.metrics.gpus(), self.cfg)
         if r.get("release"):
             pkagent_updates.handle_offer(self.api, self.cfg, r["release"], busy)
 
@@ -134,17 +150,23 @@ class Agent:
                 b = self.body(st, busy)
                 r = self.api.post("agent_poll", b)
                 backoff = 5
+                if self.offline_since:
+                    boot.log("Ligação ao PK restabelecida após %ss — tarefas reconciliadas." % int(time.time() - self.offline_since))
+                    self.offline_since = None
                 interval = max(10, min(300, int(r.get("interval") or 30)))
                 self.after(b, r)
                 self.handle(r, busy)
                 pkagent_storage.housekeeping()
                 if pkagent_recipes.running() or b.get("installs"):
                     interval = min(interval, 5)   # progresso das instalações chega depressa ao PK
+                elif b.get("djobs") or r.get("job_offers"):
+                    interval = min(interval, 10)  # tarefas: renova o lease e reporta o progresso
             except boot.Revoked as e:
                 boot.log("Acesso revogado pelo PK (%s). Emparelha de novo para voltar a ligar." % e)
                 raise SystemExit(boot.EXIT_REVOKED)
             except (RuntimeError, OSError, ValueError) as e:
-                boot.log("Sem ligação ao PK (%s). Nova tentativa em %ss…" % (e, backoff))
+                boot.log("Sem ligação ao PK (%s). Nova tentativa em %ss… (as tarefas em curso continuam)" % (e, backoff))
+                self.offline_since = self.offline_since or time.time()
                 interval, backoff = backoff, min(backoff * 2, 120)
             except Exception as e:   # resposta inesperada: regista e continua (não conta como crash)
                 boot.log("Erro inesperado no heartbeat (%s: %s)" % (type(e).__name__, e))
@@ -160,6 +182,6 @@ def status_ping(cfg):
 def selftest():
     """Chamado por pk_aiimage_agent.py --selftest: cada módulo verifica-se a si próprio."""
     for m in (pkagent_updates, pkagent_monitor, pkagent_tasks, pkagent_storage, pkagent_models,
-              pkagent_packages, pkagent_plugins, pkagent_install, pkagent_inventory, pkagent_gpu, pkagent_recipes):
+              pkagent_packages, pkagent_plugins, pkagent_install, pkagent_inventory, pkagent_gpu, pkagent_recipes, pkagent_djobs):
         if hasattr(m, "selftest"):
             m.selftest()

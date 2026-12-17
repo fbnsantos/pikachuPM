@@ -338,7 +338,7 @@ function ai_build_package_manifest(array $meta, array $files): string {
 }
 // ── Verificações obrigatórias (release/pacote só é criada, testada, aprovada ou instalada se todas passarem) ──
 const AI_STABLE_SECS = 10;   // ficheiros alterados há menos do que isto contam como "em edição"
-const AI_REQUIRED = ['pk_aiimage_agent.py', 'pk_aiimage_worker.py', 'pkagent_comm.py', 'pkagent_updates.py', 'pkagent_install.py', 'pkagent_tasks.py', 'pkagent_recipes.py'];
+const AI_REQUIRED = ['pk_aiimage_agent.py', 'pk_aiimage_worker.py', 'pkagent_comm.py', 'pkagent_updates.py', 'pkagent_install.py', 'pkagent_tasks.py', 'pkagent_recipes.py', 'pkagent_djobs.py'];
 function ai_check(array &$out, string $id, bool $ok, string $detail): bool {
     $out[] = ['check' => $id, 'ok' => $ok, 'detail' => mb_substr($detail, 0, 300)];
     return $ok;
@@ -595,7 +595,7 @@ try {
 
 // ── Schema ───────────────────────────────────────────────────────
 // Só corre quando AI_SCHEMA muda (sobe-o ao alterar tabelas/colunas abaixo); o normal é uma consulta por pedido.
-const AI_SCHEMA = '6';
+const AI_SCHEMA = '7';
 $aiSchemaOk = false;
 try { $aiSchemaOk = $pdo->query("SELECT v FROM aiimg_settings WHERE k='schema'")->fetchColumn() === AI_SCHEMA; } catch (PDOException $e) {}
 if (!$aiSchemaOk) {
@@ -743,6 +743,61 @@ $pdo->exec("CREATE TABLE IF NOT EXISTS aiimg_installs (
     error VARCHAR(500) NULL,
     INDEX idx_srv (server_id, id),
     INDEX idx_status (status)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci");
+$pdo->exec("CREATE TABLE IF NOT EXISTS aiimg_jobs (
+    id INT AUTO_INCREMENT PRIMARY KEY,
+    uuid CHAR(36) NOT NULL,
+    type VARCHAR(110) NOT NULL,
+    name VARCHAR(80) NOT NULL,
+    params_json MEDIUMTEXT NULL,
+    priority TINYINT NOT NULL DEFAULT 5,
+    req_json TEXT NULL,
+    pin_server_id INT NULL,
+    server_id INT NULL,
+    status ENUM('queued','assigned','running','completed','failed','cancelled','interrupted') NOT NULL DEFAULT 'queued',
+    run_id CHAR(32) NULL,
+    last_run CHAR(32) NULL,
+    recover_of CHAR(32) NULL,
+    cancel_requested TINYINT(1) NOT NULL DEFAULT 0,
+    timeout_s INT NOT NULL DEFAULT 86400,
+    inputs_json TEXT NULL,
+    outputs_json TEXT NULL,
+    max_attempts TINYINT NOT NULL DEFAULT 1,
+    auto_recover TINYINT(1) NOT NULL DEFAULT 0,
+    attempts INT NOT NULL DEFAULT 0,
+    failures INT NOT NULL DEFAULT 0,
+    progress_json TEXT NULL,
+    log MEDIUMTEXT NULL,
+    result_json MEDIUMTEXT NULL,
+    error VARCHAR(500) NULL,
+    exit_code INT NULL,
+    created_by INT NOT NULL,
+    creator_admin TINYINT(1) NOT NULL DEFAULT 0,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    assigned_at DATETIME NULL,
+    started_at DATETIME NULL,
+    ended_at DATETIME NULL,
+    lease_expires DATETIME NULL,
+    last_report DATETIME NULL,
+    UNIQUE KEY uk_uuid (uuid),
+    INDEX idx_queue (status, priority, id),
+    INDEX idx_srv (server_id, status)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci");
+$pdo->exec("CREATE TABLE IF NOT EXISTS aiimg_job_runs (
+    run_id CHAR(32) PRIMARY KEY,
+    job_id INT NOT NULL,
+    server_id INT NOT NULL,
+    attempt INT NOT NULL,
+    status VARCHAR(16) NOT NULL DEFAULT 'assigned',
+    recover_of CHAR(32) NULL,
+    local_id VARCHAR(40) NULL,
+    assigned_at DATETIME NOT NULL,
+    started_at DATETIME NULL,
+    ended_at DATETIME NULL,
+    last_report DATETIME NULL,
+    detail VARCHAR(255) NULL,
+    INDEX idx_job (job_id),
+    INDEX idx_srv (server_id, status)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci");
 $pdo->exec("CREATE TABLE IF NOT EXISTS aiimg_settings (k VARCHAR(40) PRIMARY KEY, v TEXT NULL) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
 foreach (['aiimg_releases', 'aiimg_packages'] as $tb) {   // resultado das verificações obrigatórias (JSON)
@@ -909,7 +964,7 @@ function ai_norm_metrics($m): ?array {
         'uptime'  => ai_n($m['uptime'] ?? null, 0),
     ];
 }
-const AI_FEATURES = ['packages', 'plugins', 'delta', 'inventory', 'maintenance', 'reserve', 'recipes'];
+const AI_FEATURES = ['packages', 'plugins', 'delta', 'inventory', 'maintenance', 'reserve', 'recipes', 'jobs'];
 const AI_SLOW = ['packages', 'plugins', 'storage', 'models', 'install'];   // + inventory (coluna própria)
 function ai_norm_reserve($r): ?array {
     if (!is_array($r) || !$r) return null;
@@ -944,7 +999,8 @@ function ai_norm_runtime(array $in): array {
                    'progress' => is_array($j['progress'] ?? null) ? ['pct' => ai_n($j['progress']['pct'] ?? null, 0, 100), 'msg' => ai_s($j['progress']['msg'] ?? '', 120)] : null,
                    'status' => in_array($j['status'] ?? '', ['starting', 'running', 'done', 'failed', 'lost'], true) ? $j['status'] : 'lost',
                    'pid' => ai_n($j['pid'] ?? null, 0), 'started' => ai_n($j['started'] ?? null, 0), 'ended' => ai_n($j['ended'] ?? null, 0),
-                   'exit_code' => ai_n($j['exit_code'] ?? null, -1000, 1000), 'reserve' => ai_norm_reserve($j['reserve'] ?? null)];
+                   'exit_code' => ai_n($j['exit_code'] ?? null, -1000, 1000), 'reserve' => ai_norm_reserve($j['reserve'] ?? null),
+                   'uuid' => is_string($j['uuid'] ?? null) && preg_match(AI_JOB_UUID, $j['uuid']) ? $j['uuid'] : null];
     }
     $pk = [];
     foreach (array_slice(is_array($in['packages'] ?? null) ? $in['packages'] : [], 0, 50, true) as $n => $e) {
@@ -994,6 +1050,202 @@ function ai_clean_json($m, int $max = 16000): ?string {
     if (!is_array($m)) return null;
     $j = json_encode($m, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
     return ($j !== false && strlen($j) <= $max) ? $j : null;
+}
+
+// ── Job Manager distribuído: funções puras (testadas sem MySQL em tests/aiimage/test_jobs.php) ──
+// Uma tarefa (aiimg_jobs, identificada por UUID) tem execuções (aiimg_job_runs, run_id de 32 hex). O PK atribui
+// uma execução a um servidor no heartbeat do agente e dá-lhe um lease; cada relatório da execução actual renova-o.
+// Sem notícias durante o lease → "interrupted" (o agente não a pára: continua a correr e é reconciliada quando a
+// ligação voltar). Relatórios de execuções que já não são a actual recebem job_abort. O tipo é um plugin de um
+// pacote assinado ("pacote.plugin"): o Job Manager nunca executa comandos livres.
+const AI_JOB_STATES = ['queued', 'assigned', 'running', 'completed', 'failed', 'cancelled', 'interrupted'];
+const AI_JOB_FINAL = ['completed', 'failed', 'cancelled'];
+const AI_JOB_REP = ['accepted', 'running', 'completed', 'failed', 'cancelled', 'interrupted', 'rejected'];
+const AI_JOB_REP_FINAL = ['completed', 'failed', 'cancelled', 'interrupted', 'rejected'];
+const AI_JOB_LEASE = 300;          // s sem relatórios até uma execução em curso passar a "interrupted"
+const AI_JOB_ASSIGN_LEASE = 120;   // s para o agente confirmar uma atribuição antes de a tarefa voltar à fila
+const AI_JOB_TYPE = '/^[a-z][a-z0-9_]{1,39}\.[A-Za-z_]\w{0,63}$/';
+const AI_JOB_UUID = '/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/';
+const AI_JOB_RUN = '/^[0-9a-f]{32}$/';
+const AI_JOB_REF_KINDS = ['s3', 'path', 'model', 'dataset', 'job', 'url'];
+const AI_JOB_TAG = '/^[\w.\-]{1,30}$/u';
+
+function ai_uuid4(): string {
+    $b = random_bytes(16);
+    $b[6] = chr((ord($b[6]) & 0x0f) | 0x40);
+    $b[8] = chr((ord($b[8]) & 0x3f) | 0x80);
+    $h = bin2hex($b);
+    return substr($h, 0, 8) . '-' . substr($h, 8, 4) . '-' . substr($h, 12, 4) . '-' . substr($h, 16, 4) . '-' . substr($h, 20);
+}
+function ai_job_int($v, int $min, int $max, int $def): ?int {   // null = inválido
+    if ($v === null || $v === '') return $def;
+    if (!is_numeric($v) || (float)$v != (int)$v) return null;
+    $v = (int)$v;
+    return $v < $min || $v > $max ? null : $v;
+}
+// Referências para entradas/resultados: [{"kind": "s3", "ref": "bucket/chave", "name": "…"}] ou "s3:bucket/chave" (máx. 20)
+function ai_job_refs($v, string $what): array {   // [refs, erro]
+    if ($v === null || $v === '' || $v === []) return [[], null];
+    if (is_string($v)) $v = preg_split('/\r?\n/', trim($v));
+    if (!is_array($v) || count($v) > 20) return [null, "$what: lista de no máximo 20 referências"];
+    $out = [];
+    foreach (array_values($v) as $i => $x) {
+        if (is_string($x)) {
+            if (trim($x) === '') continue;
+            if (!preg_match('/^([a-z0-9]+):(.+)$/s', trim($x), $m)) return [null, "$what #" . ($i + 1) . ": usa tipo:referência (ex.: s3:bucket/chave)"];
+            $x = ['kind' => $m[1], 'ref' => $m[2]];
+        }
+        if (!is_array($x) || !in_array($x['kind'] ?? '', AI_JOB_REF_KINDS, true)) return [null, "$what #" . ($i + 1) . ': tipo inválido (' . implode(', ', AI_JOB_REF_KINDS) . ')'];
+        $ref = (string)($x['ref'] ?? '');
+        if ($ref === '' || mb_strlen($ref) > 500 || preg_match('/[\x00-\x1f]/', $ref)) return [null, "$what #" . ($i + 1) . ': referência vazia, longa ou com caracteres de controlo'];
+        if ($x['kind'] === 'job' && !preg_match(AI_JOB_UUID, $ref)) return [null, "$what #" . ($i + 1) . ': job:<UUID de outra tarefa>'];
+        if ($x['kind'] === 'url' && !preg_match('#^https?://#i', $ref)) return [null, "$what #" . ($i + 1) . ': url tem de começar por http(s)://'];
+        $out[] = ['kind' => $x['kind'], 'ref' => $ref, 'name' => mb_substr(preg_replace('/[\x00-\x1f<>]/u', '', (string)($x['name'] ?? '')), 0, 60)];
+    }
+    return [$out, null];
+}
+// Pedido de lançamento → especificação normalizada. [spec, erro]
+function ai_job_spec(array $in): array {
+    $type = (string)($in['type'] ?? '');
+    if (!preg_match(AI_JOB_TYPE, $type)) return [null, 'Tipo inválido: tem de ser um plugin instalado (pacote.plugin).'];
+    if (isset($in['uuid']) && $in['uuid'] !== '' && !preg_match(AI_JOB_UUID, (string)$in['uuid'])) return [null, 'UUID inválido (tem de ser UUID v4 em minúsculas).'];
+    $p = $in['params'] ?? [];
+    if (is_string($p)) { $p = trim($p) === '' ? [] : json_decode($p, true); if (!is_array($p)) return [null, 'Parâmetros: JSON inválido.']; }
+    if (!is_array($p) || ($p && array_keys($p) === range(0, count($p) - 1))) return [null, 'Parâmetros: tem de ser um objecto JSON.'];
+    $pj = json_encode((object)$p, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES, 16);
+    if ($pj === false || strlen($pj) > 65536) return [null, 'Parâmetros: JSON demasiado grande (máx. 64 KB) ou profundo.'];
+    $prio = ai_job_int($in['priority'] ?? null, 0, 9, 5);
+    if ($prio === null) return [null, 'Prioridade: inteiro de 0 (baixa) a 9 (alta).'];
+    $timeout = ai_job_int($in['timeout'] ?? null, 60, 30 * 86400, 86400);
+    if ($timeout === null) return [null, 'Timeout: entre 60 s e 30 dias.'];
+    $att = ai_job_int($in['max_attempts'] ?? null, 1, 10, 1);
+    if ($att === null) return [null, 'Tentativas: entre 1 e 10.'];
+    $r = is_array($in['requirements'] ?? null) ? $in['requirements'] : [];
+    $req = [];
+    foreach (['gpus' => [0, 16], 'vram_mb' => [0, 1048576], 'mem_mb' => [0, 67108864], 'cpus' => [0, 4096]] as $k => [$lo, $hi]) {
+        $v = ai_job_int($r[$k] ?? null, $lo, $hi, 0);
+        if ($v === null) return [null, "Requisito $k: inteiro entre $lo e $hi."];
+        if ($v) $req[$k] = $v;
+    }
+    if (!empty($req['vram_mb']) && empty($req['gpus'])) $req['gpus'] = 1;
+    $tags = $r['tags'] ?? [];
+    if (is_string($tags)) $tags = preg_split('/[\s,]+/', trim($tags), -1, PREG_SPLIT_NO_EMPTY);
+    if (!is_array($tags) || count($tags) > 10) return [null, 'Etiquetas: no máximo 10.'];
+    foreach ($tags as $t) if (!is_string($t) || !preg_match(AI_JOB_TAG, $t)) return [null, 'Etiqueta inválida: ' . (is_string($t) ? $t : '?')];
+    if ($tags) $req['tags'] = array_values(array_unique(array_map('mb_strtolower', $tags)));
+    [$inputs, $e] = ai_job_refs($in['inputs'] ?? null, 'Entradas');
+    if ($e) return [null, $e];
+    [$outputs, $e] = ai_job_refs($in['outputs'] ?? null, 'Resultados');
+    if ($e) return [null, $e];
+    $sid = $in['server_id'] ?? null;
+    if ($sid !== null && $sid !== '' && $sid !== 0 && (!is_numeric($sid) || (int)$sid <= 0)) return [null, 'Servidor inválido.'];
+    $name = trim(preg_replace('/[\x00-\x1f<>]/u', '', (string)($in['name'] ?? '')));
+    return [['uuid' => isset($in['uuid']) && $in['uuid'] !== '' ? (string)$in['uuid'] : null, 'type' => $type,
+             'name' => mb_substr($name !== '' ? $name : $type, 0, 80), 'params' => $pj, 'priority' => $prio, 'req' => $req,
+             'server_id' => $sid ? (int)$sid : null, 'timeout' => $timeout, 'inputs' => $inputs, 'outputs' => $outputs,
+             'max_attempts' => $att, 'auto_recover' => !empty($in['auto_recover'])], null];
+}
+// O servidor pode receber a tarefa? null = sim; senão o motivo. $srv: id, owner_id, maintenance, plugins (ids),
+// gpus ([{mem_total MiB}]), mem_kb, cores, tags, cap (do agente: max, running, free_gpus, accepting)
+function ai_job_match(array $job, array $srv): ?string {
+    $req = $job['req'] ?? [];
+    if (!empty($job['server_id']) && (int)$job['server_id'] !== (int)$srv['id']) return 'fixada noutro servidor';
+    if (empty($job['creator_admin']) && (int)($srv['owner_id'] ?? 0) !== (int)($job['created_by'] ?? -1)) return 'sem permissão neste servidor';
+    if (!empty($srv['maintenance'])) return 'servidor em manutenção';
+    $cap = $srv['cap'] ?? null;
+    if (!is_array($cap) || empty($cap['accepting'])) return 'servidor sem capacidade';
+    if ((int)($cap['running'] ?? 0) >= (int)($cap['max'] ?? 0)) return 'servidor sem capacidade';
+    if (!in_array($job['type'], $srv['plugins'] ?? [], true)) return 'tipo não instalado no servidor';
+    if ($want = (int)($req['gpus'] ?? 0)) {
+        $gpus = $srv['gpus'] ?? [];
+        $vram = (int)($req['vram_mb'] ?? 0);
+        $ok = array_filter((array)($cap['free_gpus'] ?? []), fn($i) => isset($gpus[$i]) && (!$vram || (float)($gpus[$i]['mem_total'] ?? 0) >= $vram));
+        if (count($ok) < $want) return $vram ? "menos de $want GPU(s) livres com $vram MiB" : "menos de $want GPU(s) livres";
+    }
+    if (!empty($req['mem_mb']) && (float)($srv['mem_kb'] ?? 0) / 1024 < $req['mem_mb']) return 'memória insuficiente';
+    if (!empty($req['cpus']) && (int)($srv['cores'] ?? 0) < $req['cpus']) return 'CPUs insuficientes';
+    if (!empty($req['tags']) && array_diff($req['tags'], array_map('mb_strtolower', $srv['tags'] ?? []))) return 'etiquetas em falta: ' . implode(', ', array_diff($req['tags'], array_map('mb_strtolower', $srv['tags'] ?? [])));
+    return null;
+}
+// Reconciliação de um relatório do agente com o que o PK sabe (tarefa por UUID, execução por run_id).
+// Devolve: set (colunas da tarefa a alterar; 'run_id' => null limpa), lease (renovar), run (estado da execução),
+// reply ('ack' | 'abort' | null), reason, event ([tipo, texto] para o histórico), stat (contagem da reconciliação).
+function ai_job_decide(?array $job, ?array $run, array $rep, int $sid): array {
+    $D = ['set' => null, 'lease' => false, 'run' => null, 'reply' => null, 'reason' => '', 'event' => null, 'stat' => null];
+    $st = (string)($rep['status'] ?? '');
+    if (!in_array($st, AI_JOB_REP, true)) return $D;
+    $fin = in_array($st, AI_JOB_REP_FINAL, true);
+    $rid = (string)($rep['run_id'] ?? '');
+    $abort = function (string $why) use (&$D, $fin) {
+        $D['reply'] = $fin ? 'ack' : 'abort';
+        $D['reason'] = $why;
+        if (!$fin) $D['stat'] = 'aborted';
+        return $D;
+    };
+    if (!$job || !$run || (int)$run['job_id'] !== (int)$job['id'] || (int)$run['server_id'] !== $sid) return $abort('execução desconhecida no PK');
+    if (($job['run_id'] ?? null) !== $rid) {
+        // a tarefa voltou à fila (lease expirado / recuperação) e ninguém a recebeu ainda: a execução antiga
+        // continua viva → retoma-a em vez de arrancar outra (evita a execução duplicada)
+        if ($job['status'] === 'queued' && ($job['run_id'] ?? null) === null && ($job['last_run'] ?? null) === $rid && !$fin && empty($job['cancel_requested'])) {
+            $D['set'] = ['status' => 'running', 'run_id' => $rid, 'server_id' => $sid, 'last_run' => null, 'recover_of' => null];
+            $D['lease'] = true;
+            $D['run'] = 'running';
+            $D['event'] = ['jobreadopt', 'execução ' . substr($rid, 0, 8) . ' retomada (continuava a correr)'];
+            $D['stat'] = 'readopted';
+            return $D;
+        }
+        $D['run'] = $fin ? $st : 'superseded';
+        return $abort(in_array($job['status'], AI_JOB_FINAL, true) ? 'a tarefa já terminou' : 'a tarefa passou para outra execução');
+    }
+    if (in_array($job['status'], AI_JOB_FINAL, true)) {   // execução actual, mas a tarefa já fechou (p.ex. cancelada enquanto estava offline)
+        $D['run'] = $fin ? $st : 'superseded';
+        return $abort('a tarefa já terminou (' . $job['status'] . ')');
+    }
+    // execução actual de uma tarefa assigned / running / interrupted
+    $D['run'] = $st === 'accepted' ? 'running' : $st;
+    $was = $job['status'];
+    if (!$fin) {
+        $D['set'] = ['status' => 'running'];
+        $D['lease'] = true;
+        if ($was === 'interrupted') {
+            $D['event'] = ['jobreconcile', 'execução ' . substr($rid, 0, 8) . ' reencontrada após perda de comunicação'];
+            $D['stat'] = 'reconciled';
+        }
+        return $D;
+    }
+    $D['reply'] = 'ack';
+    $err = mb_substr((string)($rep['error'] ?? ''), 0, 500);
+    $cancel = !empty($job['cancel_requested']);
+    $requeue = ['status' => 'queued', 'run_id' => null, 'last_run' => null];
+    if ($st === 'completed') {
+        $D['set'] = ['status' => 'completed', 'error' => null];
+        $D['event'] = ['jobdone', 'concluída'];
+    } elseif ($st === 'cancelled' || ($cancel && $st !== 'rejected')) {
+        $D['set'] = ['status' => 'cancelled', 'error' => $err ?: 'cancelada'];
+        $D['event'] = ['jobcancel', 'cancelada'];
+    } elseif ($st === 'rejected') {   // o agente não a pôde aceitar: volta à fila (a correspondência evita repetir este servidor 2 min)
+        $D['set'] = $cancel ? ['status' => 'cancelled', 'error' => 'cancelada'] : $requeue + ['error' => 'recusada: ' . $err];
+        $D['run'] = 'rejected';
+    } elseif ($st === 'failed') {
+        $n = (int)($job['failures'] ?? 0) + 1;
+        if ($n < (int)($job['max_attempts'] ?? 1)) {
+            $D['set'] = $requeue + ['failures' => $n, 'error' => $err];
+            $D['event'] = ['jobretry', "falhou ($err) — nova tentativa automática ($n/{$job['max_attempts']})"];
+        } else {
+            $D['set'] = ['status' => 'failed', 'failures' => $n, 'error' => $err ?: 'falhou'];
+            $D['event'] = ['jobfail', $err ?: 'falhou'];
+        }
+    } else {   // interrupted: o agente perdeu o processo (reinício do servidor, …)
+        $D['stat'] = 'interrupted';
+        if (!empty($job['auto_recover'])) {
+            $D['set'] = $requeue + ['recover_of' => $rid, 'error' => $err];
+            $D['event'] = ['jobrecover', "interrompida ($err) — recuperação automática"];
+        } else {
+            $D['set'] = ['status' => 'interrupted', 'error' => $err ?: 'interrompida'];
+            $D['event'] = ['jobinterrupt', $err ?: 'interrompida'];
+        }
+    }
+    return $D;
 }
 
 $action = $_GET['action'] ?? '';
@@ -1253,6 +1505,11 @@ if (str_starts_with($action, 'agent_')) {
             }
         }
     }
+    // Job Manager distribuído: reconciliação dos relatórios, cancelamentos e atribuições (só agentes 2.4+)
+    if (in_array('jobs', $feat, true) && empty($in['status_only'])) {
+        ai_jobs_expire($pdo);
+        $res += ai_jobs_poll($pdo, $s, $in, $runtime ? (json_decode($runtime, true) ?: []) : ($s['runtime_json'] ? (json_decode($s['runtime_json'], true) ?: []) : []));
+    }
     ai_pk_tick();
     ai_json($res);
 }
@@ -1431,6 +1688,198 @@ function ai_install_row(PDO $pdo, int $id): array {
     if (!$i) ai_err(404, 'Operação não encontrada');
     return $i;
 }
+// ── Job Manager: base de dados (lease, heartbeat do agente, atribuição) ──
+function ai_job_json(?string $j, bool $obj = false) {
+    $v = $j ? json_decode($j, true) : null;
+    return $obj ? ($v ?: (object)[]) : ($v ?? []);
+}
+function ai_job_offer(array $j): array {
+    return ['uuid' => $j['uuid'], 'run_id' => $j['run_id'], 'type' => $j['type'], 'name' => $j['name'],
+            'params' => ai_job_json($j['params_json'], true), 'priority' => (int)$j['priority'],
+            'requirements' => ai_job_json($j['req_json'], true), 'timeout' => (int)$j['timeout_s'],
+            'inputs' => ai_job_json($j['inputs_json']), 'outputs' => ai_job_json($j['outputs_json']),
+            'recover_of' => $j['recover_of'], 'attempt' => (int)$j['attempts'], 'lease' => AI_JOB_LEASE];
+}
+function ai_job_label(array $j): string { return $j['name'] . ' [' . substr($j['uuid'], 0, 8) . ']'; }
+// Leases expirados (corre em cada heartbeat e em cada "list"; consultas pelo índice de estado)
+function ai_jobs_expire(PDO $pdo): void {
+    $rows = $pdo->query("SELECT * FROM aiimg_jobs WHERE status IN ('assigned','running') AND lease_expires < NOW() LIMIT 200")->fetchAll();
+    $run = $pdo->prepare("UPDATE aiimg_job_runs SET status=?, detail=? WHERE run_id=? AND status IN ('assigned','running')");
+    foreach ($rows as $j) {
+        $cancel = (int)$j['cancel_requested'];
+        if ($j['status'] === 'assigned') {   // o agente nunca confirmou: volta à fila (se a execução aparecer depois, é retomada)
+            $set = $cancel ? "status='cancelled', ended_at=NOW(), error='cancelada'" : "status='queued', last_run=run_id, run_id=NULL, server_id=NULL";
+            $why = 'o agente não confirmou a atribuição';
+        } else {
+            $set = $cancel ? "status='cancelled', ended_at=NOW(), error='cancelada (servidor sem comunicação)'"
+                           : "status='interrupted', error='sem notícias do servidor há mais de " . AI_JOB_LEASE . " s (a execução pode continuar; é reconciliada quando o agente voltar)'";
+            $why = 'sem notícias do servidor (lease expirado)';
+        }
+        $u = $pdo->prepare("UPDATE aiimg_jobs SET $set WHERE id=? AND status=? AND run_id=?");
+        $u->execute([$j['id'], $j['status'], $j['run_id']]);
+        if (!$u->rowCount()) continue;
+        $run->execute([$j['status'] === 'assigned' ? 'expired' : 'unreachable', $why, $j['run_id']]);
+        if ($j['status'] === 'running' && $j['server_id'])
+            ai_history($pdo, (int)$j['server_id'], $cancel ? 'jobcancel' : 'jobinterrupt', null, null, ai_job_label($j) . ': ' . $why);
+    }
+    // recuperação automática: interrompida por falta de notícias há mais de um lease → volta à fila; se a execução
+    // antiga reaparecer antes de outra ser atribuída, é retomada (last_run) em vez de se arrancar outra
+    $st = $pdo->query("SELECT id, run_id FROM aiimg_jobs WHERE status='interrupted' AND auto_recover=1 AND cancel_requested=0 AND run_id IS NOT NULL
+                       AND lease_expires < NOW() - INTERVAL " . AI_JOB_LEASE . " SECOND LIMIT 100");
+    $u = $pdo->prepare("UPDATE aiimg_jobs SET status='queued', last_run=run_id, recover_of=run_id, run_id=NULL, lease_expires=NULL WHERE id=? AND status='interrupted' AND run_id=?");
+    foreach ($st->fetchAll() as $j) $u->execute([$j['id'], $j['run_id']]);
+}
+// Aplica a decisão da reconciliação de um relatório (ai_job_decide) e prepara a resposta ao agente
+function ai_job_apply(PDO $pdo, int $sid, ?array $job, ?array $run, array $r, array &$out, array &$stats): void {
+    $d = ai_job_decide($job, $run, $r, $sid);
+    $rid = (string)$r['run_id'];
+    if ($d['reply'] === 'ack') $out['job_ack'][] = $rid;
+    if ($d['reply'] === 'abort') $out['job_abort'][] = ['run_id' => $rid, 'reason' => $d['reason']];
+    if ($d['stat']) $stats[$d['stat']] = ($stats[$d['stat']] ?? 0) + 1;
+    $fin = in_array($r['status'] ?? '', AI_JOB_REP_FINAL, true);
+    $err = ai_s($r['error'] ?? '', 255);
+    if ($run && $d['run'])
+        $pdo->prepare("UPDATE aiimg_job_runs SET status=?, last_report=NOW(), started_at=COALESCE(started_at, IF(?, NOW(), NULL)),
+                       ended_at=IF(?, COALESCE(ended_at, NOW()), ended_at), local_id=COALESCE(?, local_id), detail=COALESCE(?, detail) WHERE run_id=?")
+            ->execute([$d['run'], in_array($r['status'], ['accepted', 'running'], true) ? 1 : 0, $fin || $d['run'] === 'superseded' ? 1 : 0,
+                       ai_s($r['local_id'] ?? null, 40, '/[^\w.\-]/'), $err ?: ($d['reason'] ?: null), $rid]);
+    if ($d['set'] === null || !$job) return;
+    $cols = [];
+    $vals = [];
+    foreach ($d['set'] as $k => $v) { $cols[] = "$k=?"; $vals[] = $v; }
+    $pg = is_array($r['progress'] ?? null) ? ['pct' => ai_n($r['progress']['pct'] ?? null, 0, 100), 'msg' => ai_s($r['progress']['msg'] ?? '', 120)] : null;
+    if ($pg) { $cols[] = 'progress_json=?'; $vals[] = json_encode($pg, JSON_UNESCAPED_UNICODE); }
+    if (is_string($r['log'] ?? null)) { $cols[] = 'log=?'; $vals[] = mb_substr($r['log'], -60000); }
+    if ($fin && is_array($r['result'] ?? null) && ($res = ai_clean_json(ai_norm_tree($r['result']), 200000)) !== null) { $cols[] = 'result_json=?'; $vals[] = $res; }
+    if (isset($r['exit_code']) && is_numeric($r['exit_code'])) { $cols[] = 'exit_code=?'; $vals[] = (int)$r['exit_code']; }
+    $cols[] = 'last_report=NOW()';
+    $new = $d['set']['status'] ?? $job['status'];
+    if ($d['lease']) $cols[] = 'lease_expires=NOW() + INTERVAL ' . AI_JOB_LEASE . ' SECOND, started_at=COALESCE(started_at, NOW())';
+    if (in_array($new, ['completed', 'failed', 'cancelled', 'interrupted'], true)) $cols[] = 'ended_at=NOW()';
+    if ($new === 'queued') $cols[] = 'ended_at=NULL, started_at=NULL, lease_expires=NULL, server_id=NULL';
+    if ($new === 'running') $cols[] = 'ended_at=NULL';
+    $vals[] = $job['id'];
+    $vals[] = $job['status'];
+    $vals[] = $job['run_id'];
+    $u = $pdo->prepare("UPDATE aiimg_jobs SET " . implode(', ', $cols) . " WHERE id=? AND status=? AND run_id <=> ?");   // só se ninguém a mudou entretanto
+    $u->execute($vals);
+    if ($u->rowCount() && $d['event']) ai_history($pdo, $sid, $d['event'][0], null, null, ai_job_label($job) . ': ' . $d['event'][1]);
+}
+// Heartbeat de um agente com "jobs": relatórios → reconciliação → paragens → atribuições novas
+function ai_jobs_poll(PDO $pdo, array $s, array $in, array $rt): array {
+    $sid = (int)$s['id'];
+    $out = ['job_ack' => [], 'job_abort' => [], 'job_cancel' => [], 'job_offers' => []];
+    $stats = [];
+    $reps = [];
+    foreach (array_slice(is_array($in['djobs'] ?? null) ? array_values($in['djobs']) : [], 0, 50) as $r)
+        if (is_array($r) && preg_match(AI_JOB_RUN, (string)($r['run_id'] ?? ''))) $reps[$r['run_id']] = $r;
+    $gJob = $pdo->prepare("SELECT * FROM aiimg_jobs WHERE uuid=?");
+    $gRun = $pdo->prepare("SELECT * FROM aiimg_job_runs WHERE run_id=?");
+    foreach ($reps as $rid => $r) {
+        $gJob->execute([(string)($r['uuid'] ?? '')]);
+        $gRun->execute([(string)$rid]);
+        ai_job_apply($pdo, $sid, $gJob->fetch() ?: null, $gRun->fetch() ?: null, $r, $out, $stats);
+    }
+    // execuções actuais deste servidor que o agente não reportou
+    $q = $pdo->prepare("SELECT * FROM aiimg_jobs WHERE server_id=? AND status IN ('assigned','running') AND run_id IS NOT NULL");
+    $q->execute([$sid]);
+    $pending = 0;
+    foreach ($q->fetchAll() as $j) {
+        if (isset($reps[$j['run_id']])) continue;
+        if ($j['status'] === 'assigned') {   // a resposta com a oferta perdeu-se: reenvia (o agente ignora run_ids que já conhece)
+            if (!(int)$j['cancel_requested']) { $out['job_offers'][] = ai_job_offer($j); $pending++; }
+            continue;
+        }
+        $gRun->execute([$j['run_id']]);   // running mas o agente já não a conhece (dados apagados, outro HOME…)
+        ai_job_apply($pdo, $sid, $j, $gRun->fetch() ?: null, ['run_id' => $j['run_id'], 'uuid' => $j['uuid'], 'status' => 'interrupted',
+                     'error' => 'o agente já não conhece esta execução'], $out, $stats);
+    }
+    $c = $pdo->prepare("SELECT uuid, run_id FROM aiimg_jobs WHERE server_id=? AND cancel_requested=1 AND status IN ('assigned','running') AND run_id IS NOT NULL");
+    $c->execute([$sid]);
+    foreach ($c->fetchAll() as $j) $out['job_cancel'][] = ['uuid' => $j['uuid'], 'run_id' => $j['run_id'], 'reason' => 'cancelada no PK'];
+    if (is_array($in['djobs_reconnect'] ?? null) && ($reps || $stats)) {
+        $t = [];
+        foreach (['reconciled' => 'reencontradas', 'readopted' => 'retomadas', 'aborted' => 'paradas', 'interrupted' => 'perdidas'] as $k => $l)
+            if (!empty($stats[$k])) $t[] = "$stats[$k] $l";
+        ai_history($pdo, $sid, 'jobreconcile', null, null, 'ligação restabelecida após ' . (int)ai_n($in['djobs_reconnect']['offline_secs'] ?? 0, 0) . ' s: '
+                   . count($reps) . ' execução(ões) reportada(s)' . ($t ? ' — ' . implode(', ', $t) : ''));
+    }
+    // atribuições novas (por prioridade; uma tarefa que este servidor não pode receber não bloqueia as outras)
+    $cap = is_array($in['djobs_cap'] ?? null) ? $in['djobs_cap'] : null;
+    if ($cap && !(int)$s['maintenance'] && !empty($cap['accepting'])) {
+        $m = ai_norm_metrics($in['metrics'] ?? null) ?? [];
+        $free = array_values(array_unique(array_map('intval', array_filter(array_slice(is_array($cap['free_gpus'] ?? null) ? $cap['free_gpus'] : [], 0, 64), 'is_numeric'))));
+        $srv = ['id' => $sid, 'owner_id' => (int)$s['owner_id'], 'maintenance' => false, 'plugins' => array_column($rt['plugins'] ?? [], 'id'),
+                'gpus' => $m['gpus'] ?? [], 'mem_kb' => $m['mem']['total'] ?? 0, 'cores' => $m['cores'] ?? 0,
+                'tags' => $s['tags'] ? (json_decode($s['tags'], true) ?: []) : [],
+                'cap' => ['max' => (int)ai_n($cap['max'] ?? 0, 0, 64), 'running' => (int)ai_n($cap['running'] ?? 0, 0, 1000) + $pending, 'accepting' => true, 'free_gpus' => $free]];
+        $rej = $pdo->prepare("SELECT DISTINCT job_id FROM aiimg_job_runs WHERE server_id=? AND status='rejected' AND ended_at > NOW() - INTERVAL 120 SECOND");
+        $rej->execute([$sid]);
+        $rej = array_flip(array_map('intval', $rej->fetchAll(PDO::FETCH_COLUMN)));
+        $qq = $pdo->prepare("SELECT * FROM aiimg_jobs WHERE status='queued' AND run_id IS NULL AND cancel_requested=0 AND (pin_server_id IS NULL OR pin_server_id=?)
+                             ORDER BY priority DESC, id LIMIT 200");
+        $qq->execute([$sid]);
+        $upd = $pdo->prepare("UPDATE aiimg_jobs SET status='assigned', server_id=?, run_id=?, attempts=attempts+1, assigned_at=NOW(), last_report=NULL,
+                              lease_expires=NOW() + INTERVAL " . AI_JOB_ASSIGN_LEASE . " SECOND, progress_json=NULL, error=NULL WHERE id=? AND status='queued' AND run_id IS NULL");
+        $ins = $pdo->prepare("INSERT INTO aiimg_job_runs (run_id, job_id, server_id, attempt, status, recover_of, assigned_at) VALUES (?,?,?,?,'assigned',?,NOW())");
+        $n = 0;
+        foreach ($qq->fetchAll() as $j) {
+            if ($srv['cap']['running'] >= $srv['cap']['max'] || $n >= 5) break;
+            if (isset($rej[(int)$j['id']])) continue;
+            $req = ai_job_json($j['req_json']);
+            if (ai_job_match(['type' => $j['type'], 'req' => $req, 'server_id' => $j['pin_server_id'], 'created_by' => $j['created_by'],
+                              'creator_admin' => (int)$j['creator_admin']], $srv) !== null) continue;
+            $runId = bin2hex(random_bytes(16));
+            $upd->execute([$sid, $runId, $j['id']]);
+            if (!$upd->rowCount()) continue;   // outro servidor ficou com ela no mesmo instante
+            $ins->execute([$runId, $j['id'], $sid, (int)$j['attempts'] + 1, $j['recover_of']]);
+            $j = array_merge($j, ['run_id' => $runId, 'attempts' => (int)$j['attempts'] + 1, 'status' => 'assigned']);
+            $out['job_offers'][] = ai_job_offer($j);
+            $srv['cap']['running']++;
+            $n++;
+            if ($want = (int)($req['gpus'] ?? 0)) {   // as GPUs escolhidas pelo agente deixam de contar como livres nesta ronda
+                $vram = (int)($req['vram_mb'] ?? 0);
+                $use = array_slice(array_values(array_filter($srv['cap']['free_gpus'], fn($i) => isset($srv['gpus'][$i]) && (!$vram || (float)($srv['gpus'][$i]['mem_total'] ?? 0) >= $vram))), 0, $want);
+                $srv['cap']['free_gpus'] = array_values(array_diff($srv['cap']['free_gpus'], $use));
+            }
+        }
+    }
+    return array_filter($out);
+}
+const AI_JOB_COLS = 'id, uuid, type, name, params_json, priority, req_json, pin_server_id, server_id, status, run_id, last_run, recover_of, cancel_requested,
+                     timeout_s, inputs_json, outputs_json, max_attempts, auto_recover, attempts, failures, progress_json, error, exit_code, created_by,
+                     created_at, assigned_at, started_at, ended_at, lease_expires, last_report';
+function ai_job_public(array $j, array $names, int $uid, bool $isAdmin, array $owners): array {
+    return ['id' => (int)$j['id'], 'uuid' => $j['uuid'], 'type' => $j['type'], 'name' => $j['name'], 'params' => ai_job_json($j['params_json'], true),
+            'priority' => (int)$j['priority'], 'requirements' => ai_job_json($j['req_json'], true),
+            'pin_server_id' => $j['pin_server_id'] ? (int)$j['pin_server_id'] : null, 'server_id' => $j['server_id'] ? (int)$j['server_id'] : null,
+            'status' => $j['status'], 'run_id' => $j['run_id'], 'last_run' => $j['last_run'], 'recover_of' => $j['recover_of'],
+            'cancel_requested' => (bool)(int)$j['cancel_requested'], 'timeout' => (int)$j['timeout_s'],
+            'inputs' => ai_job_json($j['inputs_json']), 'outputs' => ai_job_json($j['outputs_json']),
+            'max_attempts' => (int)$j['max_attempts'], 'auto_recover' => (bool)(int)$j['auto_recover'], 'attempts' => (int)$j['attempts'], 'failures' => (int)$j['failures'],
+            'progress' => $j['progress_json'] ? json_decode($j['progress_json'], true) : null, 'error' => $j['error'],
+            'exit_code' => $j['exit_code'] === null ? null : (int)$j['exit_code'],
+            'created_by' => $names[(int)$j['created_by']] ?? ('user' . $j['created_by']), 'created_at' => $j['created_at'],
+            'assigned_at' => $j['assigned_at'], 'started_at' => $j['started_at'], 'ended_at' => $j['ended_at'],
+            'lease_expires' => $j['lease_expires'], 'last_report' => $j['last_report'],
+            'can_manage' => $isAdmin || (int)$j['created_by'] === $uid || ($j['server_id'] && ($owners[(int)$j['server_id']] ?? -1) === $uid)];
+}
+function ai_job_row(PDO $pdo, string $uuid, int $uid, bool $isAdmin): array {
+    $st = $pdo->prepare("SELECT * FROM aiimg_jobs WHERE uuid=?");
+    $st->execute([$uuid]);
+    $j = $st->fetch();
+    if (!$j) ai_err(404, 'Tarefa não encontrada');
+    return $j;
+}
+function ai_job_need_manage(PDO $pdo, array $j, int $uid, bool $isAdmin): void {
+    if ($isAdmin || (int)$j['created_by'] === $uid) return;
+    if ($j['server_id']) {
+        $st = $pdo->prepare("SELECT owner_id FROM aiimg_servers WHERE id=?");
+        $st->execute([$j['server_id']]);
+        if ((int)$st->fetchColumn() === $uid) return;
+    }
+    ai_err(403, 'Só quem lançou a tarefa, o dono do servidor ou um administrador pode fazer isto');
+}
 function ai_new_pair_code(PDO $pdo, int $id): void {
     $pdo->prepare("UPDATE aiimg_servers SET pair_code=?, pair_expires=NOW() + INTERVAL " . AI_PAIR_HOURS . " HOUR WHERE id=?")
         ->execute([ai_rand(24), $id]);
@@ -1453,6 +1902,10 @@ switch ($action) {
         }, ai_releases($pdo));
         $disk = ai_disk_version();
         $last = ai_last_events($pdo);
+        ai_jobs_expire($pdo);
+        $owners = array_map('intval', array_column($rows, 'owner_id', 'id'));
+        $jobs = array_map(fn($j) => ai_job_public($j, $names, $uid, $isAdmin, $owners),
+                          $pdo->query("SELECT " . AI_JOB_COLS . " FROM aiimg_jobs WHERE status IN ('queued','assigned','running','interrupted') OR id > (SELECT COALESCE(MAX(id), 0) - 300 FROM aiimg_jobs) ORDER BY id DESC LIMIT 500")->fetchAll());
         ai_json(['servers' => array_map(fn($s) => ai_public($pdo, $s, $uid, $names, $isAdmin, $last[(int)$s['id']] ?? []), $rows),
                  'releases' => $rels, 'disk_version' => $disk,
                  'disk_is_new' => !array_filter($rels, fn($r) => version_compare($r['version'], $disk, '>=')),
@@ -1461,6 +1914,7 @@ switch ($action) {
                  'packages' => ai_packages_public($pdo, $names), 'disk_packages' => ai_disk_packages($pdo),
                  'recipes' => ai_recipes_public($pdo, $names), 'disk_recipes' => ai_disk_recipes($pdo), 'install_state' => (object)ai_install_state($pdo),
                  'installs' => array_map(fn($i) => ai_install_public($i, $names), $pdo->query("SELECT " . AI_INSTALL_COLS . " FROM aiimg_installs ORDER BY id DESC LIMIT 150")->fetchAll()),
+                 'jobs' => $jobs, 'job_lease' => AI_JOB_LEASE,
                  'pk_cpu' => ai_pk_stats(), 'is_admin' => $isAdmin]);
     }
     case 'pk_cpu':
@@ -1686,6 +2140,119 @@ switch ($action) {
     }
 
     // ── servidores ──
+    // ── Job Manager distribuído ──
+    case 'job_create': {   // idempotente: o cliente envia um UUID; repetir o pedido devolve a mesma tarefa
+        if ($method !== 'POST') ai_err(405, 'POST');
+        [$spec, $e] = ai_job_spec(ai_body());
+        if ($e) ai_err(422, $e);
+        if ($spec['server_id']) {
+            $srvRow = ai_server($pdo, $spec['server_id'], $uid, $isAdmin);
+            if (!$srvRow['token_hash']) ai_err(409, 'Esse servidor ainda não está emparelhado.');
+        }
+        $uuid = $spec['uuid'] ?? ai_uuid4();
+        $st = $pdo->prepare("SELECT id, created_by, type FROM aiimg_jobs WHERE uuid=?");
+        $st->execute([$uuid]);
+        if ($ex = $st->fetch()) {
+            if ((int)$ex['created_by'] !== $uid || $ex['type'] !== $spec['type']) ai_err(409, 'Já existe outra tarefa com este UUID.');
+            ai_json(['ok' => true, 'uuid' => $uuid, 'id' => (int)$ex['id'], 'existing' => true]);
+        }
+        $have = false;   // algum servidor tem o tipo instalado? (só aviso: um pacote pode ser instalado depois)
+        foreach ($pdo->query("SELECT runtime_json FROM aiimg_servers WHERE token_hash IS NOT NULL")->fetchAll(PDO::FETCH_COLUMN) as $rj)
+            if ($rj && in_array($spec['type'], array_column((json_decode($rj, true) ?: [])['plugins'] ?? [], 'id'), true)) { $have = true; break; }
+        $pdo->prepare("INSERT INTO aiimg_jobs (uuid, type, name, params_json, priority, req_json, pin_server_id, timeout_s, inputs_json, outputs_json,
+                       max_attempts, auto_recover, created_by, creator_admin) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
+            ->execute([$uuid, $spec['type'], $spec['name'], $spec['params'], $spec['priority'], json_encode((object)$spec['req']), $spec['server_id'],
+                       $spec['timeout'], json_encode($spec['inputs'], JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE),
+                       json_encode($spec['outputs'], JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE), $spec['max_attempts'], (int)$spec['auto_recover'], $uid, (int)$isAdmin]);
+        ai_json(['ok' => true, 'uuid' => $uuid, 'id' => (int)$pdo->lastInsertId(),
+                 'warning' => $have ? null : "Nenhum servidor emparelhado tem o plugin {$spec['type']}: a tarefa fica em fila até um ter."]);
+    }
+    case 'job_cancel': {   // em fila: cancela já; atribuída / a correr: o agente pára-a no próximo heartbeat
+        if ($method !== 'POST') ai_err(405, 'POST');
+        $in = ai_body();
+        $j = ai_job_row($pdo, (string)($in['uuid'] ?? ''), $uid, $isAdmin);
+        ai_job_need_manage($pdo, $j, $uid, $isAdmin);
+        if (in_array($j['status'], AI_JOB_FINAL, true)) ai_err(409, 'A tarefa já terminou (' . $j['status'] . ').');
+        if (in_array($j['status'], ['queued', 'interrupted'], true)) {
+            $pdo->prepare("UPDATE aiimg_jobs SET status='cancelled', cancel_requested=1, ended_at=NOW(), error='cancelada', last_run=NULL WHERE id=? AND status=?")
+                ->execute([$j['id'], $j['status']]);
+            if ($j['run_id']) $pdo->prepare("UPDATE aiimg_job_runs SET status='cancelled', ended_at=COALESCE(ended_at, NOW()), detail='cancelada no PK' WHERE run_id=?")->execute([$j['run_id']]);
+            ai_json(['ok' => true, 'status' => 'cancelled']);
+        }
+        $pdo->prepare("UPDATE aiimg_jobs SET cancel_requested=1 WHERE id=?")->execute([$j['id']]);
+        ai_json(['ok' => true, 'status' => $j['status'], 'pending' => true]);
+    }
+    case 'job_retry':     // nova execução do zero (qualquer servidor compatível, ou o indicado)
+    case 'job_recover': { // retoma: a mesma execução se ainda estiver viva, senão uma nova no mesmo servidor com ctx.resume
+        if ($method !== 'POST') ai_err(405, 'POST');
+        $in = ai_body();
+        $j = ai_job_row($pdo, (string)($in['uuid'] ?? ''), $uid, $isAdmin);
+        ai_job_need_manage($pdo, $j, $uid, $isAdmin);
+        $prevRun = $j['run_id'] ?: $j['last_run'];
+        if (!$prevRun) {
+            $st = $pdo->prepare("SELECT run_id FROM aiimg_job_runs WHERE job_id=? ORDER BY assigned_at DESC LIMIT 1");
+            $st->execute([$j['id']]);
+            $prevRun = $st->fetchColumn() ?: null;
+        }
+        if ($action === 'job_retry') {
+            if (!in_array($j['status'], ['failed', 'cancelled', 'interrupted'], true)) ai_err(409, 'Só se repetem tarefas falhadas, canceladas ou interrompidas.');
+            $pin = $j['pin_server_id'];
+            if (array_key_exists('server_id', $in)) {
+                $pin = $in['server_id'] ? (int)$in['server_id'] : null;
+                if ($pin) ai_server($pdo, $pin, $uid, $isAdmin);
+            }
+            $u = $pdo->prepare("UPDATE aiimg_jobs SET status='queued', run_id=NULL, last_run=NULL, recover_of=NULL, cancel_requested=0, failures=0, error=NULL,
+                                progress_json=NULL, exit_code=NULL, started_at=NULL, ended_at=NULL, lease_expires=NULL, server_id=NULL, pin_server_id=? WHERE id=? AND status=?");
+            $u->execute([$pin, $j['id'], $j['status']]);
+            $label = 'repetida';
+        } else {
+            if (!in_array($j['status'], ['interrupted', 'failed'], true)) ai_err(409, 'Só se recuperam tarefas interrompidas ou falhadas.');
+            $srvId = (int)$j['server_id'];
+            if (!$srvId && $prevRun) {
+                $st = $pdo->prepare("SELECT server_id FROM aiimg_job_runs WHERE run_id=?");
+                $st->execute([$prevRun]);
+                $srvId = (int)$st->fetchColumn();
+            }
+            if (!$srvId) ai_err(409, 'Não se sabe em que servidor correu: usa Repetir.');
+            ai_server($pdo, $srvId, $uid, $isAdmin, false);
+            $alive = $j['status'] === 'interrupted' ? $prevRun : null;   // se a execução antiga reaparecer, é retomada em vez de duplicada
+            $u = $pdo->prepare("UPDATE aiimg_jobs SET status='queued', run_id=NULL, last_run=?, recover_of=?, cancel_requested=0, failures=0, error=NULL,
+                                exit_code=NULL, ended_at=NULL, lease_expires=NULL, pin_server_id=? WHERE id=? AND status=?");
+            $u->execute([$alive, $prevRun, $srvId, $j['id'], $j['status']]);
+            $label = 'em recuperação';
+        }
+        if (!$u->rowCount()) ai_err(409, 'A tarefa mudou de estado entretanto: actualiza a página.');
+        if ($j['status'] === 'interrupted' && $j['run_id'] && $action === 'job_retry')
+            $pdo->prepare("UPDATE aiimg_job_runs SET status='superseded', detail='substituída por uma nova execução (retry)' WHERE run_id=?")->execute([$j['run_id']]);
+        ai_json(['ok' => true, 'status' => 'queued', 'label' => $label]);
+    }
+    case 'job_priority': {
+        if ($method !== 'POST') ai_err(405, 'POST');
+        $in = ai_body();
+        $j = ai_job_row($pdo, (string)($in['uuid'] ?? ''), $uid, $isAdmin);
+        ai_job_need_manage($pdo, $j, $uid, $isAdmin);
+        $p = ai_job_int($in['priority'] ?? null, 0, 9, -1);
+        if ($p === null || $p < 0) ai_err(422, 'Prioridade: inteiro de 0 a 9.');
+        if ($j['status'] !== 'queued') ai_err(409, 'Só se muda a prioridade de tarefas em fila.');
+        $pdo->prepare("UPDATE aiimg_jobs SET priority=? WHERE id=? AND status='queued'")->execute([$p, $j['id']]);
+        ai_json(['ok' => true]);
+    }
+    case 'job_get': {
+        ai_jobs_expire($pdo);
+        $j = ai_job_row($pdo, (string)($_GET['uuid'] ?? ''), $uid, $isAdmin);
+        $owners = $pdo->query("SELECT id, owner_id FROM aiimg_servers")->fetchAll(PDO::FETCH_KEY_PAIR);
+        $owners = array_map('intval', $owners);
+        $out = ai_job_public($j, ai_names($pdo), $uid, $isAdmin, $owners);
+        $out['log'] = $j['log'];
+        $out['result'] = $j['result_json'] ? json_decode($j['result_json'], true) : null;
+        $st = $pdo->prepare("SELECT * FROM aiimg_job_runs WHERE job_id=? ORDER BY assigned_at, attempt");
+        $st->execute([$j['id']]);
+        $out['runs'] = array_map(fn($r) => ['run_id' => $r['run_id'], 'server_id' => (int)$r['server_id'], 'attempt' => (int)$r['attempt'], 'status' => $r['status'],
+                                            'recover_of' => $r['recover_of'], 'local_id' => $r['local_id'], 'assigned_at' => $r['assigned_at'],
+                                            'started_at' => $r['started_at'], 'ended_at' => $r['ended_at'], 'last_report' => $r['last_report'],
+                                            'detail' => $r['detail'], 'current' => $r['run_id'] === $j['run_id']], $st->fetchAll());
+        ai_json(['job' => $out]);
+    }
     case 'server_pause': {
         $POST();
         $s = ai_server($pdo, (int)($in['id'] ?? 0), $uid, $isAdmin);
@@ -1764,6 +2331,8 @@ switch ($action) {
         $s = ai_server($pdo, (int)($in['id'] ?? 0), $uid, $isAdmin);
         $pdo->prepare("DELETE FROM aiimg_history WHERE server_id=?")->execute([$s['id']]);
         $pdo->prepare("DELETE FROM aiimg_installs WHERE server_id=?")->execute([$s['id']]);
+        $pdo->prepare("UPDATE aiimg_jobs SET status='interrupted', error='servidor removido do PK', ended_at=NOW() WHERE server_id=? AND status IN ('assigned','running')")->execute([$s['id']]);
+        $pdo->prepare("UPDATE aiimg_jobs SET status='failed', error='o servidor fixado foi removido do PK', ended_at=NOW() WHERE pin_server_id=? AND status='queued'")->execute([$s['id']]);
         $pdo->prepare("UPDATE aiimg_releases SET canary_server_id=NULL, status=IF(status='testing','draft',status) WHERE canary_server_id=?")->execute([$s['id']]);
         $pdo->prepare("DELETE FROM aiimg_servers WHERE id=?")->execute([$s['id']]);
         ai_json(['ok' => true]);

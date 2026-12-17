@@ -299,6 +299,7 @@ function ai_emb_api(PDO $pdo, string $action, string $method, int $uid, bool $is
             foreach ((array)($rt['modelrt']['models'] ?? []) as $m)
                 if (!empty($m['installed']) && isset($out[$m['id'] . '@' . $m['version']])) $out[$m['id'] . '@' . $m['version']]['servers'][] = ['id' => (int)$s['id'], 'name' => $s['name'], 'plugins' => count($plug)];
         }
+        $e = [];
         return ['models' => array_values($out), 'defaults' => ai_emb_norm_config([], $e), 'license_note' => 'Aprovar o modelo no Registry equivale a aceitar a licença do modelo (DINOv3 License da Meta: ver packages/pkdino/LICENSE_NOTICE.md).'];
     }
     case 'emb_runs': {

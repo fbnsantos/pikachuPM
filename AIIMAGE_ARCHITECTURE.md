@@ -427,6 +427,16 @@ Plugins Python assinados do pacote `assets/aiimage/packages/pkio/` (só stdlib, 
 
 Todos os pedidos do agente: `POST <api>?action=<acção>`, corpo JSON, `User-Agent: pk-aiimage-agent/<versão>`. Erros: HTTP ≥ 400 com `{"error": "…"}`.
 
+### 4.25 Embeddings DINOv3, índices e pesquisa visual (PK schema 23)
+
+**Fontes verificadas** (README, LICENSE.md e model card oficiais): licença própria «DINOv3 License» da Meta (uso, reprodução, distribuição e derivados não exclusivos e sem royalties; redistribuir exige o texto do acordo; proibido uso militar/armas/espionagem; sem texto explícito sobre uso comercial → registado como `null`); pesos por formulário da Meta ou repositórios HF com acesso condicionado; carregamento por `torch.hub` (repositório clonado) ou `transformers>=4.56` (`AutoModel`). Variantes ViT-S/S+/B/L/H+/7B (patch 16, 4 registos) e ConvNeXt; normalização LVD ou SAT.
+
+**Fluxo**: Model Registry (manifesto `pkdino.adapters.Dinov3`, assinado ao aprovar) → `emb_run_create` (pedido no MinIO + trabalho `pkdino.embed`: imagens completas, regiões e objectos anotados, lotes, fragmentos `vectors-NNNNN.f16` + `meta-NNNNN.jsonl`, retoma) → `emb_index_create` (trabalho `pkdino.index`: junta execuções do mesmo espaço vectorial, FAISS flat/HNSW/IVF se existir, senão exacto; versão imutável `emb/indexes/<uuid>/v<n>/`) → `emb_analyze` (trabalho `pkdino.analyze`: `search` por exemplos entre datasets, `duplicates`, `cluster`, `outliers`) → `emb_analysis_get` (o PK lê `result.json` e filtra pelo acesso do utilizador). Consultas fora do índice calculam-se no servidor com o modelo e parâmetros guardados no manifesto do índice.
+
+**Proveniência**: cada embedding tem imagem (sha256), região (`box`), anotação (`ann_uid`, `class`, `dataset_id`) e execução; a execução guarda modelo/versão/hash dos pesos/licença e todos os parâmetros efectivos (tamanho, pooling, normalização, `crop_mode`, `context`, dtype, dispositivo).
+
+**Limites assumidos**: pesquisa interactiva = um trabalho (latência de heartbeat); evolução prevista = índice residente num servidor de modelo do Model Runtime. Pontos não verificados nas fontes: formato exacto de `last_hidden_state`/`pooler_output`, Python mínimo, ConvNeXt dims.
+
 ### `GET installer&code=<pair_code>`
 → `200 text/x-python` (script com placeholders preenchidos) · `404` texto se o código for inválido/expirado.
 
@@ -687,4 +697,6 @@ Custo: leitura de 3–4 ficheiros pequenos de `/proc` + um JSON de ≤ ~7 KB (< 
 | `tests/aiimage/test_media.php` | derivados de imagens: receitas (bandas, geometria das máscaras), listagem por cursor, permissões (ver/preparar, partilha, máscaras exigem o dataset), cache (em fila/pronto/não aplicável não se repetem; retry), sincronização do índice (falhas, chaves fora da pasta, tarefa sem índice), planos de entrega (ETag/304, Range, originais não-imagem como anexo, tiles por intervalo, accel/presign), configuração (chave só de leitura ≠ a do PK, segredo nunca devolvido), teste de acessibilidade | sim |
 | `tests/aiimage/test_pkmedia.py` | plugin `pkmedia`: cabeçalhos PNG/JPEG/TIFF, PNG 8/16 bits, polígonos com buracos no referencial contínuo, RLE, mapa semântico, classes desconhecidas, 16 bits para ids grandes, sobreposição, execução (índice, retoma, original em falta, sem Pillow); com Pillow: tiles, WebP, 16 bits, EXIF | sim |
 | `tests/aiimage/test_ontology.php` | ontologias (validador, biblioteca com revisões e conflitos de edição, adoptar), propostas (nome/alias/sinónimo/palavras/hierarquia, nunca por id), decisões e conflitos (hierarquia, exclusões, nomes mudados), classes com anotações não se retiram, cobertura (implícita vs explícita, recusas, revisões, contradições, filtro por split), agregados (referências sem cópias, uma imagem por SHA-256, colecções, estados por classe com conflitos entre origens, fotografia na publicação, retirar origens), exportação com `coverage.jsonl`, permissões e auditoria | sim |
+| `tests/aiimage/test_dino.py` | pacote `pkdino` com o backend de teste (sem torch/FAISS): configuração, embeddings de imagens/regiões/objectos, retoma, índices de várias execuções, pesquisa entre datasets, duplicados, clusters, outliers, controlo de acesso, adaptador | — |
+| `tests/aiimage/test_embeddings.php` | regras puras de `aiimage_embeddings.php` (configuração, espaço vectorial, parâmetros, filtro por acesso) | — |
 | `tests/aiimage/run_all.sh` | lint + todos os anteriores excepto o harness (o da API é saltado, código 77, sem BD) | — |

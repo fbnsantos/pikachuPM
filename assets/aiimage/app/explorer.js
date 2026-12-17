@@ -116,6 +116,7 @@
         <span class="ms-auto d-flex flex-wrap gap-2">
           ${S.kind === 'version' && S.versions?.length > 1 ? '<button class="btn btn-sm btn-outline-secondary" data-act="compare"><i class="bi bi-arrow-left-right"></i> Comparar versões</button>' : ''}
           <button class="btn btn-sm btn-outline-secondary" data-act="sim"><i class="bi bi-stars"></i> Semelhança</button>
+          <button class="btn btn-sm btn-outline-secondary" data-act="vis" title="Embeddings DINOv3, índices FAISS, pesquisa por exemplos, quase duplicados, clusters e outliers (calculados nos servidores)"><i class="bi bi-image-alt"></i> Pesquisa visual</button>
           ${can('run') ? '<button class="btn btn-sm btn-outline-primary" data-act="prep"><i class="bi bi-magic"></i> Preparar imagens</button>' : ''}
           <button class="btn btn-sm btn-outline-secondary" data-act="reload" title="Recarregar"><i class="bi bi-arrow-clockwise"></i></button></span></h4>
       <details class="mb-2"><summary class="small ai-meta">Derivados preparados nos servidores</summary><div id="mdStatus" class="mt-1"></div></details>
@@ -583,9 +584,21 @@
     const drawable = ['bbox', 'obbox', 'polygon', 'keypoints', 'mask'].includes(a.type);
     return `<label class="d-flex gap-1 align-items-start border-bottom py-1">${drawable ? `<input type="checkbox" class="form-check-input mt-1" data-ann="${esc(a.id)}" ${hidden.has(a.id) ? '' : 'checked'}>` : '<span style="width:1em"></span>'}
       <span class="dot mt-1" style="width:10px;height:10px;border-radius:50%;flex:none;background:${esc(clsColor(a.class?.id ?? -1))}"></span>
-      <span><b>${esc(a.class ? clsName(a.class.id) : (TYPES[a.type] || a.type))}</b> <span class="ai-meta">${esc(TYPES[a.type] || a.type)}</span> ${g}<br>
+      <span>${annBox(a) ? `<a href="#" class="float-end ms-1" data-vis-ann="${esc(a.id)}" title="Encontrar objectos visualmente semelhantes (inclui outros datasets)"><i class="bi bi-image-alt"></i></a>` : ''}<b>${esc(a.class ? clsName(a.class.id) : (TYPES[a.type] || a.type))}</b> <span class="ai-meta">${esc(TYPES[a.type] || a.type)}</span> ${g}<br>
         <span class="ai-meta">${esc(ORIG[a.origin] || a.origin)}${a.model ? ' ' + esc(a.model.name + (a.model.version ? ' ' + a.model.version : '')) : ''}${a.confidence != null ? ' · ' + Math.round(a.confidence * 100) + '%' : ''} · ${esc(REV[a.status] || a.status || '')}${a.author?.name ? ' · ' + esc(a.author.name) : ''}</span></span></label>`;
   }
+  // pesquisa visual (DINOv3 + FAISS nos servidores): biblioteca carregada a pedido
+  const annBox = a => {
+    if (!a) return null;
+    if (a.bbox) return [a.bbox.x, a.bbox.y, a.bbox.x + a.bbox.w, a.bbox.y + a.bbox.h];
+    const pts = a.polygons ? a.polygons.flatMap(p => p.outer || []) : a.obbox?.corners || [];
+    if (!pts.length) return null;
+    const xs = pts.map(p => p[0] ?? p.x), ys = pts.map(p => p[1] ?? p.y);
+    return [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)];
+  };
+  const visCtx = () => ({scope: qs(), dataset_id: S.dataset_id || null, server_id: A.ctxServer(), canRun: can('run'), open: sha => { const j = items.findIndex(x => x.sha256 === sha); if (j >= 0) viewer(j); else setF('q', sha); }});
+  async function visSearch(q) { try { await A.lib('explorer_vis', 'explorer'); } catch (e) { return A.toast ? A.toast(e.message) : alert(e.message); } window.AIIMG_VIS.open(q, visCtx()); }
+  async function visManage() { try { await A.lib('explorer_vis', 'explorer'); } catch (e) { return A.toast ? A.toast(e.message) : alert(e.message); } window.AIIMG_VIS.manage(visCtx()); }
   async function viewer(i) {
     const it0 = items[i];
     if (!it0) return;
@@ -613,6 +626,7 @@
         ${ti.status !== 'ready' && V.webp.status === 'ready' ? '<button class="btn btn-sm btn-outline-primary" data-mode="full"><i class="bi bi-arrows-fullscreen"></i> resolução total</button>' : ''}
         ${ms.status === 'ready' ? '<button class="btn btn-sm btn-outline-secondary" data-mode="msi"><i class="bi bi-palette"></i> multiespectral</button>' : ''}
         <button class="btn btn-sm btn-outline-secondary" data-act="simv" ${ready ? '' : 'title="sem índice de semelhança pronto"'}><i class="bi bi-stars"></i> semelhantes</button>
+        <button class="btn btn-sm btn-outline-secondary" data-act="visv" title="Pesquisa visual por exemplos (DINOv3), também noutros datasets"><i class="bi bi-image-alt"></i> visual</button>
         <a class="btn btn-sm btn-outline-secondary" href="${esc(it.original)}" target="_blank" rel="noopener"><i class="bi bi-download"></i> original (${kb(it.size)})</a></span></div>
       <div class="row g-2"><div class="col-lg-9"><div class="ai-ex-view" id="exView">${base ? `<div class="ai-ex-stage" id="exStage"><img class="base ${pv.status === 'ready' ? '' : 'lo'}" src="${esc(th.status === 'ready' ? th.url : base)}" alt=""></div>`
           : '<div class="ai-meta p-5 text-white-50">Sem pré-visualização: prepara as imagens (miniatura/pré-visualização) ou abre o original.</div>'}</div></div>
@@ -676,6 +690,9 @@
       const b = ev.target.closest('[data-act]');
       if (b?.dataset.act === 'vtadd') { const v = mb.querySelector('#exVTA').value.trim(); if (v) tagReq([v], []); return; }
       if (b?.dataset.act === 'simv') return simForm(it.sha256);
+      if (b?.dataset.act === 'visv') return visSearch({sha256: it.sha256, dataset_id: S.dataset_id || null});
+      const vb = ev.target.closest('[data-vis-ann]');
+      if (vb) { ev.preventDefault(); ev.stopPropagation(); const a = anns.find(x => x.id === vb.dataset.visAnn); const bx = annBox(a); if (bx) visSearch({sha256: it.sha256, dataset_id: S.dataset_id || null, box: bx, ann_uid: a.uid || a.id}); return; }
       const m = ev.target.closest('[data-mode]');
       if (!m) return;
       const mode = m.dataset.mode;
@@ -798,6 +815,7 @@
     if (a === 'subset') return subsetForm();
     if (a === 'compare') return compareForm();
     if (a === 'sim') return simForm(null);
+    if (a === 'vis') return visManage();
     if (a === 'vers') {
       const box = el.querySelector(`[data-vers="${b.dataset.id}"]`);
       box.textContent = 'A carregar…';

@@ -1,0 +1,19 @@
+{
+  "id": "dinov3",
+  "version": "1.0.0",
+  "title": "DINOv3 e FAISS (embeddings e pesquisa por semelhança)",
+  "description": "Ambiente do pacote pkdino: Pillow, transformers (>= 4.56, necessário para o DINOv3) e FAISS (CPU). Para usar a GPU instala antes a receita PyTorch com CUDA no mesmo ambiente (por omissão pk-ai). Os pesos do DINOv3 NÃO vêm daqui: ver a licença da Meta (packages/pkdino/LICENSE_NOTICE.md).",
+  "requires": {"python": "3.9", "min_free_mb": 2000},
+  "depends": [{"recipe": "python-venv", "params": {"venv": "{venv}"}}, {"recipe": "pillow", "params": {"venv": "{venv}"}}, {"recipe": "hf-transformers", "params": {"venv": "{venv}"}}],
+  "params": {"venv": {"type": "name", "default": "pk-ai"}},
+  "privileged": false,
+  "operations": ["pip_install"],
+  "steps": [
+    {"id": "tf", "title": "transformers >= 4.56", "op": "pip_install", "args": {"venv": "{venv}", "packages": ["transformers>=4.56,<6"]}},
+    {"id": "faiss", "title": "FAISS (CPU) e numpy", "op": "pip_install", "args": {"venv": "{venv}", "packages": ["faiss-cpu>=1.8", "numpy>=1.22"]}}
+  ],
+  "verify": [
+    {"title": "pacotes", "check": "pip_installed", "args": {"venv": "{venv}", "packages": ["transformers>=4.56", "faiss-cpu>=1.8", "numpy>=1.22", "Pillow>=9.1"]}}
+  ],
+  "recover": {"undo": ["pip_install"], "auto": false}
+}

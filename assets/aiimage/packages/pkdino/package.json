@@ -1,0 +1,34 @@
+{
+  "name": "pkdino",
+  "version": "1.0.0",
+  "description": "Embeddings DINOv3 (imagens completas, regiões e objectos anotados), índices FAISS versionados e análise por semelhança (pesquisa por exemplos, quase duplicados, clustering, outliers) nos servidores de processamento. Não inclui código nem pesos do DINOv3 (Meta, «DINOv3 License»): ver LICENSE_NOTICE.md.",
+  "requires": {"python": "3.9", "agent": "2.8.0", "min_free_mb": 1000},
+  "models": {
+    "Dinov3": {"module": "adapters", "class": "Dinov3", "tasks": ["embed"], "description": "Adaptador do Model Runtime: embeddings DINOv3 residentes em VRAM (backend transformers/hub)"}
+  },
+  "plugins": {
+    "embed": {
+      "module": "pkdino", "function": "embed", "kind": "plugin", "runtime": "venv", "venv": {"name": "pk-ai", "create": false},
+      "description": "Calcula embeddings DINOv3 de imagens, regiões e objectos (em lote, com retoma) e grava fragmentos float16 + metadados + run.json no MinIO",
+      "params": {
+        "shard_rows": {"type": "int", "min": 10, "max": 200000, "default": 20000, "description": "itens por fragmento (granularidade da retoma)"}
+      },
+      "resources": {"cpus": 2, "mem_mb": 8192, "gpus": 1, "vram_mb": 4096},
+      "timeout": 172800
+    },
+    "index": {
+      "module": "pkdino", "function": "index", "kind": "plugin", "runtime": "venv", "venv": {"name": "pk-ai", "create": false},
+      "description": "Constrói uma versão imutável de um índice FAISS (flat/hnsw/ivf) a partir de uma ou mais execuções de embeddings do mesmo espaço vectorial",
+      "params": {},
+      "resources": {"cpus": 4, "mem_mb": 16384},
+      "timeout": 86400
+    },
+    "analyze": {
+      "module": "pkdino", "function": "analyze", "kind": "plugin", "runtime": "venv", "venv": {"name": "pk-ai", "create": false},
+      "description": "Pesquisa por exemplos, quase duplicados, clustering e outliers sobre uma versão de índice",
+      "params": {},
+      "resources": {"cpus": 4, "mem_mb": 16384},
+      "timeout": 43200
+    }
+  }
+}

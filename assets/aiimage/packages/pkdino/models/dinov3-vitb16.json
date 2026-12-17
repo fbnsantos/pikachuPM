@@ -1,0 +1,25 @@
+{
+  "id": "dinov3-vitb16",
+  "version": "1.0",
+  "name": "DINOv3 ViT-B/16 (LVD-1689M)",
+  "description": "Embeddings visuais de uso geral (CLS 768-d, patch 16, 4 registos). Pesos: facebook/dinov3-vitb16-pretrain-lvd1689m — obter aceitando a licença da Meta e importar com «Importar pesos»; preencher weights (sha256, size, ref) com o resultado.",
+  "license": {"spdx": "dinov3-license", "url": "https://github.com/facebookresearch/dinov3/blob/main/LICENSE.md", "commercial": null},
+  "source": {"kind": "huggingface", "url": "https://huggingface.co/facebook/dinov3-vitb16-pretrain-lvd1689m", "ref": "facebook/dinov3-vitb16-pretrain-lvd1689m", "citation": "Siméoni et al., DINOv3, Meta AI, 2025"},
+  "weights": [
+    {"name": "config.json", "sha256": "<sha256>", "size": 0, "ref": "ai-models/models/dinov3-vitb16/1.0/config.json"},
+    {"name": "preprocessor_config.json", "sha256": "<sha256>", "size": 0, "ref": "ai-models/models/dinov3-vitb16/1.0/preprocessor_config.json"},
+    {"name": "model.safetensors", "sha256": "<sha256>", "size": 0, "ref": "ai-models/models/dinov3-vitb16/1.0/model.safetensors"}
+  ],
+  "entry": {"package": "pkdino", "module": "adapters", "class": "Dinov3"},
+  "runtime": {"type": "venv", "venv": {"name": "pk-ai"}},
+  "dependencies": {"python": ">=3.9", "packages": ["torch>=2.1", "transformers>=4.56", "Pillow>=9.1", "faiss-cpu>=1.8", "numpy>=1.22"], "recipe": "dinov3"},
+  "requirements": {"gpu": true, "gpu_count": 1, "vram_mb": 3072, "ram_mb": 6144},
+  "tasks": ["embed"],
+  "io": {"embed": {
+    "input": {"type": "object", "required": ["items"], "properties": {"items": {"type": "array", "max_items": 256, "items": {"type": "object", "required": ["image"],
+      "properties": {"image": {"type": "image"}, "box": {"type": "array", "max_items": 4, "items": {"type": "number"}}}}}}},
+    "output": {"type": "object", "additional": true, "properties": {"embeddings": {"type": "array", "items": {"type": "array", "items": {"type": "number"}}}, "dims": {"type": "integer"}}}}},
+  "params": {"type": "object", "properties": {"size": {"type": "integer", "min": 64, "max": 1024, "default": 224}, "pooling": {"type": "enum", "values": ["cls", "mean", "cls_mean"], "default": "cls"},
+             "norm": {"type": "enum", "values": ["lvd", "sat"], "default": "lvd"}, "crop_mode": {"type": "enum", "values": ["square_pad", "stretch"], "default": "square_pad"}}},
+  "policy": {"idle_unload_s": 900, "keep_loaded": false, "max_concurrency": 1}
+}

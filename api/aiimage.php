@@ -54,6 +54,7 @@ require_once __DIR__ . '/aiimage_media.php';         // derivados de imagens (pk
 require_once __DIR__ . '/aiimage_context.php';       // contexto de trabalho (projecto, dataset, versão, servidor) por utilizador
 require_once __DIR__ . '/aiimage_explorer.php';      // Data Explorer: pesquisa, facetas, tags, selecções, comparação, subconjuntos, semelhança
 require_once __DIR__ . '/aiimage_studio.php';        // Annotation Studio: edição por imagem, concorrência, histórico
+require_once __DIR__ . '/aiimage_embeddings.php';    // Embeddings DINOv3, índices FAISS versionados e pesquisa por semelhança (os cálculos correm nos servidores)
 require_once __DIR__ . '/aiimage_models.php';        // Model Registry: modelos assinados, comandos para os agentes (Model Runtime)
 require_once __DIR__ . '/aiimage_workflow.php';      // Workflow colaborativo: tarefas, estados, revisão, propostas, indicadores, publicação
 
@@ -306,7 +307,7 @@ function ai_build_manifest(array $files): string {
 }
 // Ficheiros do agente no disco: bootstrap, worker e módulos pkagent_*.py (nomes planos, aceites pela 2.0)
 function ai_agent_files(): array {
-    $names = [AI_ENTRY, 'pk_aiimage_worker.py'];
+    $names = [AI_ENTRY, 'pk_aiimage_worker.py', 'pkmodel.py'];   // pkmodel.py: SDK dos modelos (importado pelo Model Runtime e pelos adaptadores)
     foreach (glob(AI_ASSETS . 'pkagent_*.py') ?: [] as $f) $names[] = basename($f);
     $files = [];
     foreach (array_unique($names) as $n) {
@@ -366,7 +367,7 @@ function ai_build_package_manifest(array $meta, array $files): string {
 }
 // ── Verificações obrigatórias (release/pacote só é criada, testada, aprovada ou instalada se todas passarem) ──
 const AI_STABLE_SECS = 10;   // ficheiros alterados há menos do que isto contam como "em edição"
-const AI_REQUIRED = ['pk_aiimage_agent.py', 'pk_aiimage_worker.py', 'pkagent_comm.py', 'pkagent_updates.py', 'pkagent_install.py', 'pkagent_tasks.py', 'pkagent_recipes.py', 'pkagent_djobs.py', 'pkagent_executor.py', 'pkagent_runner.py', 'pkagent_services.py', 'pkagent_objstore.py'];
+const AI_REQUIRED = ['pk_aiimage_agent.py', 'pk_aiimage_worker.py', 'pkagent_comm.py', 'pkagent_updates.py', 'pkagent_install.py', 'pkagent_tasks.py', 'pkagent_recipes.py', 'pkagent_djobs.py', 'pkagent_executor.py', 'pkagent_runner.py', 'pkagent_services.py', 'pkagent_objstore.py', 'pkagent_modelrt.py', 'pkagent_modelserver.py', 'pkmodel.py'];
 function ai_check(array &$out, string $id, bool $ok, string $detail): bool {
     $out[] = ['check' => $id, 'ok' => $ok, 'detail' => mb_substr($detail, 0, 300)];
     return $ok;
@@ -624,7 +625,7 @@ try {
 
 // ── Schema ───────────────────────────────────────────────────────
 // Só corre quando AI_SCHEMA muda (sobe-o ao alterar tabelas/colunas abaixo); o normal é uma consulta por pedido.
-const AI_SCHEMA = '22';
+const AI_SCHEMA = '23';
 $aiSchemaOk = false;
 try { $aiSchemaOk = $pdo->query("SELECT v FROM aiimg_settings WHERE k='schema'")->fetchColumn() === AI_SCHEMA; } catch (PDOException $e) {}
 if (!$aiSchemaOk) {
@@ -938,6 +939,7 @@ ai_md_schema($pdo);   // derivados de imagens (schema 16)
 ai_cx_schema($pdo);   // preferências por utilizador: contexto de trabalho (schema 17)
 ai_ex_schema($pdo);   // Data Explorer: tags, selecções, índices de semelhança (schema 18)
 ai_as_schema($pdo);   // Annotation Studio: quem está a editar, gravações (schema 19)
+ai_emb_schema($pdo);  // Embeddings/índices/análises de semelhança (schema 23)
 ai_mr_schema($pdo);   // Model Registry: modelos, versões assinadas, pedidos aos agentes (schema 22)
 ai_wf_schema($pdo);   // Workflow de anotação e revisão: tarefas, itens, eventos, comentários (schema 20)
 $pdo->prepare("REPLACE INTO aiimg_settings (k, v) VALUES ('schema', ?)")->execute([AI_SCHEMA]);
@@ -3138,6 +3140,10 @@ if ($action === 'md_get') {   // GET ?s=<sha256>&v=orig|thumb|preview|webp|tiles
     if (!$scfg['enabled']) ai_err(409, 'Armazenamento não configurado.');
     ai_md_deliver($pdo, $plan, $scfg, $secret, $mcfg);
     exit;
+}
+if (in_array($action, AI_EMB_ACTIONS, true)) {
+    try { ai_json(ai_emb_api($pdo, $action, $method, $uid, $isAdmin, ai_names($pdo), $method === 'POST' ? ai_body() : [], $_GET, ai_md_deps($pdo, $uid, $isAdmin))); }
+    catch (AiPjError $e) { ai_err($e->getCode(), $e->getMessage()); }
 }
 if (in_array($action, AI_MR_ACTIONS, true)) {
     try { ai_json(ai_mr_api($pdo, $action, $method, $uid, $isAdmin, $method === 'POST' ? ai_body() : [], $_GET, ai_names($pdo))); }

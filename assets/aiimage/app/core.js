@@ -280,22 +280,6 @@
       · servidor ${I.server ? A.esc(I.server.name) : 'automático'}</p>`;
   }
 
-  // Annotation Studio (por implementar): as selecções enviadas do Data Explorer ficam visíveis aqui (a anotação em si chega com o módulo)
-  async function selections(box, hl) {
-    const pid = A.ctxInfo?.project?.id;
-    if (!box || !pid) return;
-    let r;
-    try { r = await A.api('ex_selections', null, {project_id: pid}); } catch (e) { box.innerHTML = `<div class="alert alert-danger small">${A.esc(e.message)}</div>`; return; }
-    const L = r.selections.filter(s => s.purpose !== 'batch');
-    const P = {annotate: 'anotar', review: 'rever'};
-    box.innerHTML = `<div class="mx-auto mt-3" style="max-width:820px"><h6>Imagens enviadas do Data Explorer</h6>
-      ${L.length ? `<div class="list-group small">${L.map(s => `<div class="list-group-item${s.id === hl ? ' list-group-item-primary' : ''}"><b>${A.esc(s.name)}</b>
-        <span class="badge bg-light text-dark border">${P[s.purpose] || A.esc(s.purpose)}</span> <span class="ai-meta">${s.count} imagens · ${A.esc(s.created_by)} · ${A.esc(s.created_at)}</span>
-        ${s.note ? `<div>${A.esc(s.note)}</div>` : ''}<div class="ai-meta">manifesto <code>${A.esc(s.manifest)}</code> ·
-        <a href="#/explorer?${s.scope.kind === 'version' ? 'version' : 'collection'}=${s.scope.id}&f=${encodeURIComponent(JSON.stringify({selection: s.id}))}">ver no Data Explorer</a></div></div>`).join('')}</div>`
-        : '<div class="ai-meta">Nenhuma selecção enviada para anotação ou revisão neste projecto. No Data Explorer, selecciona imagens e usa «Annotation Studio» ou «Revisão».</div>'}</div>`;
-  }
-
   let seq = 0;
   async function route() {
     const h = location.hash.replace(/^#\/?/, '');
@@ -317,11 +301,7 @@
       drawCtxBar(); syncUrl();
     }
     const body = m.ctx ? main.querySelector('#aiModBody') : main;
-    if (!m.file) {
-      body.innerHTML = placeholder(m) + (m.ctx ? ctxSummary() : '') + (m.id === 'annotation' ? '<div id="aiSelBox"></div>' : '');
-      if (m.id === 'annotation') selections(body.querySelector('#aiSelBox'), +params.selection || 0);
-      return;
-    }
+    if (!m.file) { body.innerHTML = placeholder(m) + (m.ctx ? ctxSummary() : ''); return; }
     if (!m.ctx) main.innerHTML = '<div class="ai-meta">A carregar…</div>';
     try {
       await loadModule(m);

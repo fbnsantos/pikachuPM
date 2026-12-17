@@ -14,7 +14,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.abspath(os.path.join(HERE, "..", ".."))
 PORT = int(sys.argv[1]) if len(sys.argv) > 1 else 8765
 
-PJ_ACTIONS = json.loads(subprocess.check_output(["php", "-r", "require 'api/aiimage_media.php'; require 'api/aiimage_context.php'; require 'api/aiimage_explorer.php'; echo json_encode(array_merge(AI_PJ_ACTIONS, AI_DS_ACTIONS, AI_AN_ACTIONS, AI_ON_ACTIONS, AI_MD_ACTIONS, AI_CX_ACTIONS, AI_EX_ACTIONS));"], cwd=REPO).decode())
+PJ_ACTIONS = json.loads(subprocess.check_output(["php", "-r", "require 'api/aiimage_media.php'; require 'api/aiimage_context.php'; require 'api/aiimage_explorer.php'; require 'api/aiimage_studio.php'; echo json_encode(array_merge(AI_PJ_ACTIONS, AI_DS_ACTIONS, AI_AN_ACTIONS, AI_ON_ACTIONS, AI_MD_ACTIONS, AI_CX_ACTIONS, AI_EX_ACTIONS, AI_AS_ACTIONS));"], cwd=REPO).decode())
 tab = subprocess.check_output(["php", os.path.join(REPO, "tabs", "aiimage.php")], cwd=REPO).decode()
 now, ts = int(time.time()), time.strftime("%Y-%m-%d %H:%M:%S")
 # plugins do pacote de demonstração tal como o agente 2.5 os reporta (runtime, esquema, recursos; Docker indisponível)
@@ -253,7 +253,9 @@ window.fetch = async (url, opt) => { window.__calls.push([url, opt && opt.body])
     : a === 'job_get' ? {job: Object.assign({log_inc: true, log: null}, JOBS[q.get('uuid')])} : a === 'job_create' ? {ok: true, uuid: '3f1c2b9a-7d4e-4a1b-9c2d-1e2f3a4b5c6d', id: 8} : {ok: true};
   return {ok: true, status: 200, json: async () => body}; };
 window.onerror = (m, s, l) => { document.title = 'ERR ' + m + ' @' + l; };
-</script></head><body><header style="background:#ffcc00;padding:10px">Cabeçalho do PK (simulado)</header><main style="padding:20px">%s</main></body></html>
+</script></head><body><header style="background:#ffcc00;padding:10px">Cabeçalho do PK (simulado)</header><main style="padding:20px">%s</main>
+<script>/* testes automáticos da interface: ?uitest=<nome> carrega tests/aiimage/ui/<nome>.test.js (tests/aiimage/test_ui.py) */
+{ const t = new URLSearchParams(location.search).get('uitest'); if (t && /^[a-z0-9_-]+$/.test(t)) { const s = document.createElement('script'); s.src = '/uitest/' + t + '.test.js'; document.body.appendChild(s); } }</script></body></html>
 """ % (json.dumps(MOCK), json.dumps(HIST), json.dumps(INST), json.dumps(JOBS), json.dumps(SERIES), json.dumps(STORE), json.dumps(LS), json.dumps(PJ_ACTIONS), tab)
 
 root = tempfile.mkdtemp(prefix="aiimg-ui-")
@@ -317,6 +319,7 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             return self._pj(self.rfile.read(int(self.headers.get("Content-Length") or 0)).decode())
         self.send_error(404)
 shutil.copytree(os.path.join(REPO, "assets", "aiimage", "app"), os.path.join(root, "assets", "aiimage", "app"))
+if os.path.isdir(os.path.join(HERE, "ui")): shutil.copytree(os.path.join(HERE, "ui"), os.path.join(root, "uitest"))
 open(os.path.join(root, "index.html"), "w", encoding="utf-8").write(html)
 os.chdir(root)
 print("http://127.0.0.1:%d/#/overview  (Ctrl+C para parar)" % PORT, flush=True)

@@ -8,6 +8,7 @@ if (PHP_SAPI !== 'cli') { http_response_code(404); exit; }
 require __DIR__ . '/../../api/aiimage_media.php';   // inclui ontologias, datasets e anotações
 require __DIR__ . '/../../api/aiimage_context.php';
 require __DIR__ . '/../../api/aiimage_explorer.php';
+require __DIR__ . '/../../api/aiimage_studio.php';
 [, $db, $action, $method, $uid] = $argv + [null, null, '', 'GET', '2'];
 $uid = (int)$uid;
 $pdo = new PDO('sqlite:' . $db, null, null, [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION, PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC]);
@@ -21,6 +22,7 @@ ai_on_schema($pdo);
 ai_md_schema($pdo);
 ai_cx_schema($pdo);
 ai_ex_schema($pdo);
+ai_as_schema($pdo);
 // servidores emparelhados (só as colunas que o contexto lê): dois online, um offline, um em manutenção
 $pdo->exec("CREATE TABLE IF NOT EXISTS aiimg_servers (id INTEGER PRIMARY KEY, name TEXT, owner_id INT, token_hash TEXT, last_seen TEXT, maintenance INT DEFAULT 0, runtime_json TEXT)");
 $pdo->exec("INSERT OR IGNORE INTO aiimg_servers VALUES (1, 'gpu-lab-01', 1, 'h1', NULL, 0, '{\"plugins\":[{\"id\":\"pkmedia.prepare\"},{\"id\":\"pkio.ds_import\"}]}'),
@@ -77,7 +79,7 @@ if ($fresh) {   // dados de exemplo, criados pela própria API
     $pdo->exec("UPDATE aiimg_items SET frame=CAST(substr(name, -8, 4) AS INT) WHERE video IS NOT NULL");
     $d = $ds(4, 'dataset_save', ['project_id' => $p1, 'name' => 'Míldio — folhas', 'description' => 'Detecção de míldio em folhas de videira.', 'modality' => 'rgb', 'tags' => 'míldio, detecção',
                                  'provenance' => ['source' => 'colecção Vinhas — drone e telemóvel'],
-                                 'ontology' => ['classes' => [['name' => 'folha sã', 'color' => '#2e7d32'], ['name' => 'míldio', 'color' => '#c62828'], ['name' => 'míldio inicial', 'parent' => 1, 'color' => '#ef6c00']]]])['id'];
+                                 'ontology' => ['classes' => [['name' => 'folha sã', 'color' => '#2e7d32', 'attributes' => [['name' => 'oclusao', 'type' => 'enum', 'values' => ['nenhuma', 'parcial', 'forte']]]], ['name' => 'míldio', 'color' => '#c62828'], ['name' => 'míldio inicial', 'parent' => 1, 'color' => '#ef6c00']]]])['id'];
     $v = (int)$pdo->query("SELECT id FROM aiimg_ds_versions WHERE dataset_id=$d")->fetchColumn();
     $ds(4, 'ds_members_add', ['version_id' => $v, 'filter' => ['collection_id' => $c, 'campaign' => '2025-vindima']]);
     $ds(4, 'ds_split_auto', ['version_id' => $v, 'ratios' => ['train' => 70, 'val' => 15, 'test' => 15], 'group_by' => ['site', 'acq_date'], 'seed' => 'pk']);
@@ -126,6 +128,7 @@ try {
     $mdDeps = ['store' => $store, 'job' => fn(array $s) => ['uuid' => $s['uuid'], 'warning' => 'Nenhum servidor emparelhado tem o plugin pkmedia.prepare (página de teste)'],
                'job_status' => fn($u) => 'running', 'lines' => fn() => false, 'setting' => $kv,
                'set_setting' => function ($k, $v) use ($pdo) { $pdo->prepare("REPLACE INTO fake_kv VALUES (?, ?)")->execute([$k, $v]); }, 'encrypt' => fn($v) => 'enc', 'pk_access_key' => 'PKKEY', 'browser_presign' => fn() => null];
+    if (in_array($action, AI_AS_ACTIONS, true)) $body = ai_as_api($pdo, $action, $method, $uid, $uid === 1, $names, $in, $get, $mdDeps); else
     if (in_array($action, AI_EX_ACTIONS, true)) $body = ai_ex_api($pdo, $action, $method, $uid, $uid === 1, $names, $in, $get, $mdDeps); else
     if (in_array($action, AI_CX_ACTIONS, true)) $body = ai_cx_api($pdo, $action, $method, $uid, $uid === 1, $in, $get); else
     if (in_array($action, AI_MD_ACTIONS, true)) $body = ai_md_api($pdo, $action, $method, $uid, $uid === 1, $in, $get, $mdDeps); else

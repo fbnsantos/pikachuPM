@@ -141,7 +141,8 @@ function ai_an_store_masks(array &$doc, array $store): void {
 /**
  * Acções das anotações. $store como em ai_ds_api: ['put' => fn(bucket, key, body, sha, ctype): ?erro, 'head' => fn(bucket, key)].
  */
-function ai_an_api(PDO $pdo, string $action, string $method, int $uid, bool $isAdmin, array $names, array $in, array $get, array $store = []): array {
+// $opt (só chamadas internas, nunca do browser): retract_own → retirar (rejected) as próprias anotações humanas por rever sem a permissão de rever (Annotation Studio)
+function ai_an_api(PDO $pdo, string $action, string $method, int $uid, bool $isAdmin, array $names, array $in, array $get, array $store = [], array $opt = []): array {
     if (!in_array($action, AI_AN_GET, true) && $method !== 'POST') ai_pj_fail(405, 'POST');
     $uname = fn($id) => $names[(int)$id] ?? ('user' . (int)$id);
     $me = ['id' => $uid, 'name' => $uname($uid)];
@@ -209,7 +210,10 @@ function ai_an_api(PDO $pdo, string $action, string $method, int $uid, bool $isA
                         'model' => $prev['model'] ?? null, 'confidence' => $prev['confidence'] ?? null], fn($x) => $x !== null);
                 }
                 if ($a['status'] !== 'pending') {
-                    if (!$canReview) { ai_pj_audit($pdo, $uid, (int)$c['d']['project_id'], 'denied', 'an_put', ['cap' => 'review', 'dataset' => $c['d']['name']], false);
+                    $prevA = $old ? json_decode($old['data_json'], true) : null;
+                    $ownRetract = !empty($opt['retract_own']) && $a['status'] === 'rejected' && $prevA && $prevA['origin'] === 'human'
+                                  && (int)($prevA['author']['id'] ?? 0) === $uid && $prevA['status'] === 'pending';
+                    if (!$canReview && !$ownRetract) { ai_pj_audit($pdo, $uid, (int)$c['d']['project_id'], 'denied', 'an_put', ['cap' => 'review', 'dataset' => $c['d']['name']], false);
                                        ai_pj_fail(403, "$p: validar/rejeitar precisa da permissão de rever anotações"); }
                 }
                 $a['created_at'] = $now;

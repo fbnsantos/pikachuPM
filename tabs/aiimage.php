@@ -9,21 +9,22 @@
 //   'file' => true          → assets/aiimage/app/<id>.js existe (senão é placeholder "em desenvolvimento")
 //   'collapse' => true      → recolhe a barra lateral ao entrar (áreas de trabalho largas)
 //   'desc' => '…'           → texto do placeholder / subtítulo
+//   'ctx' => true           → mostra a barra de contexto (projecto, dataset, versão, servidor) e preserva-o (core.js, api/aiimage_context.php)
 $AIIMG_NAV = [
     'WORKSPACE' => [
         'overview'   => ['Overview', 'speedometer2', ['file' => true]],
         'projects'   => ['Projects', 'folder2-open', ['file' => true, 'desc' => 'Projectos de visão/IA: datasets, modelos e experiências agrupados.']],
-        'datasets'   => ['Datasets', 'collection', ['file' => true, 'desc' => 'Conjuntos de imagens, versões e divisões treino/validação/teste.']],
+        'datasets'   => ['Datasets', 'collection', ['file' => true, 'ctx' => true, 'desc' => 'Conjuntos de imagens, versões e divisões treino/validação/teste.']],
         'ontologies' => ['Ontologies', 'diagram-2', ['file' => true, 'desc' => 'Ontologias, correspondências entre classes e datasets agregados.']],
-        'explorer'   => ['Data Explorer', 'grid-3x3-gap', ['file' => true, 'desc' => 'Galeria de imagens: miniaturas, tiles, máscaras e metadados preparados nos servidores.']],
-        'annotation' => ['Annotation Studio', 'bounding-box', ['collapse' => true, 'desc' => 'Anotação de imagens (caixas, polígonos, máscaras, classes).']],
+        'explorer'   => ['Data Explorer', 'grid-3x3-gap', ['file' => true, 'ctx' => true, 'desc' => 'Galeria de imagens: miniaturas, tiles, máscaras e metadados preparados nos servidores.']],
+        'annotation' => ['Annotation Studio', 'bounding-box', ['collapse' => true, 'ctx' => true, 'desc' => 'Anotação de imagens (caixas, polígonos, máscaras, classes).']],
     ],
     'INTELLIGENCE' => [
-        'models'          => ['Models', 'boxes', ['desc' => 'Registo de modelos, versões, métricas e pesos.']],
-        'assistant'       => ['AI Assistant', 'chat-dots', ['desc' => 'Assistente para explorar dados, sugerir anotações e configurar treinos.']],
+        'models'          => ['Models', 'boxes', ['ctx' => true, 'desc' => 'Registo de modelos, versões, métricas e pesos.']],
+        'assistant'       => ['AI Assistant', 'chat-dots', ['ctx' => true, 'desc' => 'Assistente para explorar dados, sugerir anotações e configurar treinos.']],
         'active-learning' => ['Active Learning', 'arrow-repeat', ['desc' => 'Selecção das imagens mais informativas para anotar a seguir.']],
         'pipelines'       => ['Pipelines', 'diagram-3', ['collapse' => true, 'desc' => 'Pipeline Builder: encadear pré-processamento, treino, avaliação e exportação.']],
-        'training'        => ['Training', 'cpu', ['desc' => 'Lançar e acompanhar treinos nos servidores emparelhados.']],
+        'training'        => ['Training', 'cpu', ['ctx' => true, 'desc' => 'Lançar e acompanhar treinos nos servidores emparelhados.']],
         'experiments'     => ['Experiments', 'graph-up', ['desc' => 'Comparação de execuções, hiperparâmetros e métricas.']],
     ],
     'INFRASTRUCTURE' => [
@@ -41,7 +42,7 @@ foreach ($AIIMG_NAV as $sec => $items) {
     foreach ($items as $id => [$label, $icon, $opt]) {
         $hasFile = !empty($opt['file']) && is_file($aiDir . $id . '.js');
         $aiMods[] = ['id' => $id, 'label' => $label, 'icon' => $icon, 'section' => $sec, 'desc' => $opt['desc'] ?? '',
-                     'collapse' => !empty($opt['collapse']), 'file' => $hasFile, 'v' => $hasFile ? filemtime($aiDir . $id . '.js') : 0];
+                     'collapse' => !empty($opt['collapse']), 'ctx' => !empty($opt['ctx']), 'file' => $hasFile, 'v' => $hasFile ? filemtime($aiDir . $id . '.js') : 0];
     }
 }
 $aiCoreV = @filemtime($aiDir . 'core.js') ?: 1;
@@ -93,6 +94,10 @@ $aiCoreV = @filemtime($aiDir . 'core.js') ?: 1;
 .ai-cmd code { flex:1; display:block; background:#1e1e1e; color:#d4d4d4; padding:8px 10px; border-radius:6px; font-size:.82em; word-break:break-all; white-space:pre-wrap; }
 .ai-stat { border:1px solid #dee2e6; border-radius:10px; padding:12px 14px; background:#fff; }
 .ai-stat .ai-big { font-size:1.6em; font-weight:600; line-height:1.2; }
+.ai-ctx { position:sticky; top:-16px; z-index:20; margin:-16px -18px 12px; padding:8px 18px; background:#f8fbff; border-bottom:1px solid #dee2e6; display:flex; flex-wrap:wrap; gap:8px 14px; align-items:center; font-size:.85em; }
+.ai-ctx label { display:flex; align-items:center; gap:6px; margin:0; color:#495057; }
+.ai-ctx select { width:auto; max-width:230px; }
+.ai-ctx-issues { margin:-6px 0 10px; font-size:.82em; }
 .ai-placeholder { max-width:640px; margin:40px auto; text-align:center; color:#6c757d; }
 .ai-placeholder i.bi { font-size:2.6em; color:#adb5bd; }
 @media (max-width: 768px) { .aiimg-side { width:52px; } .aiimg .aiimg-side .aiimg-title, .aiimg .aiimg-nav a span, .aiimg .aiimg-nav a .aiimg-dev { display:none; } .aiimg-nav a { justify-content:center; padding:8px 0; } .aiimg-sec { font-size:0; padding:6px 0; } }

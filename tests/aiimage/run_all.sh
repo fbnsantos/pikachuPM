@@ -3,7 +3,7 @@
 cd "$(dirname "$0")/../.." || exit 1
 rc=0
 echo "== lint =="
-php -l api/aiimage.php >/dev/null && php -l api/aiimage_store.php >/dev/null && php -l api/aiimage_projects.php >/dev/null && php -l api/aiimage_datasets.php >/dev/null && php -l api/aiimage_annotation_format.php >/dev/null && php -l api/aiimage_annotations.php >/dev/null && php -l api/aiimage_io.php >/dev/null && php -l api/aiimage_ontology.php >/dev/null && php -l api/aiimage_media.php >/dev/null && php -l api/s3_lib.php >/dev/null && php -l tabs/aiimage.php >/dev/null || rc=1
+php -l api/aiimage.php >/dev/null && php -l api/aiimage_store.php >/dev/null && php -l api/aiimage_projects.php >/dev/null && php -l api/aiimage_datasets.php >/dev/null && php -l api/aiimage_annotation_format.php >/dev/null && php -l api/aiimage_annotations.php >/dev/null && php -l api/aiimage_io.php >/dev/null && php -l api/aiimage_ontology.php >/dev/null && php -l api/aiimage_media.php >/dev/null && php -l api/aiimage_context.php >/dev/null && php -l api/s3_lib.php >/dev/null && php -l tabs/aiimage.php >/dev/null || rc=1
 python3 -c "import ast,sys; [ast.parse(open(f).read(), f) for f in sys.argv[1:]]" assets/aiimage/*.py assets/aiimage/packages/*/*.py tests/aiimage/*.py tests/aiimage/fixtures/fake_sys.py || rc=1
 PYTHONDONTWRITEBYTECODE=1 python3 assets/aiimage/pk_aiimage_agent.py --selftest >/dev/null || rc=1
 php tests/aiimage/test_api_consts.php || rc=1
@@ -39,6 +39,8 @@ echo "== imagens para o browser: plugin pkmedia (Python) =="
 python3 -I tests/aiimage/test_pkmedia.py || rc=1
 echo "== imagens para o browser: cache, permissões e entrega (aiimage_media.php) =="
 php tests/aiimage/test_media.php || rc=1
+echo "== contexto de trabalho comum (projecto, dataset, versão, servidor; aiimage_context.php) =="
+php tests/aiimage/test_context.php || rc=1
 echo "== executor genérico (pacote pkdemo, processos reais) =="
 python3 -I tests/aiimage/test_executor.py || rc=1
 echo "== Installation Manager (receitas reais, ferramentas de sistema simuladas) =="

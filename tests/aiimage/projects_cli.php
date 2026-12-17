@@ -6,6 +6,7 @@
 // Saída: {"code": 200, "body": {...}}
 if (PHP_SAPI !== 'cli') { http_response_code(404); exit; }
 require __DIR__ . '/../../api/aiimage_media.php';   // inclui ontologias, datasets e anotações
+require __DIR__ . '/../../api/aiimage_context.php';
 [, $db, $action, $method, $uid] = $argv + [null, null, '', 'GET', '2'];
 $uid = (int)$uid;
 $pdo = new PDO('sqlite:' . $db, null, null, [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION, PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC]);
@@ -17,6 +18,13 @@ ai_ds_schema($pdo);
 ai_an_schema($pdo);
 ai_on_schema($pdo);
 ai_md_schema($pdo);
+ai_cx_schema($pdo);
+// servidores emparelhados (só as colunas que o contexto lê): dois online, um offline, um em manutenção
+$pdo->exec("CREATE TABLE IF NOT EXISTS aiimg_servers (id INTEGER PRIMARY KEY, name TEXT, owner_id INT, token_hash TEXT, last_seen TEXT, maintenance INT DEFAULT 0, runtime_json TEXT)");
+$pdo->exec("INSERT OR IGNORE INTO aiimg_servers VALUES (1, 'gpu-lab-01', 1, 'h1', NULL, 0, '{\"plugins\":[{\"id\":\"pkmedia.prepare\"},{\"id\":\"pkio.ds_import\"}]}'),
+            (2, 'ada6000', 3, 'h2', NULL, 0, '{\"plugins\":[{\"id\":\"pkmedia.prepare\"}]}'), (3, 'portatil-rui', 3, 'h3', '2020-01-01 00:00:00', 0, '{}'),
+            (4, 'gpu-lab-02', 1, 'h4', NULL, 1, '{}'), (5, 'por-emparelhar', 3, NULL, NULL, 0, '{}')");
+$pdo->prepare("UPDATE aiimg_servers SET last_seen=? WHERE id IN (1, 2, 4)")->execute([date('Y-m-d H:i:s')]);
 $pdo->exec("CREATE TABLE IF NOT EXISTS fake_kv (k TEXT PRIMARY KEY, v TEXT)");
 $pdo->exec("CREATE TABLE IF NOT EXISTS fake_s3 (k TEXT PRIMARY KEY, body BLOB)");
 $store = [
@@ -98,6 +106,7 @@ try {
     $mdDeps = ['store' => $store, 'job' => fn(array $s) => ['uuid' => $s['uuid'], 'warning' => 'Nenhum servidor emparelhado tem o plugin pkmedia.prepare (página de teste)'],
                'job_status' => fn($u) => 'running', 'lines' => fn() => false, 'setting' => $kv,
                'set_setting' => function ($k, $v) use ($pdo) { $pdo->prepare("REPLACE INTO fake_kv VALUES (?, ?)")->execute([$k, $v]); }, 'encrypt' => fn($v) => 'enc', 'pk_access_key' => 'PKKEY', 'browser_presign' => fn() => null];
+    if (in_array($action, AI_CX_ACTIONS, true)) $body = ai_cx_api($pdo, $action, $method, $uid, $uid === 1, $in, $get); else
     if (in_array($action, AI_MD_ACTIONS, true)) $body = ai_md_api($pdo, $action, $method, $uid, $uid === 1, $in, $get, $mdDeps); else
     $body = in_array($action, AI_ON_ACTIONS, true) ? ai_on_api($pdo, $action, $method, $uid, $uid === 1, $names, $in, $get)
           : (in_array($action, AI_AN_ACTIONS, true) ? ai_an_api($pdo, $action, $method, $uid, $uid === 1, $names, $in, $get, $store)

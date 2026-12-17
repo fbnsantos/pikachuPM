@@ -19,6 +19,13 @@
 
   const A = window.AIIMG = {
     modules: {}, data: null, current: null, params: {},
+    // contexto de trabalho comum (projecto, dataset, versão, servidor): validado e guardado pelo PK (ctx_get/ctx_save)
+    ctx: null, ctxInfo: null,
+    ctxServer() { return A.ctx && A.ctx.server !== 'auto' && A.ctx.server ? +A.ctx.server : null; },
+    // um módulo abriu outro dataset/versão: o contexto acompanha (sem redesenhar o módulo)
+    ctxFollow(part) { return ctxSave(part, false); },
+    // mudar o contexto e redesenhar o módulo actual (ou chamar onCtx)
+    setCtx(part) { return ctxSave(part, true); },
     register(id, def) { A.modules[id] = def; },
     esc: s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])),
     async api(action, body, params) {
@@ -190,12 +197,95 @@
       <p class="ai-meta">Este módulo ainda não está implementado. Os servidores, os trabalhos e as actualizações do agente já estão disponíveis em <a href="#/servers">Servers</a>, <a href="#/jobs">Jobs</a> e <a href="#/updates">Agent Updates</a>.</p></div>`;
   }
 
+  // ── contexto de trabalho (barra no topo dos módulos com 'ctx' em tabs/aiimage.php) ──
+  // URL: #/<módulo>?…&p=<projecto>&ds=<dataset>&dv=<versão>&srv=<servidor|auto> — o PK valida tudo (permissões e disponibilidade)
+  const CX = {p: 'project_id', ds: 'dataset_id', dv: 'version_id', srv: 'server'};
+  const CXF = Object.values(CX);
+  const sameCtx = (a, b) => !!a && !!b && CXF.every(f => String(a[f] ?? '') === String(b[f] ?? ''));
+  let cxErr = '';
+  function ctxQs() {
+    const c = A.ctx || {}, q = {};
+    if (c.project_id) q.p = c.project_id;
+    if (c.dataset_id) q.ds = c.dataset_id;
+    if (c.version_id) q.dv = c.version_id;
+    if (c.server && c.server !== 'auto') q.srv = c.server;
+    return q;
+  }
+  function syncUrl() {   // o URL mostra sempre o contexto (pode copiar-se e abrir noutro lado)
+    if (!MODS[A.current]?.ctx) return;
+    const q = new URLSearchParams(Object.assign({}, A.params, ctxQs())).toString();
+    const h = '#/' + A.current + (q ? '?' + q : '');
+    if (location.hash !== h) history.replaceState(null, '', location.pathname + location.search + h);
+  }
+  async function ctxLoad(params) {
+    const q = {};
+    for (const [k, f] of Object.entries(CX)) if (params[k] != null && params[k] !== '') q[f] = params[k];
+    const fromUrl = Object.keys(q).length > 0;
+    if (A.ctxInfo && (!fromUrl || Object.entries(q).every(([f, v]) => String(A.ctx[f] ?? '') === String(v)))) return;   // já carregado: preserva
+    const r = await A.api('ctx_get', null, q);
+    A.ctxInfo = r; A.ctx = r.context; cxErr = '';
+    // um link válido passa a ser a preferência; um link com partes recusadas não apaga a preferência guardada
+    if (fromUrl && !r.issues.some(x => x.level !== 'warning') && !sameCtx(r.saved, r.context)) A.api('ctx_save', {context: r.context}).catch(() => {});
+  }
+  async function ctxSave(part, notify) {
+    const c = Object.assign({project_id: null, dataset_id: null, version_id: null, server: 'auto'}, A.ctx || {}, part);
+    const was = A.ctx || {};
+    if ('project_id' in part && +part.project_id !== +was.project_id) { if (!('dataset_id' in part)) c.dataset_id = null; if (!('version_id' in part)) c.version_id = null; }
+    if ('dataset_id' in part && +part.dataset_id !== +was.dataset_id && !('version_id' in part)) c.version_id = null;
+    if (part.dataset_id && !('project_id' in part) && !(A.ctxInfo?.options.datasets || []).some(d => d.id === +part.dataset_id)) c.project_id = null;   // o PK encontra o projecto
+    if (sameCtx(was, c) && !notify) return;
+    try { const r = await A.api('ctx_save', {context: c}); A.ctxInfo = r; A.ctx = r.context; cxErr = ''; }
+    catch (e) { cxErr = e.message; drawCtxBar(); return; }
+    drawCtxBar(); syncUrl();
+    if (!notify) return;
+    const def = A.modules[A.current];
+    if (def && def.onCtx) { try { def.onCtx(A.ctx); } catch (e) {} return; }
+    A.params = {};   // os parâmetros próprios do módulo eram do contexto anterior
+    const q = new URLSearchParams(ctxQs()).toString(), h = '#/' + A.current + (q ? '?' + q : '');
+    if (location.hash === h) route(); else location.hash = h;
+  }
+  function drawCtxBar() {
+    const bar = main.querySelector('#aiCtxBar');
+    if (!bar) return;
+    const I = A.ctxInfo, c = A.ctx || {}, esc = A.esc;
+    if (!I) { bar.innerHTML = `<div class="ai-ctx"><i class="bi bi-crosshair"></i><span class="text-danger">Contexto indisponível${cxErr ? ': ' + esc(cxErr) : ''}</span></div>`; return; }
+    const o = I.options, opt = (v, t, sel) => `<option value="${esc(v)}" ${sel ? 'selected' : ''}>${esc(t)}</option>`;
+    const vlab = v => v.number ? `v${v.number}${v.status === 'published' ? '' : ' (trabalho)'}` : 'em trabalho';
+    bar.innerHTML = `<div class="ai-ctx" role="toolbar" aria-label="Contexto de trabalho">
+      <i class="bi bi-crosshair text-primary" title="Contexto de trabalho: comum a Datasets, Data Explorer, Annotation Studio, Models, AI Assistant e Training"></i>
+      <label>Projecto <select class="form-select form-select-sm" data-cx="project_id"><option value="">— escolher —</option>
+        ${o.projects.map(p => opt(p.id, p.name + (p.archived ? ' (arquivado)' : ''), p.id === c.project_id)).join('')}</select></label>
+      <label>Dataset <select class="form-select form-select-sm" data-cx="dataset_id" ${c.project_id ? '' : 'disabled'}><option value="">— nenhum —</option>
+        ${o.datasets.map(d => opt(d.id, d.name + (d.shared ? ' (partilhado)' : '') + (d.aggregate ? ' (agregado)' : ''), d.id === c.dataset_id)).join('')}</select></label>
+      <label>Versão <select class="form-select form-select-sm" data-cx="version_id" ${o.versions.length ? '' : 'disabled'}>
+        ${o.versions.length ? o.versions.map(v => opt(v.id, vlab(v) + (v.items != null ? ` · ${v.items} imagens` : ''), v.id === c.version_id)).join('') : '<option value="">—</option>'}</select></label>
+      <label>Servidor <select class="form-select form-select-sm" data-cx="server">${opt('auto', 'Automático (o escalonador escolhe)', c.server === 'auto')}
+        ${o.servers.map(s => opt(s.id, s.name + (s.maintenance ? ' · manutenção' : s.online ? '' : ' · offline'), s.id === c.server)).join('')}</select></label>
+      <button type="button" class="btn btn-sm btn-link p-0 ms-auto" data-copy="${esc(location.href)}" title="Copiar o link desta página com este contexto"><i class="bi bi-link-45deg"></i></button></div>
+      ${I.issues.length || cxErr ? `<div class="ai-ctx-issues">${I.issues.map(x => `<div class="text-${x.level === 'warning' ? 'warning' : 'danger'}"><i class="bi bi-exclamation-triangle"></i> ${esc(x.msg)}</div>`).join('')}${cxErr ? `<div class="text-danger">${esc(cxErr)}</div>` : ''}</div>` : ''}`;
+    const cp = bar.querySelector('[data-copy]');
+    if (cp) setTimeout(() => { cp.dataset.copy = location.href; }, 0);
+  }
+  main.addEventListener('change', ev => {
+    const s = ev.target.closest && ev.target.closest('#aiCtxBar [data-cx]');
+    if (!s) return;
+    const f = s.dataset.cx, v = s.value;
+    A.setCtx({[f]: f === 'server' ? (v === 'auto' ? 'auto' : +v) : (v ? +v : null)});
+  });
+  function ctxSummary() {
+    const I = A.ctxInfo;
+    if (!I || !I.project) return '<p class="ai-meta text-center">Escolhe um projecto no topo: o contexto acompanha-te entre as páginas.</p>';
+    return `<p class="ai-meta text-center">Contexto: <b>${A.esc(I.project.name)}</b>${I.dataset ? ` · ${A.esc(I.dataset.name)}${I.version ? (I.version.number ? ' v' + I.version.number : ' (em trabalho)') : ''}` : ''}
+      · servidor ${I.server ? A.esc(I.server.name) : 'automático'}</p>`;
+  }
+
   let seq = 0;
   async function route() {
     const h = location.hash.replace(/^#\/?/, '');
     const [id0, qs] = h.split('?');
     const m = MODS[id0] || MODS.overview;
-    const params = Object.fromEntries(new URLSearchParams(qs || ''));
+    const all = Object.fromEntries(new URLSearchParams(qs || ''));
+    const params = Object.fromEntries(Object.entries(all).filter(([k]) => !(m.ctx && k in CX)));   // os do contexto não são do módulo
     const my = ++seq;
     const prev = A.modules[A.current];
     if (prev && prev.destroy && A.current !== m.id) { try { prev.destroy(); } catch (e) {} }
@@ -203,16 +293,23 @@
     root.querySelectorAll('.aiimg-nav a').forEach(a => a.classList.toggle('active', a.dataset.mod === m.id));
     setCollapsed(m.collapse ? true : userCollapsed);
     document.title = 'AI Image · ' + m.label;
-    if (!m.file) { main.innerHTML = placeholder(m); return; }
-    main.innerHTML = '<div class="ai-meta">A carregar…</div>';
+    if (m.ctx) {
+      main.innerHTML = '<div id="aiCtxBar"></div><div id="aiModBody"><div class="ai-meta">A carregar…</div></div>';
+      try { await ctxLoad(all); } catch (e) { cxErr = e.message; }
+      if (my !== seq) return;
+      drawCtxBar(); syncUrl();
+    }
+    const body = m.ctx ? main.querySelector('#aiModBody') : main;
+    if (!m.file) { body.innerHTML = placeholder(m) + (m.ctx ? ctxSummary() : ''); return; }
+    if (!m.ctx) main.innerHTML = '<div class="ai-meta">A carregar…</div>';
     try {
       await loadModule(m);
       if (!A.data) await A.refresh();
       if (my !== seq) return;   // entretanto mudou de secção
-      main.innerHTML = '';
-      A.modules[m.id].render(main, A.data, params);
+      body.innerHTML = '';
+      A.modules[m.id].render(body, A.data, params);
     } catch (e) {
-      if (my === seq) main.innerHTML = '<div class="alert alert-danger">' + A.esc(e.message) + '</div>';
+      if (my === seq) body.innerHTML = '<div class="alert alert-danger">' + A.esc(e.message) + '</div>';
     }
   }
   window.addEventListener('hashchange', route);

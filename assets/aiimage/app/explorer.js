@@ -3,7 +3,8 @@
 // Páginas por cursor com carregamento progressivo (scroll infinito), imagens com loading="lazy" e cache HTTP do browser
 // (URLs por conteúdo, imutáveis). Visualizador: miniatura → 1024 px → tiles (imagens grandes) ou WebP/original;
 // composição multiespectral, sobreposição das máscaras rasterizadas e metadados.
-// Rotas: #/explorer · #/explorer?collection=3 · #/explorer?version=7[&split=train]
+// Rotas: #/explorer · #/explorer?collection=3 · #/explorer?version=7[&split=train] · #/explorer?pick=1
+// Contexto de trabalho (core.js): sem parâmetros abre a versão do contexto; abrir uma versão muda o contexto; o servidor do contexto é o pré-escolhido.
 (function () {
   'use strict';
   const A = window.AIIMG, esc = A.esc;
@@ -51,6 +52,7 @@
       S = params.version ? {kind: 'version', id: +params.version, split: params.split || ''} : {kind: 'collection', id: +params.collection};
       return openScope();
     }
+    if (!params.pick && A.ctx?.version_id) { S = {kind: 'version', id: A.ctx.version_id, split: ''}; return openScope(); }
     return pick();
   }
 
@@ -59,6 +61,8 @@
     el.innerHTML = '<div class="ai-meta">A carregar…</div>';
     let ov;
     try { ov = await A.api('ds_overview'); } catch (e) { el.innerHTML = `<div class="alert alert-danger">${esc(e.message)}</div>`; return; }
+    const cp = A.ctxInfo?.project;   // só o projecto do contexto
+    if (cp) { const ids = new Set((A.ctxInfo.options.datasets || []).map(x => x.id)); ov = Object.assign({}, ov, {datasets: ov.datasets.filter(x => ids.has(x.id)), collections: ov.collections.filter(c => c.project_id === cp.id)}); }
     const mod = m => ov.modalities?.[m] || m;
     el.innerHTML = `<h4><i class="bi bi-grid-3x3-gap"></i> Data Explorer</h4>
       <div class="ai-meta mb-3">Galeria das imagens de uma colecção (originais) ou de uma versão de dataset. As miniaturas, pré-visualizações, tiles, máscaras e metadados
@@ -76,10 +80,11 @@
   async function openScope() {
     el.innerHTML = '<div class="ai-meta">A carregar…</div>';
     try { last = await A.api('md_list', null, Object.assign(qs(), S.split ? {split: S.split} : {}, {limit: 60})); }
-    catch (e) { el.innerHTML = `<a href="#/explorer" class="small"><i class="bi bi-arrow-left"></i> Data Explorer</a><div class="alert alert-danger mt-2">${esc(e.message)}</div>`; return; }
+    catch (e) { el.innerHTML = `<a href="#/explorer?pick=1" class="small"><i class="bi bi-arrow-left"></i> Data Explorer</a><div class="alert alert-danger mt-2">${esc(e.message)}</div>`; return; }
     Object.assign(S, last.scope);
+    if (S.kind === 'version' && S.dataset_id) A.ctxFollow({dataset_id: S.dataset_id, version_id: S.id});
     items = last.items; next = last.next;
-    el.innerHTML = `<a href="#/explorer" class="small"><i class="bi bi-arrow-left"></i> Data Explorer</a>
+    el.innerHTML = `<a href="#/explorer?pick=1" class="small"><i class="bi bi-arrow-left"></i> Data Explorer</a>
       <h4 class="d-flex align-items-center gap-2 mt-1"><i class="bi bi-grid-3x3-gap"></i> ${esc(S.name)}
         <span class="badge bg-light text-dark border">${S.kind === 'version' ? 'versão de dataset' : 'colecção'}</span>
         <span class="ai-meta">${last.total} imagens</span>
@@ -167,7 +172,7 @@
         <span class="form-check-label">${esc(last.variants[v])}${v === 'tiles' ? ' <span class="ai-meta">(só acima de 4096 px)</span>' : v === 'mask' && S.kind !== 'version' ? ' <span class="ai-meta">(só em versões de dataset)</span>' : v === 'webp' ? ' <span class="ai-meta">(até 16383 px)</span>' : ''}</span></label></div>`).join('')}</div>
       <div class="row g-2 mt-1"><div class="col-md-6"><label class="form-label small">Bandas da composição (msi)</label><input class="form-control form-control-sm" id="mdBands" placeholder="ex.: 4,3,2 (vazio = as 3 primeiras)"></div>
         <div class="col-md-6"><label class="form-label small">Servidor</label><select class="form-select form-select-sm" id="mdSrv"><option value="">qualquer um com o pacote</option>
-          ${srv.map(s => `<option value="${s.id}">${esc(s.name)}</option>`).join('')}</select></div></div>
+          ${srv.map(s => `<option value="${s.id}" ${s.id === A.ctxServer() ? 'selected' : ''}>${esc(s.name)}</option>`).join('')}</select></div></div>
       <label class="form-check mt-2"><input class="form-check-input" type="checkbox" id="mdRetry"><span class="form-check-label">tentar de novo as que falharam</span></label>
       <div class="d-flex gap-2 mt-3"><button class="btn btn-primary btn-sm" id="mdGo">Preparar</button><span class="small" id="mdPrepMsg"></span></div>`);
     mb.querySelector('#mdGo').onclick = async () => {

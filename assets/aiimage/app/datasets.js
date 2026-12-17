@@ -1,7 +1,8 @@
 // AI Image → Datasets (Dataset Manager): colecções de originais (no ai-raw, endereçados por SHA-256) e datasets lógicos
 // com versões de trabalho editáveis e versões publicadas imutáveis (manifesto JSONL no MinIO). Splits treino/validação/
 // teste são atributos das referências: nenhuma imagem é copiada. Permissões do projecto (Projects), verificadas no servidor.
-// Rotas: #/datasets · #/datasets?collection=5 · #/datasets?id=3&v=12
+// Rotas: #/datasets · #/datasets?collection=5 · #/datasets?id=3&v=12 · #/datasets?list=1[&all=1]
+// Contexto de trabalho (core.js): sem parâmetros abre o dataset/versão do contexto; abrir um dataset muda o contexto.
 (function () {
   'use strict';
   const A = window.AIIMG, esc = A.esc;
@@ -30,13 +31,17 @@
     try { ov = await A.api('ds_overview'); } catch (e) { el.innerHTML = `<div class="alert alert-danger">${esc(e.message)}</div>`; return; }
     if (params.collection) { view = {t: 'coll', id: +params.collection}; return loadColl(); }
     if (params.id) { view = {t: 'ds', id: +params.id, v: params.v ? +params.v : 0}; return loadDs(); }
-    view = {t: 'list'}; drawList();
+    if (!params.list && A.ctx?.dataset_id) { view = {t: 'ds', id: A.ctx.dataset_id, v: A.ctx.version_id || 0}; return loadDs(); }
+    view = {t: 'list', all: !!params.all}; drawList();
   }
-  const back = `<a href="#/datasets" class="small"><i class="bi bi-arrow-left"></i> Datasets</a>`;
+  const back = `<a href="#/datasets?list=1" class="small"><i class="bi bi-arrow-left"></i> Datasets</a>`;
 
   // ── vista geral ──
   function drawList() {
     const editable = ov.projects.filter(p => p.can_edit);
+    // filtrado pelo projecto do contexto (as opções vêm do PK: os do projecto e os partilhados com ele)
+    const cp = A.ctxInfo?.project, inCtx = !view.all && cp ? new Set((A.ctxInfo.options.datasets || []).map(x => x.id)) : null;
+    const L = inCtx ? {datasets: ov.datasets.filter(x => inCtx.has(x.id)), collections: ov.collections.filter(c => c.project_id === cp.id)} : ov;
     el.innerHTML = `
       <h4 class="d-flex align-items-center gap-2"><i class="bi bi-collection"></i> Datasets
         <span class="ms-auto d-flex gap-2">${editable.length ? `<button class="btn btn-sm btn-outline-primary" data-act="ioImport"><i class="bi bi-box-arrow-in-down"></i> Importar</button>
@@ -46,11 +51,12 @@
         Os <b>datasets</b> são selecções lógicas dessas imagens, com ontologia e versões: edita-se uma versão de trabalho e publica-se uma versão imutável, cujo manifesto fica no MinIO.
         A mesma imagem pode entrar em vários datasets e os splits treino/validação/teste não copiam ficheiros.</div>
       ${!ov.projects.length ? `<div class="alert alert-info small">Os datasets pertencem a projectos. Cria ou pede acesso a um projecto na página <a href="#/projects">Projects</a>.</div>` : ''}
+      ${cp ? `<div class="small mb-2">${inCtx ? `Do projecto <b>${esc(cp.name)}</b> (contexto) · <a href="#/datasets?list=1&all=1">todos os projectos</a>` : `Todos os projectos · <a href="#/datasets?list=1">só ${esc(cp.name)}</a>`}</div>` : ''}
       <div id="dsMsg" class="small"></div>
       <h6 class="mt-2">Datasets</h6>
-      ${ov.datasets.length ? `<div class="table-responsive"><table class="table table-sm table-hover align-middle small">
+      ${L.datasets.length ? `<div class="table-responsive"><table class="table table-sm table-hover align-middle small">
         <thead><tr><th>Dataset</th><th>Projecto</th><th>Modalidade</th><th>Etiquetas</th><th>Proprietário</th><th>Última versão</th><th class="text-end">Imagens</th><th>Actualizado</th></tr></thead>
-        <tbody>${ov.datasets.map(d => `<tr role="button" data-open-ds="${d.id}">
+        <tbody>${L.datasets.map(d => `<tr role="button" data-open-ds="${d.id}">
           <td><b>${esc(d.name)}</b>${d.draft_id ? ' <span class="badge bg-light text-dark border" title="Tem uma versão de trabalho">rascunho</span>' : ''}
             ${d.description ? `<div class="ai-meta text-truncate" style="max-width:300px">${esc(d.description.split('\n')[0])}</div>` : ''}</td>
           <td>${esc(d.project)}${d.shared ? ` <span class="badge bg-info text-dark" title="Partilhado com ${esc(d.via)} (só leitura)">partilhado</span>` : ''}</td>
@@ -61,9 +67,9 @@
           <td class="text-end">${d.latest ? d.latest.items : ''}</td><td class="ai-meta">${esc(A.ago(d.updated_at))}</td></tr>`).join('')}</tbody></table></div>`
       : '<div class="ai-meta mb-3">Ainda não há datasets.</div>'}
       <h6 class="mt-3">Colecções de dados originais</h6>
-      ${ov.collections.length ? `<div class="table-responsive"><table class="table table-sm table-hover align-middle small">
+      ${L.collections.length ? `<div class="table-responsive"><table class="table table-sm table-hover align-middle small">
         <thead><tr><th>Colecção</th><th>Projecto</th><th>Modalidade</th><th>Origem</th><th class="text-end">Imagens</th><th class="text-end">Tamanho</th><th>Actualizada</th></tr></thead>
-        <tbody>${ov.collections.map(c => `<tr role="button" data-open-coll="${c.id}">
+        <tbody>${L.collections.map(c => `<tr role="button" data-open-coll="${c.id}">
           <td><b>${esc(c.name)}</b>${c.description ? `<div class="ai-meta text-truncate" style="max-width:300px">${esc(c.description.split('\n')[0])}</div>` : ''}</td>
           <td>${esc(c.project)}</td><td>${esc(ov.modalities[c.modality] || c.modality)}</td><td class="ai-meta">${esc(c.provenance.source || '')}</td>
           <td class="text-end">${c.items}</td><td class="text-end">${fmtB(c.bytes)}</td><td class="ai-meta">${esc(A.ago(c.updated_at))}</td></tr>`).join('')}</tbody></table></div>`
@@ -234,6 +240,7 @@
     try { ds = await A.api('dataset_get', null, {id: view.id}); }
     catch (e) { el.innerHTML = `${back}<div class="alert alert-danger mt-2">${esc(e.message)}</div>`; return; }
     if (!view.v || !ds.versions.some(v => v.id === view.v)) view.v = (ds.versions.find(v => v.status === 'published') || ds.versions[0])?.id || 0;
+    A.ctxFollow({dataset_id: view.id, version_id: view.v || null});   // o contexto acompanha o dataset aberto
     try { data = view.v ? await A.api('ds_version_get', null, {id: view.v, page, filter: filterJson()}) : null; }
     catch (e) { data = null; }
     drawDs();
@@ -571,7 +578,7 @@
       <button class="btn btn-danger btn-sm" data-a="go">Apagar</button> <span class="small text-danger" id="dsDMsg"></span>`, 'sm');
     body.onclick = async ev => {
       if (!ev.target.closest('[data-a="go"]')) return;
-      try { await A.api('dataset_delete', {id: d.id, confirm: body.querySelector('#dsConf').value}); A.closeModal(); A.go('datasets'); }
+      try { await A.api('dataset_delete', {id: d.id, confirm: body.querySelector('#dsConf').value}); A.closeModal(); A.go('datasets', {list: 1}); }
       catch (e) { body.querySelector('#dsDMsg').textContent = e.message; }
     };
   }
@@ -662,7 +669,7 @@
         <div class="col-12 d-none" data-src="git"><label class="small"><input type="checkbox" name="lfs" checked> transferir ficheiros Git LFS (precisa de git-lfs no servidor)</label></div>
         <div class="col-md-6"><label class="form-label small mb-0">Prefixo do nome original (opcional)</label><input class="form-control form-control-sm" name="name_prefix" placeholder="ex.: 2025-vindima"></div>
         <div class="col-md-3"><label class="form-label small mb-0">Tolerância (px)</label><input class="form-control form-control-sm" name="clip_px" type="number" min="0" max="5" step="0.1" value="0.5" title="coordenadas até este valor fora da imagem são encostadas à margem (os valores originais ficam guardados)"></div>
-        <div class="col-md-3"><label class="form-label small mb-0">Servidor</label><select class="form-select form-select-sm" name="server_id"><option value="">qualquer com pkio</option>${srv.map(s => `<option value="${s.id}">${esc(s.name)}${s.online ? '' : ' (offline)'}</option>`).join('')}</select></div>
+        <div class="col-md-3"><label class="form-label small mb-0">Servidor</label><select class="form-select form-select-sm" name="server_id"><option value="">qualquer com pkio</option>${srv.map(s => `<option value="${s.id}" ${s.id === A.ctxServer() ? 'selected' : ''}>${esc(s.name)}${s.online ? '' : ' (offline)'}</option>`).join('')}</select></div>
         <div class="col-12"><label class="small"><input type="checkbox" name="analyse"> só analisar (relatório sem enviar para o ai-raw; não se aplica)</label></div>
         <div class="col-12 d-flex gap-2 align-items-center"><button class="btn btn-primary btn-sm" data-a="go">Criar tarefa de importação</button><span class="small" id="ioMsg"></span></div>
       </form>`);
@@ -777,7 +784,7 @@
       <form id="exF" class="row g-2" onsubmit="return false">
         <div class="col-md-4"><label class="form-label small mb-0">Formato</label><select class="form-select form-select-sm" name="format">${['coco', 'yolo', 'voc', 'labelme', 'images', 'pk'].map(k => `<option value="${k}">${esc(FMT[k])}</option>`).join('')}</select></div>
         <div class="col-md-4"><label class="form-label small mb-0">Arquivo</label><select class="form-select form-select-sm" name="archive"><option value="zip">ZIP</option><option value="tar.gz">TAR.GZ</option><option value="none">pasta (sem arquivo)</option></select></div>
-        <div class="col-md-4"><label class="form-label small mb-0">Servidor</label><select class="form-select form-select-sm" name="server_id"><option value="">qualquer com pkio</option>${srv.map(s => `<option value="${s.id}">${esc(s.name)}</option>`).join('')}</select></div>
+        <div class="col-md-4"><label class="form-label small mb-0">Servidor</label><select class="form-select form-select-sm" name="server_id"><option value="">qualquer com pkio</option>${srv.map(s => `<option value="${s.id}" ${s.id === A.ctxServer() ? 'selected' : ''}>${esc(s.name)}</option>`).join('')}</select></div>
         <div class="col-md-6"><label class="form-label small mb-0">Imagens a incluir</label><select class="form-select form-select-sm" name="completeness">
           <option value="auto">automático (strict em YOLO/VOC/LabelMe, annotated em COCO)</option><option value="strict">strict — só as totalmente conhecidas (todas as classes completas ou verificadas ausentes)</option>
           <option value="annotated">annotated — as que têm alguma anotação ou verificação</option><option value="all">all — todas</option></select></div>

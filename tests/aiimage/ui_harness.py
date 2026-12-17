@@ -14,7 +14,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.abspath(os.path.join(HERE, "..", ".."))
 PORT = int(sys.argv[1]) if len(sys.argv) > 1 else 8765
 
-PJ_ACTIONS = json.loads(subprocess.check_output(["php", "-r", "require 'api/aiimage_media.php'; echo json_encode(array_merge(AI_PJ_ACTIONS, AI_DS_ACTIONS, AI_AN_ACTIONS, AI_ON_ACTIONS, AI_MD_ACTIONS));"], cwd=REPO).decode())
+PJ_ACTIONS = json.loads(subprocess.check_output(["php", "-r", "require 'api/aiimage_media.php'; require 'api/aiimage_context.php'; echo json_encode(array_merge(AI_PJ_ACTIONS, AI_DS_ACTIONS, AI_AN_ACTIONS, AI_ON_ACTIONS, AI_MD_ACTIONS, AI_CX_ACTIONS));"], cwd=REPO).decode())
 tab = subprocess.check_output(["php", os.path.join(REPO, "tabs", "aiimage.php")], cwd=REPO).decode()
 now, ts = int(time.time()), time.strftime("%Y-%m-%d %H:%M:%S")
 # plugins do pacote de demonstração tal como o agente 2.5 os reporta (runtime, esquema, recursos; Docker indisponível)

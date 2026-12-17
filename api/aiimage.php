@@ -51,6 +51,7 @@ require_once __DIR__ . '/aiimage_annotations.php';
 require_once __DIR__ . '/aiimage_io.php';            // importação/exportação de datasets (tarefas pkio.ds_import / pkio.ds_export)
 require_once __DIR__ . '/aiimage_ontology.php';      // ontologias, correspondências, cobertura das anotações, datasets agregados
 require_once __DIR__ . '/aiimage_media.php';         // derivados de imagens (pkmedia.prepare) e entrega autenticada ao browser
+require_once __DIR__ . '/aiimage_context.php';       // contexto de trabalho (projecto, dataset, versão, servidor) por utilizador
 
 function ai_err(int $code, string $msg): void {
     http_response_code($code);
@@ -613,7 +614,7 @@ try {
 
 // ── Schema ───────────────────────────────────────────────────────
 // Só corre quando AI_SCHEMA muda (sobe-o ao alterar tabelas/colunas abaixo); o normal é uma consulta por pedido.
-const AI_SCHEMA = '16';
+const AI_SCHEMA = '17';
 $aiSchemaOk = false;
 try { $aiSchemaOk = $pdo->query("SELECT v FROM aiimg_settings WHERE k='schema'")->fetchColumn() === AI_SCHEMA; } catch (PDOException $e) {}
 if (!$aiSchemaOk) {
@@ -923,6 +924,7 @@ ai_io_schema($pdo);   // importações/exportações (schema 14)
 ai_an_schema($pdo);   // anotações (schema 13): revisões no formato pk-aiimage-annotation 1.x, dimensões das imagens
 ai_on_schema($pdo);   // ontologias, correspondências, cobertura, agregados (schema 15)
 ai_md_schema($pdo);   // derivados de imagens (schema 16)
+ai_cx_schema($pdo);   // preferências por utilizador: contexto de trabalho (schema 17)
 $pdo->prepare("REPLACE INTO aiimg_settings (k, v) VALUES ('schema', ?)")->execute([AI_SCHEMA]);
 }
 
@@ -3085,6 +3087,10 @@ function ai_md_deliver(PDO $pdo, array $plan, array $scfg, string $secret, array
     if ($r['status'] === 200 || $r['status'] === 206) { $emit($r['status'], $r['headers']); exit; }   // objecto vazio
     if ($r['status'] === 416) { http_response_code(416); header('Content-Range: bytes */' . (int)($plan['size'] ?? 0)); exit; }
     ai_err($r['status'] === 404 ? 404 : 502, $r['status'] === 404 ? 'O objecto não existe no MinIO' : s3_error_msg($r));
+}
+if (in_array($action, AI_CX_ACTIONS, true)) {
+    try { ai_json(ai_cx_api($pdo, $action, $method, $uid, $isAdmin, $method === 'POST' ? ai_body() : [], $_GET)); }
+    catch (AiPjError $e) { ai_err($e->getCode(), $e->getMessage()); }
 }
 if ($action === 'md_get') {   // GET ?s=<sha256>&v=orig|thumb|preview|webp|tiles|meta|msi|mask[&r=<receita>][&z&x&y][&o=1] · ?probe=stream|accel (admin)
     [$scfg, $secret] = ai_st_load($pdo);

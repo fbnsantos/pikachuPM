@@ -1,10 +1,11 @@
 <?php
-// Usado por ui_harness.py: corre ai_pj_api (código real de api/aiimage_projects.php) sobre uma BD SQLite, para a página
-// Projects ser testada no browser contra o backend verdadeiro (incluindo as recusas de permissões).
+// Usado por ui_harness.py: corre ai_pj_api / ai_ds_api (código real de api/aiimage_projects.php e aiimage_datasets.php)
+// sobre uma BD SQLite, para as páginas Projects e Datasets serem testadas no browser contra o backend verdadeiro
+// (incluindo as recusas de permissões). O MinIO é simulado numa tabela (fake_s3), com If-None-Match.
 // php projects_cli.php <ficheiro.sqlite> <acção> <GET|POST> <user_id> < {"in": {...}, "get": {...}}
 // Saída: {"code": 200, "body": {...}}
 if (PHP_SAPI !== 'cli') { http_response_code(404); exit; }
-require __DIR__ . '/../../api/aiimage_projects.php';
+require __DIR__ . '/../../api/aiimage_datasets.php';
 [, $db, $action, $method, $uid] = $argv + [null, null, '', 'GET', '2'];
 $uid = (int)$uid;
 $pdo = new PDO('sqlite:' . $db, null, null, [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION, PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC]);
@@ -12,9 +13,23 @@ $pdo->exec('PRAGMA busy_timeout = 3000');
 $names = [1 => 'admin', 2 => 'ana', 3 => 'rui', 4 => 'marta', 5 => 'joão', 6 => 'sofia'];
 $fresh = !$pdo->query("SELECT name FROM sqlite_master WHERE name='aiimg_projects'")->fetchColumn();
 ai_pj_schema($pdo);
+ai_ds_schema($pdo);
+$pdo->exec("CREATE TABLE IF NOT EXISTS fake_s3 (k TEXT PRIMARY KEY, body BLOB)");
+$store = [
+    'put' => function ($b, $k, $body, $sha) use ($pdo) {
+        $old = $pdo->prepare("SELECT body FROM fake_s3 WHERE k=?"); $old->execute(["$b/$k"]); $old = $old->fetchColumn();
+        if ($old !== false) return hash('sha256', $old) === $sha ? null : 'exists';
+        $pdo->prepare("INSERT INTO fake_s3 VALUES (?, ?)")->execute(["$b/$k", $body]);
+        return null;
+    },
+    'head' => function ($b, $k) use ($pdo) {
+        $o = $pdo->prepare("SELECT body FROM fake_s3 WHERE k=?"); $o->execute(["$b/$k"]); $o = $o->fetchColumn();
+        return $o === false ? ['sha256' => null, 'size' => -1] : ['sha256' => hash('sha256', $o), 'size' => strlen($o)];
+    },
+];
 if ($fresh) {   // dados de exemplo, criados pela própria API
-    $pdo->exec("CREATE TABLE aiimg_store_objects (bucket TEXT, okey TEXT, key_hash TEXT, sha256 TEXT, size INT)");
-    $pdo->prepare("INSERT INTO aiimg_store_objects VALUES ('ai-datasets', ?, ?, ?, 2100000)")
+    $pdo->exec("CREATE TABLE aiimg_store_objects (bucket TEXT, okey TEXT, key_hash TEXT, sha256 TEXT, size INT, name TEXT)");
+    $pdo->prepare("INSERT INTO aiimg_store_objects VALUES ('ai-datasets', ?, ?, ?, 2100000, NULL)")
         ->execute(['vinhas/1/manifest.jsonl', hash('sha256', 'vinhas/1/manifest.jsonl'), '9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08']);
     $api = fn($u, $a, $in) => ai_pj_api($pdo, $a, 'POST', $u, $u === 1, $names, $in, []);
     $p1 = $api(2, 'project_save', ['name' => 'Vinhas', 'description' => "Detecção de doenças em folhas de videira.\nImagens de drone e de telemóvel.", 'tags' => 'agricultura, visão, drone'])['id'];
@@ -31,8 +46,35 @@ if ($fresh) {   // dados de exemplo, criados pela própria API
     $r = $api(3, 'asset_save', ['project_id' => $p2, 'kind' => 'model', 'name' => 'nav-seg', 'version' => '1', 'key' => 'nav/seg/1.pt'])['id'];
     $api(3, 'project_member', ['id' => $p2, 'user_id' => 4, 'role' => 'researcher']);
     try { ai_pj_api($pdo, 'project_member', 'POST', 6, false, $names, ['id' => $p1, 'user_id' => 6, 'role' => 'manager'], []); } catch (AiPjError $e) {}   // recusa no histórico
+    // Dataset Manager: 240 originais no ai-raw (2 campanhas × 3 quintas × 4 dias + 2 vídeos), uma colecção, um dataset publicado
+    $raw = $pdo->prepare("INSERT INTO aiimg_store_objects VALUES ('ai-raw', ?, ?, ?, ?, ?)");
+    foreach (range(1, 240) as $i) {
+        $sha = hash('sha256', "foto$i");
+        $camp = $i <= 120 ? '2025-vindima' : '2026-poda';
+        $name = $i > 216 ? sprintf('%s/drone/voo-%d/frame_%04d.jpg', $camp, 1 + $i % 2, $i) : sprintf('%s/quinta-%s/2025%02d%02d/IMG_%04d.jpg', $camp, chr(97 + $i % 3), $i <= 120 ? 9 : 3, 10 + $i % 4, $i);
+        $k = ai_st_cas_key($sha);
+        $raw->execute([$k, hash('sha256', $k), $sha, 2000000 + $i * 997, $name]);
+    }
+    $ds = fn($u, $a, $in) => ai_ds_api($pdo, $a, 'POST', $u, $u === 1, $names, $in, [], $store);
+    $c = $ds(4, 'collection_save', ['project_id' => $p1, 'name' => 'Vinhas — drone e telemóvel', 'modality' => 'rgb', 'description' => 'Originais das campanhas de 2025 e 2026.',
+                                    'provenance' => ['source' => 'DJI Mavic 3 + telemóveis', 'license' => 'interna', 'acquired_by' => 'equipa de campo']])['id'];
+    $ds(4, 'collection_import', ['id' => $c, 'mode' => 'store', 'prefix' => '', 'template' => '{campaign}/{site}/{date}/{*}']);
+    $ds(4, 'collection_import', ['id' => $c, 'mode' => 'store', 'prefix' => '2026-poda/drone/', 'template' => '{campaign}/{site}/{video}/{*}', 'defaults' => ['acq_date' => '2026-03-20']]);
+    $pdo->exec("UPDATE aiimg_items SET frame=CAST(substr(name, -8, 4) AS INT) WHERE video IS NOT NULL");
+    $d = $ds(4, 'dataset_save', ['project_id' => $p1, 'name' => 'Míldio — folhas', 'description' => 'Detecção de míldio em folhas de videira.', 'modality' => 'rgb', 'tags' => 'míldio, detecção',
+                                 'provenance' => ['source' => 'colecção Vinhas — drone e telemóvel'],
+                                 'ontology' => ['classes' => [['name' => 'folha sã', 'color' => '#2e7d32'], ['name' => 'míldio', 'color' => '#c62828'], ['name' => 'míldio inicial', 'parent' => 1, 'color' => '#ef6c00']]]])['id'];
+    $v = (int)$pdo->query("SELECT id FROM aiimg_ds_versions WHERE dataset_id=$d")->fetchColumn();
+    $ds(4, 'ds_members_add', ['version_id' => $v, 'filter' => ['collection_id' => $c, 'campaign' => '2025-vindima']]);
+    $ds(4, 'ds_split_auto', ['version_id' => $v, 'ratios' => ['train' => 70, 'val' => 15, 'test' => 15], 'group_by' => ['site', 'acq_date'], 'seed' => 'pk']);
+    $nd = $ds(3, 'ds_publish', ['version_id' => $v, 'notes' => 'Primeira versão: campanha 2025.'])['draft_id'];
+    $ds(4, 'ds_members_add', ['version_id' => $nd, 'filter' => ['collection_id' => $c, 'campaign' => '2026-poda']]);
 }
 $req = json_decode(stream_get_contents(STDIN), true) ?: [];
-try { $out = ['code' => 200, 'body' => ai_pj_api($pdo, $action, $method, $uid, $uid === 1, $names, (array)($req['in'] ?? []), (array)($req['get'] ?? []))]; }
+try {
+    $in = (array)($req['in'] ?? []); $get = (array)($req['get'] ?? []);
+    $body = in_array($action, AI_DS_ACTIONS, true) ? ai_ds_api($pdo, $action, $method, $uid, $uid === 1, $names, $in, $get, $store) : ai_pj_api($pdo, $action, $method, $uid, $uid === 1, $names, $in, $get);
+    $out = isset($body['__raw']) ? ['code' => 200, 'raw' => $body['__raw'], 'filename' => $body['filename']] : ['code' => 200, 'body' => $body];
+}
 catch (AiPjError $e) { $out = ['code' => $e->getCode(), 'body' => ['error' => $e->getMessage()]]; }
 echo json_encode($out, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);

@@ -13,6 +13,7 @@ Arquitectura e contratos: [AIIMAGE_ARCHITECTURE.md](AIIMAGE_ARCHITECTURE.md). Es
 - [x] **Jobs** — Job Manager distribuído: lançar, prioridade, requisitos, cancelar, repetir, recuperar, execuções, progresso, logs, resultados; processos reportados pelos servidores
 - [x] **Storage** — uma instância MinIO partilhada: ligação (credenciais só no PK), teste de conectividade, criação dos 5 buckets (`ai-raw`, `ai-datasets`, `ai-derived`, `ai-models`, `ai-experiments`), capacidade, ligação de cada agente, explorador com SHA-256 e procura, permissões por utilizador × bucket
 - [x] **Projects** — proprietário, colaboradores (utilizadores do PK) com papel (gestor, investigador, anotador, consulta; administradores do PK em todos), permissões ajustáveis por projecto e verificadas no servidor, etiquetas, registos de datasets/modelos/pipelines/experiências a apontar para o MinIO, partilha de datasets e modelos entre projectos sem copiar ficheiros, arquivo, transferência, histórico de auditoria (por projecto e global)
+- [x] **Datasets** — Dataset Manager: colecções de originais (referências ao `ai-raw` por SHA-256, com campanha/local/data/vídeo/sequência) e datasets lógicos (projecto, proprietário, modalidade, etiquetas, proveniência, ontologia); versão de trabalho editável e versões publicadas imutáveis com manifesto JSONL no MinIO; splits treino/validação/teste sem duplicar imagens; mesmas imagens em vários datasets; divisão automática por grupos e relatório de fugas de dados
 - [x] **Agent Updates** — releases assinadas, teste num servidor, aprovação (normal/urgente), retirar, pausa global e por servidor, "Tentar de novo", histórico por servidor
 - [x] Placeholders "Em desenvolvimento" para os outros módulos
 
@@ -49,7 +50,6 @@ Arquitectura e contratos: [AIIMAGE_ARCHITECTURE.md](AIIMAGE_ARCHITECTURE.md). Es
 
 | Módulo | Ideia | Depende de |
 |---|---|---|
-| Datasets | conjuntos de imagens, versões, divisões treino/val/teste | armazenamento (S3 do PK) |
 | Data Explorer | pesquisa/filtragem de imagens e metadados | Datasets |
 | Annotation Studio | caixas, polígonos, máscaras, classes (barra lateral recolhida) | Datasets |
 | Models | registo de modelos, versões, métricas, pesos | Storage |

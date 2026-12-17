@@ -30,6 +30,7 @@ const AI_PJ_CAPS = [
     'annotate'       => 'anotar imagens dos datasets do projecto',
     'run'            => 'lançar pipelines, treinos e experiências do projecto',
     'edit_refs'      => 'acrescentar, alterar e retirar datasets, modelos, pipelines e experiências',
+    'publish'        => 'publicar versões imutáveis dos datasets do projecto',
     'share'          => 'partilhar datasets e modelos deste projecto com outros projectos',
     'view_audit'     => 'ver o histórico de auditoria do projecto',
     'edit_meta'      => 'alterar o nome, a descrição e as etiquetas',
@@ -40,12 +41,12 @@ const AI_PJ_CAPS = [
     'delete'         => 'apagar o projecto (só os registos; os ficheiros ficam)',
 ];
 const AI_PJ_DEFAULT_PERMS = [
-    'manager'    => ['view', 'annotate', 'run', 'edit_refs', 'share', 'view_audit', 'edit_meta', 'manage_members', 'manage_perms', 'archive'],
+    'manager'    => ['view', 'annotate', 'run', 'edit_refs', 'publish', 'share', 'view_audit', 'edit_meta', 'manage_members', 'manage_perms', 'archive'],
     'researcher' => ['view', 'annotate', 'run', 'edit_refs'],
     'annotator'  => ['view', 'annotate'],
     'viewer'     => ['view'],
 ];
-const AI_PJ_TUNABLE = ['annotate', 'run', 'edit_refs', 'share', 'view_audit'];   // ajustáveis por projecto…
+const AI_PJ_TUNABLE = ['annotate', 'run', 'edit_refs', 'publish', 'share', 'view_audit'];   // ajustáveis por projecto…
 const AI_PJ_TUNABLE_ROLES = ['researcher', 'annotator', 'viewer'];                // …só para estes papéis
 const AI_PJ_ARCHIVED_CAPS = ['view', 'view_audit', 'archive', 'transfer', 'delete'];
 // tipo => [rótulo, bucket onde ficam os ficheiros, localização obrigatória, partilhável entre projectos]

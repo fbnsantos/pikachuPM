@@ -46,6 +46,7 @@ const AI_PKG_NAME    = '/^[a-z][a-z0-9_]{1,39}$/';
 require_once __DIR__ . '/broker_lib.php';      // bk_encrypt / bk_decrypt (secret do MinIO cifrada)
 require_once __DIR__ . '/aiimage_store.php';   // armazenamento MinIO do AI Image (funções puras; inclui s3_lib.php)
 require_once __DIR__ . '/aiimage_projects.php';   // Projects: papéis, permissões por projecto, referências partilhadas, auditoria
+require_once __DIR__ . '/aiimage_datasets.php';   // Dataset Manager: colecções de originais, datasets, versões, splits, manifestos
 
 function ai_err(int $code, string $msg): void {
     http_response_code($code);
@@ -608,7 +609,7 @@ try {
 
 // ── Schema ───────────────────────────────────────────────────────
 // Só corre quando AI_SCHEMA muda (sobe-o ao alterar tabelas/colunas abaixo); o normal é uma consulta por pedido.
-const AI_SCHEMA = '11';
+const AI_SCHEMA = '12';
 $aiSchemaOk = false;
 try { $aiSchemaOk = $pdo->query("SELECT v FROM aiimg_settings WHERE k='schema'")->fetchColumn() === AI_SCHEMA; } catch (PDOException $e) {}
 if (!$aiSchemaOk) {
@@ -913,6 +914,7 @@ $pdo->exec("CREATE TABLE IF NOT EXISTS aiimg_store_perms (
     PRIMARY KEY (user_id, bucket)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci");
 ai_pj_schema($pdo);   // Projects (schema 11): projectos, membros, registos de datasets/modelos/…, referências, auditoria
+ai_ds_schema($pdo);   // Dataset Manager (schema 12): colecções, itens, datasets, versões, membros (splits)
 $pdo->prepare("REPLACE INTO aiimg_settings (k, v) VALUES ('schema', ?)")->execute([AI_SCHEMA]);
 }
 
@@ -2884,6 +2886,44 @@ $POST = fn() => $method === 'POST' || ai_err(405, 'POST');
 if (in_array($action, AI_PJ_ACTIONS, true)) {
     try { ai_json(ai_pj_api($pdo, $action, $method, $uid, $isAdmin, ai_names($pdo), $method === 'POST' ? ai_body() : [], $_GET)); }
     catch (AiPjError $e) { ai_err($e->getCode(), $e->getMessage()); }
+}
+// Dataset Manager (api/aiimage_datasets.php): permissões do projecto verificadas lá. O manifesto publicado é gravado
+// pelo PK (credenciais só no servidor) com If-None-Match e checksum; nunca substitui um objecto existente.
+if (in_array($action, AI_DS_ACTIONS, true)) {
+    $store = [];
+    if (in_array($action, ['ds_publish', 'ds_verify'], true)) {
+        [$scfg, $secret] = ai_st_load($pdo);
+        if ($scfg['enabled']) {
+            $cpk = ai_st_client($scfg, $secret);
+            $store['head'] = function (string $b, string $k) use ($cpk) {
+                $h = ai_st_head($cpk, $b, $k);
+                return is_array($h) && !isset($h['error']) ? $h : ($h === null ? ['sha256' => null, 'size' => -1] : null);
+            };
+            $store['put'] = function (string $b, string $k, string $body, string $sha) use ($cpk, $scfg, $pdo, $uid) {
+                if ($p = ai_st_key_problem($b, $k)) return $p;
+                $h = ai_st_head($cpk, $b, $k);
+                if (is_array($h) && isset($h['error'])) return $h['error'];
+                if ($h !== null) return $h['sha256'] === $sha ? null : 'exists';
+                $hd = ai_st_meta_headers($sha, basename($k), 'application/x-ndjson') + ['x-amz-checksum-sha256' => ai_st_b64($sha)]
+                    + ($scfg['cond_put'] ? ['if-none-match' => '*'] : []);
+                $r = s3_request($cpk, 'PUT', $b, $k, [], ['body' => $body, 'headers' => $hd, 'timeout' => 120]);
+                if ($r['status'] === 412) return 'exists';
+                if ($r['status'] !== 200) return s3_error_msg($r);
+                (new AiStPdoRepo($pdo))->add(['bucket' => $b, 'key' => $k, 'sha256' => $sha, 'size' => strlen($body), 'name' => basename($k), 'ctype' => 'application/x-ndjson', 'user_id' => $uid]);
+                return null;
+            };
+        }
+    }
+    try { $r = ai_ds_api($pdo, $action, $method, $uid, $isAdmin, ai_names($pdo), $method === 'POST' ? ai_body() : [], $_GET, $store); }
+    catch (AiPjError $e) { ai_err($e->getCode(), $e->getMessage()); }
+    if (isset($r['__raw'])) {
+        header('Content-Type: application/x-ndjson; charset=utf-8');
+        header('Content-Disposition: attachment; filename="' . $r['filename'] . '"');
+        header('X-Content-Type-Options: nosniff');
+        echo $r['__raw'];
+        exit;
+    }
+    ai_json($r);
 }
 
 switch ($action) {

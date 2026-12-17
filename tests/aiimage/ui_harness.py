@@ -14,7 +14,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.abspath(os.path.join(HERE, "..", ".."))
 PORT = int(sys.argv[1]) if len(sys.argv) > 1 else 8765
 
-PJ_ACTIONS = json.loads(subprocess.check_output(["php", "-r", "require 'api/aiimage_projects.php'; echo json_encode(AI_PJ_ACTIONS);"], cwd=REPO).decode())
+PJ_ACTIONS = json.loads(subprocess.check_output(["php", "-r", "require 'api/aiimage_datasets.php'; echo json_encode(array_merge(AI_PJ_ACTIONS, AI_DS_ACTIONS));"], cwd=REPO).decode())
 tab = subprocess.check_output(["php", os.path.join(REPO, "tabs", "aiimage.php")], cwd=REPO).decode()
 now, ts = int(time.time()), time.strftime("%Y-%m-%d %H:%M:%S")
 # plugins do pacote de demonstração tal como o agente 2.5 os reporta (runtime, esquema, recursos; Docker indisponível)
@@ -250,15 +250,18 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             out = json.loads(r.stdout.decode())
         except ValueError:
             out = {"code": 500, "body": {"error": (r.stdout + r.stderr).decode()[-500:]}}
-        data = json.dumps(out["body"]).encode()
+        raw = "raw" in out
+        data = out["raw"].encode() if raw else json.dumps(out["body"]).encode()
         self.send_response(out["code"])
-        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Type", "application/x-ndjson" if raw else "application/json")
+        if raw:
+            self.send_header("Content-Disposition", 'attachment; filename="%s"' % out["filename"])
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
         self.wfile.write(data)
 
     def do_GET(self):
-        if self.path.startswith("/pj?"):
+        if self.path.startswith("/pj?") or self.path.startswith("/api/aiimage.php?action=ds_manifest"):
             return self._pj(None)
         return super().do_GET()
 

@@ -12,7 +12,11 @@
   const ACT = {'project.create': 'criou o projecto', 'project.update': 'alterou o projecto', 'project.archive': 'arquivou o projecto', 'project.unarchive': 'reactivou o projecto',
     'project.delete': 'apagou o projecto', 'project.owner': 'transferiu o projecto', 'member.add': 'acrescentou um colaborador', 'member.role': 'mudou um papel',
     'member.remove': 'retirou um colaborador', 'perms.update': 'alterou as permissões', 'asset.create': 'registou', 'asset.update': 'alterou', 'asset.share': 'partilhou com outro projecto',
-    'asset.share_in': 'recebeu uma partilha', 'asset.unshare': 'retirou uma partilha', 'asset.delete': 'apagou o registo', 'denied': 'pedido recusado', 'store.perms': 'alterou as permissões do Storage'};
+    'asset.share_in': 'recebeu uma partilha', 'asset.unshare': 'retirou uma partilha', 'asset.delete': 'apagou o registo', 'denied': 'pedido recusado', 'store.perms': 'alterou as permissões do Storage',
+    'collection.create': 'criou a colecção', 'collection.update': 'alterou a colecção', 'collection.import': 'importou originais para a colecção', 'collection.meta': 'alterou o agrupamento na colecção',
+    'collection.remove': 'retirou imagens da colecção', 'dataset.create': 'criou o dataset', 'dataset.update': 'alterou o dataset', 'dataset.draft': 'criou uma versão de trabalho de',
+    'dataset.discard': 'descartou a versão de trabalho de', 'dataset.add': 'acrescentou imagens a', 'dataset.remove': 'retirou imagens de', 'dataset.split': 'mudou splits em',
+    'dataset.autosplit': 'dividiu automaticamente', 'dataset.publish': 'publicou uma versão de', 'dataset.delete': 'apagou o dataset'};
   const can = c => !!cur && cur.project.caps.includes(c);
   const roleBadge = (r, label) => `<span class="badge bg-${ROLE_BADGE[r] || 'secondary'}">${esc(label || meta?.role_labels?.[r] || r)}</span>`;
   const fmtB = b => b == null ? '' : b < 1048576 ? (b / 1024).toFixed(1) + ' KB' : b < 1073741824 ? (b / 1048576).toFixed(1) + ' MB' : A.gb(b);
@@ -242,6 +246,9 @@
     if (e.action === 'perms.update') return (d.changes || []).join(', ');
     if (e.action === 'project.update') return Object.keys(d).join(', ');
     if (e.action.startsWith('asset.')) return `${KIND_ONE[d.kind] || ''} ${d.name || ''}${d.version ? ' ' + d.version : ''}${d.to_project ? ' → ' + d.to_project : ''}${d.from_project ? ' ← ' + d.from_project : ''}${typeof d.location === 'string' ? ' · ' + d.location : ''}`;
+    if (e.action === 'dataset.publish') return `${d.name} v${d.version} · ${d.items} imagens${d.leakage_accepted ? ' · fugas aceites' : ''}`;
+    if (e.action === 'collection.import') return `${d.name} · +${d.added}${d.rejected ? ', ' + d.rejected + ' recusadas' : ''}`;
+    if (d.items != null) return `${d.name || ''} · ${d.items} imagem(ns)${d.from ? ' de ' + d.from : d.collection ? ' de ' + d.collection : ''}${d.to ? ' → ' + d.to : ''}`;
     return d.name || '';
   }
   function auditRows(list, withProject) {

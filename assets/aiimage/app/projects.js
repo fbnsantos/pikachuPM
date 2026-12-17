@@ -17,7 +17,8 @@
     'collection.remove': 'retirou imagens da colecção', 'dataset.create': 'criou o dataset', 'dataset.update': 'alterou o dataset', 'dataset.draft': 'criou uma versão de trabalho de',
     'dataset.discard': 'descartou a versão de trabalho de', 'dataset.add': 'acrescentou imagens a', 'dataset.remove': 'retirou imagens de', 'dataset.split': 'mudou splits em',
     'dataset.autosplit': 'dividiu automaticamente', 'dataset.publish': 'publicou uma versão de', 'dataset.delete': 'apagou o dataset',
-    'annotation.put': 'gravou anotações em', 'annotation.review': 'reviu anotações de'};
+    'annotation.put': 'gravou anotações em', 'annotation.review': 'reviu anotações de',
+    'io.import': 'criou uma importação', 'io.apply': 'aplicou uma importação', 'io.export': 'criou uma exportação de'};
   const can = c => !!cur && cur.project.caps.includes(c);
   const roleBadge = (r, label) => `<span class="badge bg-${ROLE_BADGE[r] || 'secondary'}">${esc(label || meta?.role_labels?.[r] || r)}</span>`;
   const fmtB = b => b == null ? '' : b < 1048576 ? (b / 1024).toFixed(1) + ' KB' : b < 1073741824 ? (b / 1048576).toFixed(1) + ' MB' : A.gb(b);
@@ -250,6 +251,9 @@
     if (e.action === 'dataset.publish') return `${d.name} v${d.version} · ${d.items} imagens${d.leakage_accepted ? ' · fugas aceites' : ''}`;
     if (e.action === 'annotation.put') return `${d.name} · ${d.saved} anotação(ões) em ${d.images} imagem(ns)${d.categories ? ' · ' + Object.entries(d.categories).map(([k, v]) => v + ' ' + ({human: 'humana(s)', proposal: 'proposta(s)', corrected: 'corrigida(s)', rejected: 'rejeitada(s)', validated: 'validada(s)'}[k] || k)).join(', ') : ''}`;
     if (e.action === 'annotation.review') return `${d.name}${d.validate ? ' · ' + d.validate + ' validada(s)' : ''}${d.reject ? ' · ' + d.reject + ' rejeitada(s)' : ''}${d.reopen ? ' · ' + d.reopen + ' reaberta(s)' : ''}`;
+    if (e.action === 'io.import') return `${d.name || ''} · ${d.source || ''} · ${d.format || ''} · tarefa ${d.job || ''}`;
+    if (e.action === 'io.apply') return `${d.name} · ${d.images} imagens (${d.added} novas) · ${d.annotations?.created || 0} anotações criadas, ${d.annotations?.revised || 0} revistas${d.annotations?.failed ? ', ' + d.annotations.failed + ' recusadas' : ''}`;
+    if (e.action === 'io.export') return `${d.name} v${d.version} · ${d.format} · ${d.annotations} anotações · tarefa ${d.job}`;
     if (e.action === 'collection.import') return `${d.name} · +${d.added}${d.rejected ? ', ' + d.rejected + ' recusadas' : ''}`;
     if (d.items != null) return `${d.name || ''} · ${d.items} imagem(ns)${d.from ? ' de ' + d.from : d.collection ? ' de ' + d.collection : ''}${d.to ? ' → ' + d.to : ''}`;
     return d.name || '';

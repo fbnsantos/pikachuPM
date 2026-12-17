@@ -96,6 +96,12 @@ $mf = json_decode(ai_build_package_manifest($meta, $pf), true);
 ok($mf['plugins']['file_process']['runtime'] === 'venv' && $mf['plugins']['file_process']['params']['input']['area'] === 'datasets'
    && $mf['plugins']['cpu_burn_docker']['docker']['image'] === 'python:3.12-slim' && $mf['plugins']['gpu_check']['resources']['gpus'] === 1
    && $mf['plugins']['long_run']['timeout'] === 2592000, 'manifesto assinado leva runtime, esquema, recursos e timeout');
+[$meta, $pf] = ai_disk_package('pkio');
+$ck = ai_package_checks($meta, $pf, $A . 'packages/pkio/');
+ok(!failed($ck), 'pacote pkio (importação/exportação de datasets) passa nas verificações' . (failed($ck) ? ' ' . json_encode($ck, JSON_UNESCAPED_UNICODE) : ''));
+$mf = json_decode(ai_build_package_manifest($meta, $pf), true);
+ok($mf['plugins']['ds_import']['params']['path']['area'] === 'datasets' && $mf['plugins']['ds_export']['runtime'] === 'python', 'manifesto pkio: caminho na área datasets, runtime python');
+[$meta, $pf] = ai_disk_package('pkdemo');
 $m2 = $meta; $m2['plugins']['cpu_burn']['runtime'] = 'shell';
 ok(failed(ai_package_checks($m2, $pf)) === ['plugins'], 'runtime desconhecido → pacote recusado');
 $m2 = $meta; $m2['plugins']['cpu_burn']['params']['seconds']['type'] = 'code';

@@ -1,0 +1,40 @@
+{
+  "name": "pkio",
+  "version": "1.0.0",
+  "description": "Importação e exportação de datasets (COCO, YOLO, Pascal VOC, LabelMe, só imagens) a partir de pastas do servidor, MinIO, S3, ZIP/TAR e Git/LFS, com relatório de duplicados, ficheiros inválidos e anotações inconsistentes. Só biblioteca padrão.",
+  "requires": {"python": "3.6", "agent": "2.7.0", "min_free_mb": 50},
+  "plugins": {
+    "ds_import": {
+      "module": "pkio", "function": "ds_import", "kind": "plugin", "runtime": "python",
+      "description": "Importa imagens e anotações para o ai-raw e escreve o relatório (o PK aplica ao dataset só depois de confirmares)",
+      "params": {
+        "source": {"type": "enum", "values": ["path", "minio", "s3", "archive", "git"], "default": "path", "description": "origem"},
+        "path": {"type": "path", "area": "datasets", "must": "any", "description": "pasta ou arquivo dentro de data/datasets do servidor"},
+        "url": {"type": "str", "max_len": 400, "pattern": "https://[A-Za-z0-9.-]+(:[0-9]{1,5})?(/[A-Za-z0-9._~%!$&'()*+,;=:@-]+)+/?", "description": "repositório Git (https, público)"},
+        "git_ref": {"type": "str", "max_len": 200, "pattern": "[A-Za-z0-9][A-Za-z0-9._/-]{0,199}", "description": "ramo ou etiqueta"},
+        "lfs": {"type": "bool", "default": true, "description": "transferir ficheiros Git LFS"},
+        "format": {"type": "enum", "values": ["auto", "coco", "yolo", "voc", "labelme", "images"], "default": "auto"},
+        "annotations": {"type": "str", "max_len": 300, "pattern": "[A-Za-z0-9_./ -]+", "description": "ficheiro COCO (se houver vários)"},
+        "name_prefix": {"type": "str", "max_len": 200, "pattern": "[A-Za-z0-9_.@ -][A-Za-z0-9_./@ -]*", "description": "prefixo do nome original no PK"},
+        "clip_px": {"type": "float", "min": 0, "max": 5, "default": 0.5, "description": "tolerância (px) para coordenadas fora da imagem"},
+        "upload": {"type": "bool", "default": true, "description": "enviar para o ai-raw (falso = só analisar)"},
+        "max_files": {"type": "int", "min": 1, "max": 5000000, "default": 1000000},
+        "max_mb": {"type": "int", "min": 1, "max": 10000000, "default": 200000, "description": "tamanho máximo da origem extraída/transferida"}
+      },
+      "resources": {"cpus": 1, "mem_mb": 1024},
+      "timeout": 604800
+    },
+    "ds_export": {
+      "module": "pkio", "function": "ds_export", "kind": "plugin", "runtime": "python",
+      "description": "Exporta uma versão publicada de um dataset para COCO, YOLO, Pascal VOC, LabelMe, só imagens ou o formato interno",
+      "params": {
+        "format": {"type": "enum", "values": ["coco", "yolo", "voc", "labelme", "images", "pk"], "default": "coco"},
+        "archive": {"type": "enum", "values": ["zip", "tar.gz", "none"], "default": "zip"},
+        "include_images": {"type": "bool", "default": true},
+        "yolo_remap": {"type": "bool", "default": false, "description": "renumerar as classes 0…n-1 só no ficheiro YOLO (com tabela de correspondência)"}
+      },
+      "resources": {"cpus": 1, "mem_mb": 2048},
+      "timeout": 604800
+    }
+  }
+}

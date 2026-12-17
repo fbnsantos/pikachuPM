@@ -214,6 +214,27 @@ window.fetch = async (url, opt) => { window.__calls.push([url, opt && opt.body])
   const a = new URL(url, location.href).searchParams.get('action');
   const q = new URL(url, location.href).searchParams;
   if (PJ.includes(a)) return realFetch('/pj?' + q + '&uid=' + window.__uid, opt && opt.body ? {method: 'POST', body: opt.body} : {});
+  // importações/exportações (pkio): respostas simuladas (o backend real é testado em test_io.php)
+  if (a && a.startsWith('io_')) {
+    const IMP = {id: 1, kind: 'import', job_uuid: '7a1b2c3d-0000-4000-8000-000000000001', format: 'auto', status: 'created', project_id: 1, dataset_id: +(q.get('dataset_id') || 0) || null, collection_id: null,
+      collection_name: 'COCO da equipa', source: {kind: 'git', url: 'https://example.org/vinha.git'}, job: {status: 'completed', progress: null, error: null}, created_by: 'ana', created_at: '2026-12-17 10:00:00',
+      summary: {format: 'coco', images: 120, annotations: 940, errors: 3, warnings: 5}};
+    const RUN = Object.assign({}, IMP, {id: 2, job_uuid: '7a1b2c3d-0000-4000-8000-000000000002', source: {kind: 'path', path: 'equipa/yolo'}, format: 'yolo', job: {status: 'running', progress: {msg: 'a verificar 40/200'}}, summary: null});
+    const EXP = {id: 3, kind: 'export', job_uuid: '7a1b2c3d-0000-4000-8000-000000000003', format: 'yolo', status: 'created', source: {version: 1, statuses: ['pending', 'validated']}, job: {status: 'completed'},
+      result: {file: 'vinha-v1-yolo.zip', size: 52428800, images: 120, annotations: 900}, output: 'ai-derived/exports/x/out/vinha-v1-yolo.zip', created_by: 'ana', created_at: '2026-12-17 11:00:00'};
+    const rep = {source: {kind: 'git', url: 'https://example.org/vinha.git', commit: '0123456789abcdef'}, created_at: '2026-12-17 10:05:00', problems_total: 8, params: {upload: true},
+      summary: {format: 'coco', detected_from: 'annotations/instances.json', images: 120, duplicates: 2, invalid_files: 1, annotations: 940, annotations_rejected: 3, annotations_clipped: 4, classes: 3, errors: 3, warnings: 5,
+                problems_by_code: {duplicate: 2, invalid_image: 1, bad_geometry: 2, unknown_class: 1, clipped: 2}},
+      classes: [{id: 1, name: 'cacho', source_id: 1, annotations: 600}, {id: 2, name: 'folha', source_id: 2, annotations: 300}, {id: 7, name: 'praga', source_id: 7, annotations: 40}]};
+    const io = a === 'io_list' ? {items: [IMP, RUN, EXP]}
+      : a === 'io_get' ? Object.assign({}, IMP, {dataset_id: 1, report: rep, can_apply: true,
+          class_plan: {matched: 1, missing: [{id: 7, name: 'praga'}], conflicts: [{id: 2, name: 'folha', why: 'no dataset o id 2 é "tronco"'}], ontology: [{id: 1, name: 'cacho'}, {id: 2, name: 'tronco'}]}})
+      : a === 'io_problems' ? {total: 8, page: 0, truncated: 0, problems: [{severity: 'warning', code: 'duplicate', file: 'img/b.jpg', ref: null, msg: 'igual a img/a.jpg'},
+          {severity: 'error', code: 'bad_geometry', file: 'annotations/instances.json', ref: 17, msg: 'caixa com largura 0'}]}
+      : a === 'io_apply' ? (window.__ioA = (window.__ioA || 0) + 1, {ok: true, done: window.__ioA > 1, offset: window.__ioA * 60, total: 120})
+      : {ok: true, id: 9, job_uuid: 'x', annotations: 900};
+    return {ok: true, status: 200, json: async () => io};
+  }
   const body = a === 'list' ? MOCK : a === 'history' ? HIST : a === 'install_get' ? {install: INST[q.get('id')]} : a === 'install_create' ? {ok: true, id: 8, status: 'queued'}
     : a === 'sched_config' && !(opt && opt.body) ? {config: MOCK.sched, categories: ['interactive', 'batch', 'training']}
     : a === 'sched_config' ? {ok: true, config: JSON.parse(opt.body).config}

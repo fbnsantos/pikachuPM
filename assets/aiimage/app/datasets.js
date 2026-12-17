@@ -39,12 +39,14 @@
     const editable = ov.projects.filter(p => p.can_edit);
     el.innerHTML = `
       <h4 class="d-flex align-items-center gap-2"><i class="bi bi-collection"></i> Datasets
-        <span class="ms-auto d-flex gap-2">${editable.length ? `<button class="btn btn-sm btn-outline-primary" data-act="newColl"><i class="bi bi-images"></i> Nova colecção</button>
+        <span class="ms-auto d-flex gap-2">${editable.length ? `<button class="btn btn-sm btn-outline-primary" data-act="ioImport"><i class="bi bi-box-arrow-in-down"></i> Importar</button>
+          <button class="btn btn-sm btn-outline-primary" data-act="newColl"><i class="bi bi-images"></i> Nova colecção</button>
           <button class="btn btn-sm btn-primary" data-act="newDs"><i class="bi bi-plus-lg"></i> Novo dataset</button>` : ''}</span></h4>
       <div class="ai-meta mb-3">As <b>colecções</b> registam os dados originais de uma aquisição, tal como estão no MinIO (bucket ai-raw, nunca alterados), com a campanha, o local, a data, o vídeo e a sequência.
         Os <b>datasets</b> são selecções lógicas dessas imagens, com ontologia e versões: edita-se uma versão de trabalho e publica-se uma versão imutável, cujo manifesto fica no MinIO.
         A mesma imagem pode entrar em vários datasets e os splits treino/validação/teste não copiam ficheiros.</div>
       ${!ov.projects.length ? `<div class="alert alert-info small">Os datasets pertencem a projectos. Cria ou pede acesso a um projecto na página <a href="#/projects">Projects</a>.</div>` : ''}
+      <div id="dsMsg" class="small"></div>
       <h6 class="mt-2">Datasets</h6>
       ${ov.datasets.length ? `<div class="table-responsive"><table class="table table-sm table-hover align-middle small">
         <thead><tr><th>Dataset</th><th>Projecto</th><th>Modalidade</th><th>Etiquetas</th><th>Proprietário</th><th>Última versão</th><th class="text-end">Imagens</th><th>Actualizado</th></tr></thead>
@@ -65,7 +67,9 @@
           <td><b>${esc(c.name)}</b>${c.description ? `<div class="ai-meta text-truncate" style="max-width:300px">${esc(c.description.split('\n')[0])}</div>` : ''}</td>
           <td>${esc(c.project)}</td><td>${esc(ov.modalities[c.modality] || c.modality)}</td><td class="ai-meta">${esc(c.provenance.source || '')}</td>
           <td class="text-end">${c.items}</td><td class="text-end">${fmtB(c.bytes)}</td><td class="ai-meta">${esc(A.ago(c.updated_at))}</td></tr>`).join('')}</tbody></table></div>`
-      : '<div class="ai-meta">Ainda não há colecções. Envia os originais para o ai-raw (ex.: <code>pk_aiimage_worker store ingest</code>) e regista-os aqui numa colecção.</div>'}`;
+      : '<div class="ai-meta">Ainda não há colecções. Usa "Importar" (pasta de um servidor, MinIO, S3, ZIP/TAR ou Git, com ou sem anotações) ou envia os originais para o ai-raw (<code>pk_aiimage_worker store ingest</code>) e regista-os numa colecção.</div>'}
+      <div id="dsIo" class="mt-3"></div>`;
+    loadIo({projects: editable.map(p => p.id)});
   }
 
   // ── filtros (comuns a colecções e versões) ──
@@ -260,7 +264,8 @@
     el.innerHTML = `${back}
       <h4 class="d-flex align-items-center gap-2 mt-1 flex-wrap"><i class="bi bi-collection"></i> ${esc(d.name)}
         ${d.via ? `<span class="badge bg-info text-dark">partilhado com ${esc(d.via)} · só leitura</span>` : ''}
-        <span class="ms-auto d-flex gap-2">${dcan('edit_refs') ? '<button class="btn btn-sm btn-outline-secondary" data-act="editDs"><i class="bi bi-pencil"></i> Editar</button>' : ''}
+        <span class="ms-auto d-flex gap-2">${!d.via && dcan('edit_refs') && dcan('run') ? '<button class="btn btn-sm btn-outline-primary" data-act="ioImport"><i class="bi bi-box-arrow-in-down"></i> Importar</button>' : ''}
+          ${dcan('edit_refs') ? '<button class="btn btn-sm btn-outline-secondary" data-act="editDs"><i class="bi bi-pencil"></i> Editar</button>' : ''}
           ${dcan('edit_meta') && !ds.versions.some(x => x.status === 'published') ? '<button class="btn btn-sm btn-outline-danger" data-act="delDs"><i class="bi bi-trash"></i></button>' : ''}</span></h4>
       <div class="ai-meta mb-1">Projecto <b>${esc(d.project)}</b> · ${esc(ov.modalities[d.modality] || d.modality)} · proprietário ${esc(d.owner)}
         ${d.shared_with.length ? ` · partilhado com ${d.shared_with.map(esc).join(', ')}` : ''}</div>
@@ -271,7 +276,9 @@
       <ul class="nav nav-tabs small">${ds.versions.map(x => `<li class="nav-item"><a class="nav-link${x.id === view.v ? ' active' : ''}" href="#/datasets?id=${d.id}&v=${x.id}">
         ${x.status === 'draft' ? '<i class="bi bi-pencil-square"></i> trabalho' : `<i class="bi bi-lock"></i> v${x.number}`}</a></li>`).join('')}
         ${!hasDraft && dcan('edit_refs') ? '<li class="nav-item ms-2"><button class="btn btn-sm btn-link" data-act="newDraft"><i class="bi bi-plus"></i> versão de trabalho</button></li>' : ''}</ul>
-      <div class="pt-2">${v ? versionPanel(v, draft, ed) : '<div class="ai-meta">Sem versões.</div>'}</div>`;
+      <div class="pt-2">${v ? versionPanel(v, draft, ed) : '<div class="ai-meta">Sem versões.</div>'}</div>
+      <div id="dsIo" class="mt-3"></div>`;
+    loadIo({dataset_id: d.id});
   }
   function versionPanel(v, draft, ed) {
     const base = v.base_version_id ? ds.versions.find(x => x.id === v.base_version_id) : null;
@@ -288,7 +295,8 @@
         <button class="btn btn-sm btn-outline-danger" data-act="rmMembers"><i class="bi bi-x-lg"></i> Retirar</button>` : ''}
         ${dcan('publish') ? `<button class="btn btn-sm btn-success" data-act="publish"${data.counts.total ? '' : ' disabled'}><i class="bi bi-lock"></i> Publicar</button>` : '<span class="ai-meta">publicar: pede a um gestor do projecto</span>'}
         <button class="btn btn-sm btn-outline-secondary" data-act="discard" title="Descartar a versão de trabalho"><i class="bi bi-trash"></i></button>` : '')
-      : `<a class="btn btn-sm btn-outline-secondary" href="api/aiimage.php?action=ds_manifest&version_id=${v.id}"><i class="bi bi-download"></i> Manifesto</a>
+      : `<button class="btn btn-sm btn-outline-primary" data-act="ioExport"><i class="bi bi-box-arrow-up"></i> Exportar</button>
+        <a class="btn btn-sm btn-outline-secondary" href="api/aiimage.php?action=ds_manifest&version_id=${v.id}"><i class="bi bi-download"></i> Manifesto</a>
         <button class="btn btn-sm btn-outline-secondary" data-act="verify"><i class="bi bi-patch-check"></i> Verificar</button>
         ${!ds.versions.some(x => x.status === 'draft') && dcan('edit_refs') ? `<button class="btn btn-sm btn-outline-primary" data-act="draftFrom"><i class="bi bi-pencil-square"></i> Nova versão de trabalho a partir desta</button>` : ''}`;
     return `${head}${countsBar(data.counts)}<div class="mt-2">${leakBox(data.leakage, v)}</div>
@@ -439,6 +447,235 @@
   }
 
   // ── eventos ──
+
+  // ── importar / exportar (tarefas pkio.ds_import / pkio.ds_export no Job Manager) ──
+  const JOB_ST = {queued: ['secondary', 'em fila'], assigned: ['info text-dark', 'atribuída'], running: ['primary', 'a correr'], completed: ['success', 'concluída'],
+                  failed: ['danger', 'falhou'], cancelled: ['secondary', 'cancelada'], interrupted: ['warning text-dark', 'interrompida']};
+  const FMT = {auto: 'reconhecer', coco: 'COCO', yolo: 'YOLO', voc: 'Pascal VOC', labelme: 'LabelMe', images: 'só imagens', pk: 'formato interno'};
+  const SRC = {path: 'pasta do servidor', minio: 'MinIO', s3: 'ligação S3', archive: 'ZIP/TAR', git: 'Git'};
+  const PCODE = {duplicate: 'duplicado', invalid_image: 'ficheiro inválido', missing_image: 'imagem em falta', orphan_annotation: 'anotação sem imagem', orphan_label: 'etiquetas sem imagem',
+                 unknown_class: 'classe desconhecida', class_unnamed: 'classe sem nome', class_conflict: 'classe com dois nomes', class_name: 'nome de classe inválido', duplicate_ann_id: 'anotação repetida',
+                 bad_geometry: 'geometria inválida', bad_line: 'linha inválida', invalid_annotation: 'anotação inválida', clipped: 'encostada à margem', dims_mismatch: 'dimensões diferentes',
+                 exif_rotated: 'rodada pelo EXIF', unsupported_shape: 'forma não suportada', obb_not_rect: 'caixa orientada irregular', parse_error: 'ficheiro ilegível', too_large: 'ficheiro grande demais',
+                 bad_class: 'categoria inválida', bad_image_entry: 'imagem mal descrita', unsafe_member: 'entrada insegura no arquivo', lfs_pointer: 'Git LFS por transferir', lfs_failed: 'Git LFS falhou',
+                 download_failed: 'falha a ler do S3', no_annotations: 'sem anotações'};
+  const servers = plugin => (A.data?.servers || []).filter(s => s.paired && (s.runtime?.plugins || []).some(p => p.id === plugin));
+  const srcTxt = x => x?.path || x?.ref || x?.url || (x?.connection ? `${x.connection} ${x.bucket || ''}/${x.prefix || ''}` : '');
+  let ioTimer = null, ioWhere = null;
+  async function loadIo(where) {
+    ioWhere = where;
+    clearTimeout(ioTimer);
+    const box = el?.querySelector('#dsIo');
+    if (!box) return;
+    let items = [];
+    try {
+      if (where.dataset_id) items = (await A.api('io_list', null, {dataset_id: where.dataset_id})).items;
+      else for (const pid of where.projects) items = items.concat((await A.api('io_list', null, {project_id: pid})).items);
+    } catch (e) { box.innerHTML = `<div class="small text-danger">${esc(e.message)}</div>`; return; }
+    if (!where.dataset_id) items = items.filter(x => x.kind === 'import' && x.status !== 'applied').slice(0, 30);
+    if (!el || ioWhere !== where) return;
+    if (!items.length) { box.innerHTML = ''; return; }
+    box.innerHTML = `<h6>${where.dataset_id ? 'Importações e exportações' : 'Importações por aplicar'}</h6>
+      <div class="table-responsive"><table class="table table-sm align-middle small"><thead><tr><th></th><th>Formato</th><th>Origem / destino</th><th>Tarefa</th><th>Resultado</th><th>Por</th><th></th></tr></thead>
+      <tbody>${items.map(ioRowHtml).join('')}</tbody></table></div>`;
+    if (items.some(x => x.job && ['queued', 'assigned', 'running'].includes(x.job.status))) ioTimer = setTimeout(() => el && ioWhere === where && loadIo(where), 5000);
+  }
+  function ioRowHtml(x) {
+    const [cls, lab] = JOB_ST[x.job?.status] || ['secondary', x.job?.status || '?'];
+    const pr = x.job?.progress, s = x.summary;
+    const src = x.kind === 'import'
+      ? `${esc(SRC[x.source?.kind] || x.source?.kind)} <span class="ai-meta font-monospace">${esc(srcTxt(x.source))}</span> → ${esc(x.collection_name || ('colecção ' + (x.collection_id || '')))}`
+      : `v${esc(x.source?.version)} · anotações ${esc((x.source?.statuses || []).map(k => ({pending: 'por rever', validated: 'validadas', rejected: 'rejeitadas'})[k] || k).join(', '))}`;
+    let res = '';
+    if (x.kind === 'import' && s) res = `${s.images} imagens · ${s.annotations} anotações${s.errors ? ` · <span class="text-danger">${s.errors} erro(s)</span>` : ''}${s.warnings ? ` · ${s.warnings} aviso(s)` : ''}`;
+    if (x.kind === 'export' && x.result?.file) res = `${x.result.images} imagens · ${x.result.annotations} anotações · ${fmtB(x.result.size)}`;
+    const big = (x.result?.size || 0) > 256 * 1048576;
+    const act = x.kind === 'import'
+      ? (x.job?.status === 'completed' ? `<button class="btn btn-sm ${x.status === 'applied' ? 'btn-outline-secondary' : 'btn-primary'}" data-act="ioReport" data-id="${x.id}">${x.status === 'applied' ? 'Relatório' : x.status === 'applying' ? 'Continuar' : 'Relatório e aplicar'}</button>` : '')
+      : (x.output ? (!big ? `<a class="btn btn-sm btn-outline-primary" href="api/aiimage.php?action=io_download&id=${x.id}"><i class="bi bi-download"></i> ${esc(x.result.file)}</a>`
+                          : `<code title="Ficheiro grande: transfere-o num servidor com o agente">pk_aiimage_worker.py store get ${esc(x.output)} .</code>`) : '');
+    return `<tr><td><i class="bi bi-${x.kind === 'import' ? 'box-arrow-in-down' : 'box-arrow-up'}" title="${x.kind === 'import' ? 'importação' : 'exportação'}"></i></td>
+      <td>${esc(FMT[x.format] || x.format)}${s?.format && x.format === 'auto' ? ` → ${esc(FMT[s.format] || s.format)}` : ''}</td><td>${src}</td>
+      <td><span class="badge bg-${cls}">${esc(lab)}</span>${pr?.msg && x.job?.status === 'running' ? ` <span class="ai-meta">${esc(pr.msg)}</span>` : ''}${x.job?.error ? `<div class="text-danger">${esc(x.job.error)}</div>` : ''}
+        <a class="ai-meta ms-1" href="#/jobs" title="Tarefa ${esc(x.job_uuid)} no Job Manager">${esc(x.job_uuid.slice(0, 8))}</a></td>
+      <td>${res}${x.status === 'applied' ? ' <span class="badge bg-success">aplicada</span>' : ''}</td><td class="ai-meta">${esc(x.created_by)} ${esc(A.ago(x.created_at))}</td><td class="text-end">${act}</td></tr>`;
+  }
+  async function ioImportForm() {
+    const projects = ov.projects.filter(p => p.can_edit && p.status === 'active');
+    const curDs = view.t === 'ds' ? ds.dataset : null;
+    let conns = [];
+    try { const r = await fetch('api/s3.php?action=list', {credentials: 'same-origin'}); if (r.ok) conns = (await r.json()).connections || []; } catch (e) {}
+    const srv = servers('pkio.ds_import');
+    const body = A.modal('Importar dataset', `
+      <div class="small mb-2">Corre como tarefa do Job Manager num servidor emparelhado (pacote <b>pkio</b>). Os originais vão para o <b>ai-raw</b> (nunca alterados; duplicados enviados uma vez)
+        e o relatório mostra duplicados, ficheiros inválidos e anotações inconsistentes. <b>Nada muda no dataset até carregares em Aplicar</b>, e as classes da origem nunca são alteradas sozinhas.</div>
+      ${srv.length ? '' : '<div class="alert alert-warning small py-1">Nenhum servidor tem o pacote <b>pkio</b> instalado: a tarefa fica em fila até um ter (Agent Updates → Pacotes).</div>'}
+      <form id="ioF" class="row g-2" onsubmit="return false">
+        ${curDs ? `<input type="hidden" name="project_id" value="${curDs.project_id}">` : `<div class="col-md-6"><label class="form-label small mb-0">Projecto</label><select class="form-select form-select-sm" name="project_id">${projects.map(p => `<option value="${p.id}">${esc(p.name)}</option>`).join('')}</select></div>`}
+        <div class="col-md-6"><label class="form-label small mb-0">Dataset que recebe as anotações</label><select class="form-select form-select-sm" name="dataset_id">
+          <option value="">— nenhum (só os originais numa colecção)</option>${ov.datasets.filter(d => !d.shared).map(d => `<option value="${d.id}" data-p="${d.project_id}"${curDs?.id === d.id ? ' selected' : ''}>${esc(d.name)}</option>`).join('')}</select></div>
+        <div class="col-md-6"><label class="form-label small mb-0">Colecção de originais</label><select class="form-select form-select-sm" name="collection_id">
+          <option value="">— nova colecção</option>${ov.collections.map(c => `<option value="${c.id}" data-p="${c.project_id}">${esc(c.name)}</option>`).join('')}</select></div>
+        <div class="col-md-6" data-new-coll><label class="form-label small mb-0">Nome da nova colecção</label><input class="form-control form-control-sm" name="collection_name" maxlength="120" placeholder="ex.: Vindima 2025 — COCO da equipa"></div>
+        <div class="col-md-6"><label class="form-label small mb-0">Origem</label><select class="form-select form-select-sm" name="kind">${Object.entries(SRC).map(([k, l]) => `<option value="${k}">${esc(l)}</option>`).join('')}</select></div>
+        <div class="col-md-6"><label class="form-label small mb-0">Formato</label><select class="form-select form-select-sm" name="format">${['auto', 'coco', 'yolo', 'voc', 'labelme', 'images'].map(k => `<option value="${k}">${esc(FMT[k])}</option>`).join('')}</select></div>
+        <div class="col-12" data-src="path archive"><label class="form-label small mb-0">Caminho no servidor (dentro de <code>data/datasets</code>)</label><input class="form-control form-control-sm font-monospace" name="path" placeholder="ex.: equipa/vinha-coco  ou  entregas/lote3.zip">
+          <div class="ai-meta">outras pastas (NAS, discos) ligam-se dentro de data/datasets pelo administrador do servidor${''}</div></div>
+        <div class="col-12 d-none" data-src="minio archive"><label class="form-label small mb-0">Referência no MinIO</label><input class="form-control form-control-sm font-monospace" name="ref" placeholder="ai-experiments/entregas/lote3/  ou  ai-experiments/entregas/lote3.zip">
+          <div class="ai-meta">para ZIP/TAR: um caminho no servidor <i>ou</i> um ficheiro no MinIO</div></div>
+        <div class="col-md-4 d-none" data-src="s3"><label class="form-label small mb-0">Ligação S3</label><select class="form-select form-select-sm" name="connection_id">${conns.map(c => `<option value="${c.id}">${esc(c.name)}${c.bucket ? ' (' + esc(c.bucket) + ')' : ''}</option>`).join('') || '<option value="">sem ligações (página S3)</option>'}</select></div>
+        <div class="col-md-4 d-none" data-src="s3"><label class="form-label small mb-0">Bucket</label><input class="form-control form-control-sm" name="bucket" placeholder="(o da ligação, se fixo)"></div>
+        <div class="col-md-4 d-none" data-src="s3"><label class="form-label small mb-0">Prefixo</label><input class="form-control form-control-sm font-monospace" name="prefix" placeholder="voos/2025/"></div>
+        <div class="col-12 d-none ai-meta" data-src="s3">O PK lista o prefixo e pré-assina URLs de leitura válidos por 24 h, guardados no MinIO para a tarefa: as credenciais da ligação nunca saem do PK.</div>
+        <div class="col-md-8 d-none" data-src="git"><label class="form-label small mb-0">Repositório Git (https, público)</label><input class="form-control form-control-sm font-monospace" name="url" placeholder="https://github.com/org/dataset.git"></div>
+        <div class="col-md-4 d-none" data-src="git"><label class="form-label small mb-0">Ramo ou etiqueta</label><input class="form-control form-control-sm" name="git_ref" placeholder="main"></div>
+        <div class="col-12 d-none" data-src="git"><label class="small"><input type="checkbox" name="lfs" checked> transferir ficheiros Git LFS (precisa de git-lfs no servidor)</label></div>
+        <div class="col-md-6"><label class="form-label small mb-0">Prefixo do nome original (opcional)</label><input class="form-control form-control-sm" name="name_prefix" placeholder="ex.: 2025-vindima"></div>
+        <div class="col-md-3"><label class="form-label small mb-0">Tolerância (px)</label><input class="form-control form-control-sm" name="clip_px" type="number" min="0" max="5" step="0.1" value="0.5" title="coordenadas até este valor fora da imagem são encostadas à margem (os valores originais ficam guardados)"></div>
+        <div class="col-md-3"><label class="form-label small mb-0">Servidor</label><select class="form-select form-select-sm" name="server_id"><option value="">qualquer com pkio</option>${srv.map(s => `<option value="${s.id}">${esc(s.name)}${s.online ? '' : ' (offline)'}</option>`).join('')}</select></div>
+        <div class="col-12"><label class="small"><input type="checkbox" name="analyse"> só analisar (relatório sem enviar para o ai-raw; não se aplica)</label></div>
+        <div class="col-12 d-flex gap-2 align-items-center"><button class="btn btn-primary btn-sm" data-a="go">Criar tarefa de importação</button><span class="small" id="ioMsg"></span></div>
+      </form>`);
+    const f = body.querySelector('#ioF');
+    const sync = () => {
+      const k = f.kind.value, pid = +f.project_id.value;
+      body.querySelectorAll('[data-src]').forEach(x => x.classList.toggle('d-none', !x.dataset.src.split(' ').includes(k)));
+      body.querySelector('[data-new-coll]').classList.toggle('d-none', !!f.collection_id.value);
+      for (const sel of [f.dataset_id, f.collection_id]) for (const o of sel.options) if (o.dataset.p) o.hidden = +o.dataset.p !== pid;
+    };
+    f.addEventListener('change', sync);
+    sync();
+    body.onclick = async ev => {
+      if (!ev.target.closest('[data-a="go"]')) return;
+      const k = f.kind.value, out = body.querySelector('#ioMsg');
+      const source = {kind: k};
+      if (k === 'path' || (k === 'archive' && f.path.value.trim())) source.path = f.path.value.trim();
+      if (k === 'minio' || (k === 'archive' && !f.path.value.trim())) source.ref = f.ref.value.trim();
+      if (k === 's3') Object.assign(source, {connection_id: +f.connection_id.value, bucket: f.bucket.value.trim(), prefix: f.prefix.value.trim()});
+      if (k === 'git') Object.assign(source, {url: f.url.value.trim(), git_ref: f.git_ref.value.trim(), lfs: f.lfs.checked});
+      out.className = 'small'; out.textContent = 'A criar…';
+      try {
+        const r = await A.api('io_import', {project_id: +f.project_id.value, dataset_id: +f.dataset_id.value || 0, collection_id: +f.collection_id.value || 0, collection_name: f.collection_name.value,
+                                            format: f.format.value, source, name_prefix: f.name_prefix.value, clip_px: +f.clip_px.value, server_id: +f.server_id.value || 0, upload: !f.analyse.checked});
+        A.closeModal();
+        msg('Tarefa de importação criada' + (r.warning ? ' — ' + r.warning : '') + '. O relatório aparece aqui quando terminar.', 'ok');
+        loadIo(ioWhere || {projects: [+f.project_id.value]});
+      } catch (e) { out.className = 'small text-danger'; out.textContent = e.message; }
+    };
+  }
+  async function ioReport(id) {
+    let x;
+    try { x = await A.api('io_get', null, {id}); } catch (e) { return msg(e.message); }
+    const rp = x.report, s = rp?.summary || {}, plan = x.class_plan, st = x.apply;
+    const tile = (n, l, cls) => `<div class="border rounded px-2 py-1 text-center" style="min-width:92px"><div class="fw-semibold ${cls || ''}">${n ?? 0}</div><div class="ai-meta">${esc(l)}</div></div>`;
+    const ont = plan?.ontology || [];
+    const confIds = new Set((plan?.conflicts || []).map(c => c.id)), missIds = new Set((plan?.missing || []).map(c => c.id));
+    const analyse = rp?.params && rp.params.upload === false;
+    const clsRow = c => {
+      const where = !x.dataset_id ? '' : confIds.has(c.id) ? `<span class="text-danger">${esc(plan.conflicts.find(k => k.id === c.id).why)}</span>
+          ${x.status !== 'applied' ? `<select class="form-select form-select-sm d-inline-block w-auto ms-1" data-map="${c.id}"><option value="">corresponde a…</option>${ont.map(o => `<option value="${o.id}">${o.id}: ${esc(o.name)}</option>`).join('')}</select>` : ''}`
+        : missIds.has(c.id) ? '<span class="text-warning">não existe no dataset</span>' : '<span class="text-success">coincide</span>';
+      return `<tr><td>${c.id}</td><td>${c.name == null ? '<i class="text-danger">sem nome</i>' : esc(c.name)}</td><td class="ai-meta">${esc(String(c.source_id))}</td><td class="text-end">${c.annotations}</td><td>${where}</td></tr>`;
+    };
+    let applyHtml = '';
+    if (x.status === 'applied') applyHtml = `<hr><div class="small text-success">Aplicada por ${esc(x.applied_by)} ${esc(A.ago(x.applied_at))}: ${st.added} originais novos (${st.existing} já existiam), ${st.members} na versão de trabalho;
+        anotações: ${st.annotations.created || 0} criadas, ${st.annotations.revised || 0} revistas, ${st.annotations.unchanged || 0} iguais, ${st.annotations.failed || 0} recusadas.</div>
+        ${st.errors?.length ? `<div class="small text-danger" style="white-space:pre-wrap">${st.errors.map(esc).join('\n')}</div>` : ''}`;
+    else if (analyse) applyHtml = '<hr><div class="small ai-meta">Importação só de análise: para aplicar, cria outra com envio para o ai-raw.</div>';
+    else if (x.can_apply && rp) applyHtml = `<hr><h6>Aplicar</h6>
+        <div class="small mb-1">Regista ${s.images} originais na colecção <b>${esc(x.collection_name || 'escolhida')}</b>${x.dataset_id ? `, acrescenta-os à versão de trabalho do dataset e grava ${s.annotations} anotações (origem importação, por rever)` : ''}.</div>
+        ${x.dataset_id && plan?.missing.length ? `<label class="small d-block"><input type="checkbox" id="ioAdd"> acrescentar à ontologia do dataset as classes que não existem: ${plan.missing.map(c => `<b>${c.id}: ${esc(c.name)}</b>`).join(', ')}</label>` : ''}
+        ${x.dataset_id ? `<label class="small">split das imagens na versão de trabalho <select class="form-select form-select-sm d-inline-block w-auto" id="ioSplit">${Object.entries(ov.splits).map(([k, l]) => `<option value="${k}"${k === 'none' ? ' selected' : ''}>${esc(l)}</option>`).join('')}</select></label>` : ''}
+        <div class="d-flex gap-2 align-items-center mt-2"><button class="btn btn-primary btn-sm" data-a="apply">${x.status === 'applying' ? 'Continuar a aplicar' : 'Aplicar'}</button><span class="small" id="ioAMsg"></span></div>
+        <div class="small text-danger" id="ioAErr" style="white-space:pre-wrap"></div>`;
+    const body = A.modal('Relatório da importação', !rp ? `<div class="small">A tarefa ainda não terminou (${esc(JOB_ST[x.job?.status]?.[1] || x.job?.status)}).</div>` : `
+      <div class="small mb-2">${esc(SRC[rp.source?.kind] || rp.source?.kind)}: <code>${esc(srcTxt(rp.source))}</code>${rp.source?.commit ? ` @ <code>${esc(rp.source.commit.slice(0, 10))}</code>` : ''}${rp.source?.sha256 ? ` · SHA-256 <code>${short(rp.source.sha256)}</code>` : ''}
+        · formato <b>${esc(FMT[s.format] || s.format)}</b>${s.detected_from ? ` <span class="ai-meta">(reconhecido por ${esc(s.detected_from)})</span>` : ''} · ${esc(A.ago(rp.created_at))}</div>
+      <div class="d-flex flex-wrap gap-2 mb-2">${tile(s.images, 'imagens')}${tile(s.duplicates, 'duplicados', s.duplicates ? 'text-warning' : '')}${tile(s.invalid_files, 'ficheiros inválidos', s.invalid_files ? 'text-danger' : '')}
+        ${tile(s.annotations, 'anotações')}${tile(s.annotations_rejected, 'anotações recusadas', s.annotations_rejected ? 'text-danger' : '')}${tile(s.annotations_clipped, 'encostadas à margem', s.annotations_clipped ? 'text-warning' : '')}
+        ${tile(s.classes, 'classes')}${tile(s.errors, 'erros', s.errors ? 'text-danger' : '')}${tile(s.warnings, 'avisos', s.warnings ? 'text-warning' : '')}</div>
+      <h6 class="mt-2">Classes da origem <span class="ai-meta fw-normal">(tal como estão — o PK não as renomeia, funde nem renumera)</span></h6>
+      ${rp.classes.length ? `<div class="table-responsive" style="max-height:220px"><table class="table table-sm small align-middle"><thead><tr><th>id</th><th>nome</th><th>na origem</th><th class="text-end">anotações</th><th>${x.dataset_id ? 'no dataset' : ''}</th></tr></thead>
+        <tbody>${rp.classes.map(clsRow).join('')}</tbody></table></div>` : '<div class="ai-meta">Sem classes (só imagens).</div>'}
+      <h6 class="mt-2">Problemas <span class="ai-meta fw-normal">${rp.problems_total}</span></h6>
+      <div class="d-flex gap-2 mb-1"><select class="form-select form-select-sm w-auto" id="ioSev"><option value="">todos</option><option value="error">erros</option><option value="warning">avisos</option></select>
+        <select class="form-select form-select-sm w-auto" id="ioCode"><option value="">todos os tipos</option>${Object.entries(s.problems_by_code || {}).map(([k, n]) => `<option value="${esc(k)}">${esc(PCODE[k] || k)} (${n})</option>`).join('')}</select></div>
+      <div id="ioProbs" class="small"></div>${applyHtml}`);
+    const loadP = async (pg = 0) => {
+      const box = body.querySelector('#ioProbs');
+      if (!box) return;
+      try {
+        const r = await A.api('io_problems', null, {id, page: pg, severity: body.querySelector('#ioSev').value, code: body.querySelector('#ioCode').value});
+        box.innerHTML = r.problems.length ? `<div class="table-responsive" style="max-height:260px"><table class="table table-sm small"><tbody>${r.problems.map(p => `<tr>
+          <td><span class="badge bg-${p.severity === 'error' ? 'danger' : 'warning text-dark'}">${esc(PCODE[p.code] || p.code)}</span></td><td class="font-monospace">${esc(p.file)}${p.ref != null ? ` <span class="ai-meta">#${esc(String(p.ref))}</span>` : ''}</td><td>${esc(p.msg)}</td></tr>`).join('')}</tbody></table></div>
+          <div class="d-flex gap-2 align-items-center">${pg ? `<button class="btn btn-sm btn-link" data-pp="${pg - 1}">anteriores</button>` : ''}<span class="ai-meta">${pg * 100 + 1}–${pg * 100 + r.problems.length} de ${r.total}${r.truncated ? ` (+${r.truncated} não guardados)` : ''}</span>
+          ${(pg + 1) * 100 < r.total ? `<button class="btn btn-sm btn-link" data-pp="${pg + 1}">seguintes</button>` : ''}</div>` : '<span class="ai-meta">Nenhum.</span>';
+      } catch (e) { box.textContent = e.message; }
+    };
+    if (rp) { loadP(); body.querySelector('#ioSev').onchange = body.querySelector('#ioCode').onchange = () => loadP(0); }
+    body.onclick = async ev => {
+      const pp = ev.target.closest('[data-pp]');
+      if (pp) return loadP(+pp.dataset.pp);
+      const btn = ev.target.closest('[data-a="apply"]');
+      if (!btn) return;
+      const out = body.querySelector('#ioAMsg'), err = body.querySelector('#ioAErr');
+      const class_map = {};
+      body.querySelectorAll('[data-map]').forEach(s2 => { if (s2.value !== '') class_map[s2.dataset.map] = +s2.value; });
+      btn.disabled = true; err.textContent = '';
+      try {
+        let r;
+        do {
+          r = await A.api('io_apply', {id, add_missing_classes: !!body.querySelector('#ioAdd')?.checked, class_map, split: body.querySelector('#ioSplit')?.value || 'none'});
+          out.className = 'small'; out.textContent = `${r.offset} / ${r.total} imagens…`;
+        } while (!r.done);
+        out.className = 'small text-success'; out.textContent = 'Aplicada.';
+        if (view.t === 'ds') loadDs(); else { ov = await A.api('ds_overview'); drawList(); }
+        setTimeout(() => ioReport(id), 300);
+      } catch (e) {
+        btn.disabled = false;
+        out.className = 'small text-danger'; out.textContent = e.message;
+        if (e.data?.conflicts) err.textContent = e.data.conflicts.map(c => `classe ${c.id} (${c.name ?? 'sem nome'}): ${c.why}`).join('\n');
+      }
+    };
+  }
+  function ioExportForm(v) {
+    const srv = servers('pkio.ds_export');
+    const body = A.modal(`Exportar ${ds.dataset.name} v${v.number}`, `
+      <div class="small mb-2">Converte a versão publicada (manifesto imutável) e as anotações actuais das suas imagens para um formato de treino, num servidor com o pacote <b>pkio</b>.
+        O arquivo fica no MinIO (<code>ai-derived/exports/…</code>). As classes são as da ontologia do dataset.</div>
+      ${srv.length ? '' : '<div class="alert alert-warning small py-1">Nenhum servidor tem o pacote <b>pkio</b>: a tarefa fica em fila até um ter.</div>'}
+      <form id="exF" class="row g-2" onsubmit="return false">
+        <div class="col-md-4"><label class="form-label small mb-0">Formato</label><select class="form-select form-select-sm" name="format">${['coco', 'yolo', 'voc', 'labelme', 'images', 'pk'].map(k => `<option value="${k}">${esc(FMT[k])}</option>`).join('')}</select></div>
+        <div class="col-md-4"><label class="form-label small mb-0">Arquivo</label><select class="form-select form-select-sm" name="archive"><option value="zip">ZIP</option><option value="tar.gz">TAR.GZ</option><option value="none">pasta (sem arquivo)</option></select></div>
+        <div class="col-md-4"><label class="form-label small mb-0">Servidor</label><select class="form-select form-select-sm" name="server_id"><option value="">qualquer com pkio</option>${srv.map(s => `<option value="${s.id}">${esc(s.name)}</option>`).join('')}</select></div>
+        <div class="col-12 small">Anotações: ${['pending', 'validated', 'rejected'].map(k => `<label class="me-3"><input type="checkbox" data-st="${k}"${k !== 'rejected' ? ' checked' : ''}> ${({pending: 'por rever', validated: 'validadas', rejected: 'rejeitadas'})[k]}</label>`).join('')}</div>
+        <div class="col-12 small"><label class="me-3"><input type="checkbox" name="include_images" checked> incluir as imagens</label>
+          <label data-yolo class="d-none"><input type="checkbox" name="yolo_remap"> renumerar as classes 0…n-1 só no ficheiro YOLO (com tabela de correspondência)</label></div>
+        <div class="col-12 ai-meta" data-yolo-note></div>
+        <div class="col-12 d-flex gap-2 align-items-center"><button class="btn btn-primary btn-sm" data-a="go">Criar tarefa de exportação</button><span class="small" id="exMsg"></span></div>
+      </form>`);
+    const f = body.querySelector('#exF');
+    const ids = (ds.dataset.ontology.classes || []).map(c => c.id);
+    const contiguous = ids.every((x, i) => x === i);
+    const sync = () => {
+      const y = f.format.value === 'yolo';
+      body.querySelector('[data-yolo]').classList.toggle('d-none', !y || contiguous);
+      body.querySelector('[data-yolo-note]').textContent = y && !contiguous ? `O YOLO precisa de classes 0…n-1 e este dataset tem ${ids.join(', ')}: sem renumerar, a exportação falha (as classes não mudam sozinhas).` : '';
+    };
+    f.addEventListener('change', sync);
+    sync();
+    body.onclick = async ev => {
+      if (!ev.target.closest('[data-a="go"]')) return;
+      const out = body.querySelector('#exMsg');
+      const statuses = [...body.querySelectorAll('[data-st]')].filter(i => i.checked).map(i => i.dataset.st);
+      try {
+        const r = await A.api('io_export', {version_id: v.id, format: f.format.value, archive: f.archive.value, include_images: f.include_images.checked, yolo_remap: f.yolo_remap.checked, statuses, server_id: +f.server_id.value || 0});
+        A.closeModal();
+        msg(`Exportação criada (${r.annotations} anotações)` + (r.warning ? ' — ' + r.warning : ''), 'ok');
+        loadIo({dataset_id: ds.dataset.id});
+      } catch (e) { out.className = 'small text-danger'; out.textContent = e.message; }
+    };
+  }
   const reloadView = () => view.t === 'coll' ? loadColl() : view.t === 'ds' ? loadDs() : drawList();
   async function onClick(ev) {
     const t = ev.target;
@@ -453,6 +690,9 @@
     if (!b) return;
     const v = data?.version;
     switch (b.dataset.act) {
+      case 'ioImport': return ioImportForm();
+      case 'ioExport': return ioExportForm(v);
+      case 'ioReport': return ioReport(+b.dataset.id);
       case 'newColl': return collForm(null);
       case 'newDs': return dsForm(null);
       case 'editColl': return collForm(data.collection);
@@ -502,5 +742,5 @@
       try { await post('ds_split_set', {version_id: data.version.id, filter: {item_ids: [+t.dataset.itemSplit]}, to: t.value}); await loadDs(); } catch (e) {}
     }
   }
-  A.register('datasets', {render, destroy() { el = null; ds = null; data = null; }});
+  A.register('datasets', {render, destroy() { clearTimeout(ioTimer); el = null; ds = null; data = null; }});
 })();

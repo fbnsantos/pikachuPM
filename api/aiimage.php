@@ -47,7 +47,8 @@ require_once __DIR__ . '/broker_lib.php';      // bk_encrypt / bk_decrypt (secre
 require_once __DIR__ . '/aiimage_store.php';   // armazenamento MinIO do AI Image (funções puras; inclui s3_lib.php)
 require_once __DIR__ . '/aiimage_projects.php';   // Projects: papéis, permissões por projecto, referências partilhadas, auditoria
 require_once __DIR__ . '/aiimage_datasets.php';
-require_once __DIR__ . '/aiimage_annotations.php';   // Dataset Manager: colecções de originais, datasets, versões, splits, manifestos
+require_once __DIR__ . '/aiimage_annotations.php';
+require_once __DIR__ . '/aiimage_io.php';   // importação/exportação de datasets (tarefas pkio.ds_import / pkio.ds_export)   // Dataset Manager: colecções de originais, datasets, versões, splits, manifestos
 
 function ai_err(int $code, string $msg): void {
     http_response_code($code);
@@ -610,7 +611,7 @@ try {
 
 // ── Schema ───────────────────────────────────────────────────────
 // Só corre quando AI_SCHEMA muda (sobe-o ao alterar tabelas/colunas abaixo); o normal é uma consulta por pedido.
-const AI_SCHEMA = '13';
+const AI_SCHEMA = '14';
 $aiSchemaOk = false;
 try { $aiSchemaOk = $pdo->query("SELECT v FROM aiimg_settings WHERE k='schema'")->fetchColumn() === AI_SCHEMA; } catch (PDOException $e) {}
 if (!$aiSchemaOk) {
@@ -916,6 +917,7 @@ $pdo->exec("CREATE TABLE IF NOT EXISTS aiimg_store_perms (
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci");
 ai_pj_schema($pdo);   // Projects (schema 11): projectos, membros, registos de datasets/modelos/…, referências, auditoria
 ai_ds_schema($pdo);   // Dataset Manager (schema 12): colecções, itens, datasets, versões, membros (splits)
+ai_io_schema($pdo);   // importações/exportações (schema 14)
 ai_an_schema($pdo);   // anotações (schema 13): revisões no formato pk-aiimage-annotation 1.x, dimensões das imagens
 $pdo->prepare("REPLACE INTO aiimg_settings (k, v) VALUES ('schema', ?)")->execute([AI_SCHEMA]);
 }
@@ -1509,6 +1511,46 @@ function ai_job_spec(array $in): array {
              'server_id' => $sid ? (int)$sid : null, 'timeout' => $timeout, 'inputs' => $inputs, 'outputs' => $outputs,
              'max_attempts' => $att, 'auto_recover' => !empty($in['auto_recover']),
              'category' => $cat ?: null, 'preemptible' => !empty($in['preemptible']) && ($cat ?: 'batch') === 'batch'], null];
+}
+// Criar uma tarefa (job_create e as importações/exportações de datasets). Idempotente pelo UUID.
+function ai_job_create(PDO $pdo, array $in, int $uid, bool $isAdmin): array {
+    [$spec, $e] = ai_job_spec($in);
+    if ($e) ai_err(422, $e);
+    if ($spec['server_id']) {
+        $srvRow = ai_server($pdo, $spec['server_id'], $uid, $isAdmin);
+        if (!$srvRow['token_hash']) ai_err(409, 'Esse servidor ainda não está emparelhado.');
+    }
+    $uuid = $spec['uuid'] ?? ai_uuid4();
+    $st = $pdo->prepare("SELECT id, created_by, type FROM aiimg_jobs WHERE uuid=?");
+    $st->execute([$uuid]);
+    if ($ex = $st->fetch()) {
+        if ((int)$ex['created_by'] !== $uid || $ex['type'] !== $spec['type']) ai_err(409, 'Já existe outra tarefa com este UUID.');
+        return ['ok' => true, 'uuid' => $uuid, 'id' => (int)$ex['id'], 'existing' => true];
+    }
+    $have = false;   // algum servidor tem o tipo instalado? (só aviso: um pacote pode ser instalado depois)
+    $plugin = null;  // esquema dos parâmetros reportado pelo agente (o agente valida de novo antes de executar)
+    $pinfo = null;
+    foreach ($pdo->query("SELECT runtime_json FROM aiimg_servers WHERE token_hash IS NOT NULL")->fetchAll(PDO::FETCH_COLUMN) as $rj) {
+        $p = $rj ? (array_column((json_decode($rj, true) ?: [])['plugins'] ?? [], null, 'id')[$spec['type']] ?? null) : null;
+        if ($p) { $have = true; $pinfo = $pinfo ?? $p; if (isset($p['params']) && !$plugin) $plugin = $p; }
+    }
+    $stRules = ai_st_rules($pdo);   // entradas/resultados nos buckets do AI Image: permissões de quem cria
+    if ($e = ai_st_refs_problem($spec['inputs'], $spec['outputs'], fn($b) => ai_st_level($stRules, $uid, $isAdmin, $b))) ai_err(422, $e);
+    $cat = ai_sched_category($spec['category'], $pinfo ?? null);   // sem categoria: plugin de treino → training; resto → batch
+    if ($plugin) {
+        [$clean, $e] = ai_param_check($plugin['params'], json_decode($spec['params'], true) ?: [], !empty($plugin['additional_params']));
+        if ($e) ai_err(422, "Parâmetros de {$spec['type']}: $e");
+        $spec['params'] = json_encode((object)$clean, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+    }
+    $pdo->prepare("INSERT INTO aiimg_jobs (uuid, type, name, params_json, priority, req_json, pin_server_id, timeout_s, inputs_json, outputs_json,
+                   max_attempts, auto_recover, created_by, creator_admin, category, preemptible) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
+        ->execute([$uuid, $spec['type'], $spec['name'], $spec['params'], $spec['priority'], json_encode((object)$spec['req']), $spec['server_id'],
+                   $spec['timeout'], json_encode($spec['inputs'], JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE),
+                   json_encode($spec['outputs'], JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE), $spec['max_attempts'], (int)$spec['auto_recover'], $uid, (int)$isAdmin,
+                   $cat, (int)($spec['preemptible'] && $cat === 'batch')]);
+    if ($cat === 'interactive') ai_set_setting($pdo, 'sched_interactive_at', (string)time());   // heartbeats de 5 s durante 10 min
+    return ['ok' => true, 'uuid' => $uuid, 'id' => (int)$pdo->lastInsertId(),
+             'warning' => $have ? null : "Nenhum servidor emparelhado tem o plugin {$spec['type']}: a tarefa fica em fila até um ter."];
 }
 // O servidor pode receber a tarefa? null = sim; senão o motivo. $srv: id, owner_id, maintenance, plugins (ids),
 // gpus ([{mem_total MiB}]), mem_kb, cores, tags, cap (do agente: max, running, free_gpus, accepting)
@@ -2933,6 +2975,83 @@ if (in_array($action, AI_DS_ACTIONS, true) || in_array($action, AI_AN_ACTIONS, t
     ai_json($r);
 }
 
+// Importação/exportação de datasets (api/aiimage_io.php): as tarefas correm nos servidores (pacote pkio); o PK cria-as,
+// lê os relatórios no MinIO e aplica. Ligações S3 externas: o PK lista e pré-assina (24 h) — o segredo nunca sai daqui.
+if ($action === 'io_download') {   // GET ?id — arquivo de uma exportação (até 256 MB pelo PK; maiores pelos agentes)
+    try { [$b, $k, $fname] = ai_io_download_target($pdo, (int)($_GET['id'] ?? 0), $uid, $isAdmin); }
+    catch (AiPjError $e) { ai_err($e->getCode(), $e->getMessage()); }
+    [$scfg, $secret] = ai_st_load($pdo);
+    if (!$scfg['enabled']) ai_err(409, 'Armazenamento não configurado.');
+    $c = ai_st_client($scfg, $secret);
+    $h = ai_st_head($c, $b, $k);
+    if (!$h) ai_err(404, 'Não existe');
+    if (isset($h['error'])) ai_err(502, $h['error']);
+    if ($h['size'] > 256 << 20) ai_err(413, 'Ficheiro grande (> 256 MB): transfere-o num servidor com o agente — pk_aiimage_worker.py store get ' . "$b/$k <destino>");
+    header('Content-Type: application/octet-stream');
+    header('Content-Length: ' . $h['size']);
+    header("Content-Disposition: attachment; filename*=UTF-8''" . rawurlencode($fname));
+    header("Content-Security-Policy: sandbox");
+    ai_st_s3($c, 'GET', $b, $k, [], ['timeout' => 600, 'sink' => function ($chunk) { echo $chunk; flush(); return true; }]);
+    exit;
+}
+if (in_array($action, AI_IO_ACTIONS, true)) {
+    $deps = ['store' => [], 'job' => fn(array $spec) => ai_job_create($pdo, $spec, $uid, $isAdmin)];
+    [$scfg, $secret] = ai_st_load($pdo);
+    if ($scfg['enabled']) {
+        $cpk = ai_st_client($scfg, $secret);
+        $deps['store']['get'] = function (string $b, string $k) use ($cpk) {
+            $r = ai_st_s3($cpk, 'GET', $b, $k, [], ['timeout' => 120]);
+            return $r['status'] === 200 ? $r['body'] : null;
+        };
+        $deps['store']['head'] = function (string $b, string $k) use ($cpk) {
+            $h = ai_st_head($cpk, $b, $k);
+            return is_array($h) && !isset($h['error']) ? $h : ($h === null ? ['sha256' => null, 'size' => -1] : null);
+        };
+        $deps['store']['put'] = function (string $b, string $k, string $body, string $sha, string $ctype = 'application/json') use ($cpk, $scfg, $pdo, $uid) {
+            if ($p = ai_st_key_problem($b, $k)) return $p;
+            $h = ai_st_head($cpk, $b, $k);
+            if (is_array($h) && isset($h['error'])) return $h['error'];
+            if ($h !== null) return $h['sha256'] === $sha ? null : 'exists';
+            $hd = ai_st_meta_headers($sha, basename($k), $ctype) + ['x-amz-checksum-sha256' => ai_st_b64($sha)] + ($scfg['cond_put'] ? ['if-none-match' => '*'] : []);
+            $r = ai_st_s3($cpk, 'PUT', $b, $k, [], ['body' => $body, 'headers' => $hd, 'timeout' => 120]);
+            if ($r['status'] === 412) return 'exists';
+            if ($r['status'] !== 200) return s3_error_msg($r);
+            (new AiStPdoRepo($pdo))->add(['bucket' => $b, 'key' => $k, 'sha256' => $sha, 'size' => strlen($body), 'name' => basename($k), 'ctype' => $ctype, 'user_id' => $uid]);
+            return null;
+        };
+    }
+    $deps['s3list'] = function (int $cid, string $bucket, string $prefix, int $max) use ($pdo, $uid, $isAdmin) {
+        try { $st = $pdo->prepare("SELECT * FROM s3_connections WHERE id=?"); $st->execute([$cid]); $c = $st->fetch(); }
+        catch (PDOException $e) { return ['error' => 'Sem ligações S3 (página S3)', 'code' => 409]; }
+        if (!$c || (!$c['shared'] && (int)$c['owner_id'] !== $uid && !$isAdmin)) return ['error' => 'Ligação S3 não encontrada', 'code' => 404];
+        $c['secret'] = bk_decrypt($c['secret_enc']) ?? '';
+        $c['root_prefix'] = (string)$c['root_prefix'];
+        $b = !empty($c['bucket']) ? $c['bucket'] : $bucket;
+        if (!preg_match('/^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$/D', $b)) return ['error' => 'Bucket inválido', 'code' => 422];
+        $prefix = ltrim($prefix, '/');
+        if ($c['root_prefix'] !== '' && !str_starts_with($prefix, $c['root_prefix'])) $prefix = rtrim($c['root_prefix'], '/') . '/' . $prefix;
+        $objs = []; $token = null;
+        do {
+            $r = s3_request($c, 'GET', $b, '', ['list-type' => '2', 'prefix' => $prefix, 'max-keys' => '1000'] + ($token ? ['continuation-token' => $token] : []), ['timeout' => 60]);
+            if ($r['status'] !== 200) return ['error' => 'S3: ' . s3_error_msg($r), 'code' => 502];
+            $l = s3_parse_list($r['body']);
+            foreach ($l['files'] as $f) {
+                if (str_ends_with($f['key'], '/')) continue;
+                if (count($objs) >= $max) return ['error' => "Mais de $max objectos nesse prefixo: usa um prefixo mais estreito", 'code' => 413];
+                $objs[] = ['key' => substr($f['key'], strlen($prefix)) ?: basename($f['key']), 'size' => $f['size'], 'etag' => $f['etag'],
+                           'url' => s3_presign($c, 'GET', $b, $f['key'], 86400)];
+            }
+            $token = $l['truncated'] ? $l['next'] : null;
+        } while ($token);
+        return ['connection' => $c['name'], 'bucket' => $b, 'prefix' => $prefix, 'verify_tls' => (bool)$c['verify_tls'], 'expires_at' => gmdate('Y-m-d\TH:i:s\Z', time() + 86400), 'objects' => $objs];
+    };
+    try { $r = ai_io_api($pdo, $action, $method, $uid, $isAdmin, ai_names($pdo), $method === 'POST' ? ai_body() : [], $_GET, $deps); }
+    catch (AiIoConflict $e) { http_response_code(409); header('Content-Type: application/json; charset=utf-8'); echo json_encode(['error' => $e->getMessage(), 'conflicts' => $e->conflicts], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES); exit; }
+    catch (AiAnInvalid $e) { http_response_code(422); header('Content-Type: application/json; charset=utf-8'); echo json_encode(['error' => $e->getMessage(), 'errors' => $e->errors], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES); exit; }
+    catch (AiPjError $e) { ai_err($e->getCode(), $e->getMessage()); }
+    ai_json($r);
+}
+
 switch ($action) {
     case 'list': {
         $names = ai_names($pdo);
@@ -3437,43 +3556,7 @@ switch ($action) {
     }
     case 'job_create': {   // idempotente: o cliente envia um UUID; repetir o pedido devolve a mesma tarefa
         if ($method !== 'POST') ai_err(405, 'POST');
-        [$spec, $e] = ai_job_spec(ai_body());
-        if ($e) ai_err(422, $e);
-        if ($spec['server_id']) {
-            $srvRow = ai_server($pdo, $spec['server_id'], $uid, $isAdmin);
-            if (!$srvRow['token_hash']) ai_err(409, 'Esse servidor ainda não está emparelhado.');
-        }
-        $uuid = $spec['uuid'] ?? ai_uuid4();
-        $st = $pdo->prepare("SELECT id, created_by, type FROM aiimg_jobs WHERE uuid=?");
-        $st->execute([$uuid]);
-        if ($ex = $st->fetch()) {
-            if ((int)$ex['created_by'] !== $uid || $ex['type'] !== $spec['type']) ai_err(409, 'Já existe outra tarefa com este UUID.');
-            ai_json(['ok' => true, 'uuid' => $uuid, 'id' => (int)$ex['id'], 'existing' => true]);
-        }
-        $have = false;   // algum servidor tem o tipo instalado? (só aviso: um pacote pode ser instalado depois)
-        $plugin = null;  // esquema dos parâmetros reportado pelo agente (o agente valida de novo antes de executar)
-        $pinfo = null;
-        foreach ($pdo->query("SELECT runtime_json FROM aiimg_servers WHERE token_hash IS NOT NULL")->fetchAll(PDO::FETCH_COLUMN) as $rj) {
-            $p = $rj ? (array_column((json_decode($rj, true) ?: [])['plugins'] ?? [], null, 'id')[$spec['type']] ?? null) : null;
-            if ($p) { $have = true; $pinfo = $pinfo ?? $p; if (isset($p['params']) && !$plugin) $plugin = $p; }
-        }
-        $stRules = ai_st_rules($pdo);   // entradas/resultados nos buckets do AI Image: permissões de quem cria
-        if ($e = ai_st_refs_problem($spec['inputs'], $spec['outputs'], fn($b) => ai_st_level($stRules, $uid, $isAdmin, $b))) ai_err(422, $e);
-        $cat = ai_sched_category($spec['category'], $pinfo ?? null);   // sem categoria: plugin de treino → training; resto → batch
-        if ($plugin) {
-            [$clean, $e] = ai_param_check($plugin['params'], json_decode($spec['params'], true) ?: [], !empty($plugin['additional_params']));
-            if ($e) ai_err(422, "Parâmetros de {$spec['type']}: $e");
-            $spec['params'] = json_encode((object)$clean, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
-        }
-        $pdo->prepare("INSERT INTO aiimg_jobs (uuid, type, name, params_json, priority, req_json, pin_server_id, timeout_s, inputs_json, outputs_json,
-                       max_attempts, auto_recover, created_by, creator_admin, category, preemptible) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
-            ->execute([$uuid, $spec['type'], $spec['name'], $spec['params'], $spec['priority'], json_encode((object)$spec['req']), $spec['server_id'],
-                       $spec['timeout'], json_encode($spec['inputs'], JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE),
-                       json_encode($spec['outputs'], JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE), $spec['max_attempts'], (int)$spec['auto_recover'], $uid, (int)$isAdmin,
-                       $cat, (int)($spec['preemptible'] && $cat === 'batch')]);
-        if ($cat === 'interactive') ai_set_setting($pdo, 'sched_interactive_at', (string)time());   // heartbeats de 5 s durante 10 min
-        ai_json(['ok' => true, 'uuid' => $uuid, 'id' => (int)$pdo->lastInsertId(),
-                 'warning' => $have ? null : "Nenhum servidor emparelhado tem o plugin {$spec['type']}: a tarefa fica em fila até um ter."]);
+        ai_json(ai_job_create($pdo, ai_body(), $uid, $isAdmin));
     }
     case 'job_cancel': {   // em fila: cancela já; atribuída / a correr: o agente pára-a no próximo heartbeat
         if ($method !== 'POST') ai_err(405, 'POST');

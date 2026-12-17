@@ -28,7 +28,7 @@
       const r = await fetch('api/aiimage.php?' + q, opt);
       let j = {};
       try { j = await r.json(); } catch (e) {}
-      if (!r.ok) throw new Error(j.error || ('HTTP ' + r.status));
+      if (!r.ok) { const e = new Error(j.error || ('HTTP ' + r.status)); e.status = r.status; e.data = j; throw e; }
       return j;
     },
     ago(dt) {

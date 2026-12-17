@@ -4,6 +4,8 @@
 // no servidor e é reconciliada quando o agente voltar. O tipo é sempre um plugin de um pacote assinado (sem shell).
 // Cada plugin declara (agente 2.5+) o ambiente — python, venv ou docker —, o esquema dos parâmetros (o formulário é
 // gerado a partir dele e o PK e o agente validam-nos) e a reserva mínima de recursos.
+// Escalonador (PK): o servidor é escolhido automaticamente (disponibilidade, VRAM por GPU, RAM, CPU, disco, modelos,
+// dados em cache, prioridade) ou fixado à mão; categorias interactiva / lote / treino com filas e limites próprios.
 // Em baixo: os processos locais de cada servidor (inclui os lançados à mão com pk_aiimage_worker.py).
 (function () {
   const A = window.AIIMG, esc = A.esc;
@@ -18,6 +20,9 @@
                    all: ['Todas', () => true]};
   const REF_KINDS = ['s3', 'path', 'model', 'dataset', 'job', 'url'];
   const PRIOS = [9, 8, 7, 6, 5, 4, 3, 2, 1, 0];
+  const CAT = {interactive: ['bi-lightning-charge', 'interactiva', 'warning text-dark'], batch: ['bi-stack', 'lote', 'light text-dark border'],
+               training: ['bi-graph-up', 'treino', 'info text-dark']};
+  const catBadge = j => { const [i, t, c] = CAT[j.category] || CAT.batch; return `<span class="badge bg-${c}"><i class="bi ${i}"></i> ${t}</span>`; };
   const badge = (st, map = ST) => { const [c, t] = map[st] || ['secondary', st]; return `<span class="badge bg-${c}">${esc(t)}</span>`; };
   const supports = s => (s.runtime?.features || []).includes('jobs');
   const srvName = id => A.server(id)?.name || ('#' + id);
@@ -104,20 +109,65 @@
     if (r.gpus) p.push(`${r.gpus} GPU${r.gpus > 1 ? 's' : ''}${r.vram_mb ? ` ≥${Math.round(r.vram_mb / 1024)} GB` : ''}`);
     if (r.mem_mb) p.push(`${Math.round(r.mem_mb / 1024)} GB RAM`);
     if (r.cpus) p.push(`${r.cpus} CPUs`);
+    if (r.disk_mb) p.push(`${Math.round(r.disk_mb / 1024)} GB disco`);
+    if (r.models?.length) p.push('modelo ' + r.models.join(', '));
     if (r.tags?.length) p.push(r.tags.map(t => '#' + t).join(' '));
     return p.join(' · ');
   }
   function where(j) {
     if (j.server_id) return esc(srvName(j.server_id)) + (j.pin_server_id ? ' <i class="bi bi-pin-angle" title="fixada neste servidor"></i>' : '');
-    return j.pin_server_id ? `<span class="ai-meta"><i class="bi bi-pin-angle"></i> ${esc(srvName(j.pin_server_id))}</span>` : '<span class="ai-meta">qualquer compatível</span>';
+    if (j.pin_server_id) return `<span class="ai-meta"><i class="bi bi-pin-angle" title="escolhido à mão"></i> ${esc(srvName(j.pin_server_id))}</span>`;
+    if (j.planned_server_id) return `<span class="ai-meta" title="${esc(j.sched_note || '')}"><i class="bi bi-magic"></i> → ${esc(srvName(j.planned_server_id))}${j.gpus?.length ? ' · GPU ' + j.gpus.join(',') : ''}</span>`;
+    return '<span class="ai-meta"><i class="bi bi-magic"></i> automático</span>';
   }
   function stateCell(j) {
     let h = badge(j.status);
     if (j.cancel_requested && LIVE.includes(j.status)) h += ' <span class="badge bg-light text-dark border">a cancelar</span>';
+    else if (j.preempt_requested && LIVE.includes(j.status)) h += ' <span class="badge bg-warning text-dark" title="o escalonador está a suspendê-la para uma tarefa interactiva; volta à fila e retoma do checkpoint">a suspender</span>';
+    if (j.status === 'queued' && j.sched_note) h += `<div class="ai-meta text-truncate" style="max-width:240px" title="${esc(j.sched_note)}">${esc(j.sched_note)}</div>`;
     if (j.status === 'running' && j.progress?.pct != null) h += `<div class="ai-meta">${progTxt(j.progress)}</div>${A.bar(j.progress.pct)}`;
     if (j.status === 'interrupted') h += `<div class="ai-meta" title="${esc(j.error || '')}">pode continuar no servidor</div>`;
-    else if (j.error && ['failed', 'queued'].includes(j.status)) h += `<div class="ai-meta text-truncate" style="max-width:220px" title="${esc(j.error)}">${esc(j.error)}</div>`;
+    else if (j.error && (j.status === 'failed' || (j.status === 'queued' && !j.sched_note))) h += `<div class="ai-meta text-truncate" style="max-width:220px" title="${esc(j.error)}">${esc(j.error)}</div>`;
     return h;
+  }
+
+  // filas por categoria: em fila / a correr e o limite global
+  function queuesHtml(d) {
+    const all = d.jobs || [], c = d.sched || {};
+    if (!all.some(j => LIVE.includes(j.status))) return '';
+    return `<div class="d-flex flex-wrap gap-3 small mb-2">${Object.keys(CAT).map(k => {
+      const q = all.filter(j => j.category === k && j.status === 'queued').length, r = all.filter(j => j.category === k && ['assigned', 'running'].includes(j.status)).length;
+      const lim = c.limits?.[k] ? ` / máx. ${c.limits[k]}` : '';
+      return `<span>${catBadge({category: k})} <b>${q}</b> em fila · <b>${r}</b>${lim} a correr</span>`; }).join('')}</div>`;
+  }
+  async function schedConfig() {
+    let r;
+    try { r = await A.api('sched_config'); } catch (e) { return alert(e.message); }
+    const c = r.config, cats = Object.keys(CAT);
+    const cell = (k, cat) => `<td><input class="form-control form-control-sm" type="number" min="0" data-k="${k}" data-c="${cat}" value="${c[k][cat]}"></td>`;
+    const one = (k, label, help, attrs) => `<div class="col-md-6"><label class="form-label small mb-0">${label}</label><input class="form-control form-control-sm" type="number" data-k="${k}" value="${c[k]}" ${attrs}><div class="ai-meta">${help}</div></div>`;
+    const body = A.modal('Escalonador', `
+      <div class="ai-meta mb-2">O PK planeia todas as tarefas em fila contra o último estado de todos os servidores e reserva cada uma para o melhor servidor
+        (a VRAM conta sempre por GPU de um único servidor — nunca se soma entre GPUs ou servidores). Interactivas passam à frente; treinos nunca são interrompidos;
+        só lotes marcados como <i>interrompíveis</i> podem ser suspensos (voltam à fila e retomam do checkpoint). 0 = sem limite.</div>
+      <table class="table table-sm small align-middle"><thead><tr><th>Em execução, no máximo</th>${cats.map(k => `<th>${catBadge({category: k})}</th>`).join('')}</tr></thead><tbody>
+        <tr><th class="fw-normal">no total</th>${cats.map(k => cell('limits', k)).join('')}</tr>
+        <tr><th class="fw-normal">por utilizador</th>${cats.map(k => cell('per_user', k)).join('')}</tr>
+        <tr><th class="fw-normal">por servidor</th>${cats.map(k => cell('per_server', k)).join('')}</tr>
+        <tr><th class="fw-normal" title="segundos à espera de que o servidor escolhido a receba; depois o plano prefere outro">entrega (s)</th>${cats.map(k => cell('handoff', k)).join('')}</tr></tbody></table>
+      <div class="row g-2">
+        ${one('reserve_gpus', 'GPUs guardadas para interactivas (por servidor)', 'lote e treino não ocupam as últimas N GPUs livres de um servidor', 'min="0" max="16"')}
+        ${one('preempt_after', 'Suspender lote após (s)', 'espera de uma interactiva sem lugar antes de suspender um lote interrompível', 'min="5" max="3600"')}
+        ${one('aging_min', 'Envelhecimento (min)', '+1 de prioridade por cada N minutos em fila (máx. +3)', 'min="1" max="1440"')}
+        ${one('stale_s', 'Servidor sem heartbeat há mais de (s)', 'não entra no plano', 'min="30" max="3600"')}
+      </div>
+      <div class="d-flex gap-2 align-items-center mt-3"><button class="btn btn-primary btn-sm" id="scSave">Guardar</button><span class="small" id="scMsg"></span></div>`);
+    body.querySelector('#scSave').onclick = async () => {
+      const out = {};
+      body.querySelectorAll('[data-k]').forEach(i => { if (i.dataset.c) (out[i.dataset.k] = out[i.dataset.k] || {})[i.dataset.c] = +i.value; else out[i.dataset.k] = +i.value; });
+      try { await A.api('sched_config', {config: out}); body.querySelector('#scMsg').innerHTML = '<span class="text-success">Guardado.</span>'; await A.refresh(); }
+      catch (e) { body.querySelector('#scMsg').innerHTML = `<span class="text-danger">${esc(e.message)}</span>`; }
+    };
   }
 
   function tableHtml(d) {
@@ -129,11 +179,13 @@
         <button class="btn btn-primary btn-sm" data-act="new"><i class="bi bi-plus-lg"></i> Nova tarefa</button>
         <div class="btn-group btn-group-sm">${Object.entries(FILTERS).map(([k, [t]]) => `<button class="btn btn-outline-secondary${k === filter ? ' active' : ''}" data-filter="${k}">${t} <span class="badge bg-light text-dark">${n(k)}</span></button>`).join('')}</div>
         <span class="ai-meta ms-auto">${['queued', 'running', 'interrupted'].map(s => `${all.filter(j => j.status === s).length} ${ST[s][1]}`).join(' · ')}</span>
+        ${d.is_admin ? '<button class="btn btn-outline-secondary btn-sm" data-act="sched" title="Limites e reservas do escalonador"><i class="bi bi-sliders"></i> Escalonador</button>' : ''}
       </div>
+      ${queuesHtml(d)}
       ${rows.length ? `<div class="table-responsive"><table class="table table-sm align-middle">
         <thead><tr><th>Tarefa</th><th>Prior.</th><th>Servidor</th><th>Estado</th><th>Tentativas</th><th>Criada</th><th>Duração</th><th></th></tr></thead><tbody>
         ${rows.map(j => `<tr>
-          <td><a href="#" data-act="view" data-uuid="${esc(j.uuid)}"><b>${esc(j.name)}</b></a>
+          <td>${catBadge(j)} <a href="#" data-act="view" data-uuid="${esc(j.uuid)}"><b>${esc(j.name)}</b></a>${j.preemptible ? ' <i class="bi bi-pause-circle ai-meta" title="lote interrompível"></i>' : ''}
             <div class="ai-meta"><code>${esc(j.type)}</code> · <code title="${esc(j.uuid)}">${esc(j.uuid.slice(0, 8))}</code>${reqTxt(j.requirements) ? ' · ' + esc(reqTxt(j.requirements)) : ''}</div></td>
           <td>${j.priority}</td>
           <td>${where(j)}</td>
@@ -192,15 +244,22 @@
           <div class="form-check form-switch ms-auto small mb-0"><input class="form-check-input" type="checkbox" id="jJson"><label class="form-check-label" for="jJson">editar em JSON</label></div></div>
           <div class="row g-2" id="jForm"></div>
           <textarea class="form-control form-control-sm font-monospace d-none" id="jParams" rows="4">${esc(JSON.stringify(p.params || {}, null, 1))}</textarea></div>
+        <div class="col-6 col-md-4"><label class="form-label small mb-0" for="jCat">Categoria</label><select class="form-select form-select-sm" id="jCat">
+          <option value="">automática (treino se o plugin for de treino, senão lote)</option>${Object.entries(CAT).map(([k, [, t]]) => `<option value="${k}"${k === p.category ? ' selected' : ''}>${t}</option>`).join('')}</select></div>
+        <div class="col-6 col-md-8 d-flex align-items-end"><div class="form-check small"><input class="form-check-input" type="checkbox" id="jPre"${p.preemptible ? ' checked' : ''}>
+          <label class="form-check-label" for="jPre">Lote interrompível: pode ser suspenso para dar lugar a uma tarefa interactiva (volta à fila e retoma do checkpoint)</label></div></div>
         <div class="col-6 col-md-3"><label class="form-label small mb-0" for="jPrio">Prioridade</label><select class="form-select form-select-sm" id="jPrio">
           ${PRIOS.map(n => `<option value="${n}"${n === (p.priority ?? 5) ? ' selected' : ''}>${n}${n === 9 ? ' (alta)' : n === 0 ? ' (baixa)' : ''}</option>`).join('')}</select></div>
         <div class="col-6 col-md-5"><label class="form-label small mb-0" for="jSrv">Servidor</label><select class="form-select form-select-sm" id="jSrv">
-          <option value="">qualquer servidor compatível</option>${srvs.map(s => `<option value="${s.id}"${s.id === p.pin_server_id ? ' selected' : ''}>${esc(s.name)}${s.online ? '' : ' (offline)'}${s.maintenance ? ' (manutenção)' : ''}</option>`).join('')}</select></div>
+          <option value="">automático (o escalonador escolhe)</option>${srvs.map(s => `<option value="${s.id}"${s.id === p.pin_server_id ? ' selected' : ''}>${esc(s.name)}${s.online ? '' : ' (offline)'}${s.maintenance ? ' (manutenção)' : ''}</option>`).join('')}</select></div>
         ${num('jTimeout', 'Timeout (horas)', p.timeout ? +(p.timeout / 3600).toFixed(2) : 24, 'min="0.02" step="0.5"')}
         <div class="col-6 col-md-1"><label class="form-label small mb-0" for="jAtt" title="tentativas em caso de falha">Tent.</label><input class="form-control form-control-sm" type="number" id="jAtt" min="1" max="10" value="${p.max_attempts || 1}"></div>
         <div class="col-12 fw-semibold small mt-2">Requisitos de hardware</div>
         ${num('jGpus', 'GPUs', r.gpus || 0, 'min="0" max="16"')}${num('jVram', 'VRAM por GPU (GB)', r.vram_mb ? Math.round(r.vram_mb / 1024) : '', 'min="0"')}
         ${num('jMem', 'RAM (GB)', r.mem_mb ? Math.round(r.mem_mb / 1024) : '', 'min="0"')}${num('jCpus', 'CPUs', r.cpus || '', 'min="0"')}
+        ${num('jDisk', 'Disco livre (GB)', r.disk_mb ? Math.round(r.disk_mb / 1024) : '', 'min="0"')}
+        <div class="col-6 col-md-9"><label class="form-label small mb-0" for="jModels">Modelos instalados (nome ou nome:versão)</label><input class="form-control form-control-sm" id="jModels" value="${esc((r.models || []).join(', '))}" placeholder="yolo-v8, sam:1.0"></div>
+        <div class="col-12 ai-meta">A VRAM é por GPU de um só servidor: um modelo nunca é repartido pela memória de GPUs de servidores diferentes.</div>
         <div class="col-12"><label class="form-label small mb-0" for="jTags">Etiquetas do servidor (todas obrigatórias)</label><input class="form-control form-control-sm" id="jTags" value="${esc((r.tags || []).join(', '))}" placeholder="gpu, laboratório"></div>
         <div class="col-md-6"><label class="form-label small mb-0" for="jIn">Entradas (uma por linha: tipo:referência)</label>
           <textarea class="form-control form-control-sm font-monospace" id="jIn" rows="3" placeholder="s3:bucket/dataset/&#10;path:/dados/imagens">${esc(refsTxt(p.inputs))}</textarea></div>
@@ -244,8 +303,9 @@
       ev.target.disabled = true;
       try {
         const j = await A.api('job_create', {uuid, type: v('jType'), name: v('jName'), params, priority: +v('jPrio'), server_id: v('jSrv') ? +v('jSrv') : null,
+          category: v('jCat') || null, preemptible: body.querySelector('#jPre').checked && (v('jCat') || 'batch') === 'batch',
           timeout: Math.round(parseFloat(v('jTimeout') || '24') * 3600), max_attempts: +v('jAtt') || 1, auto_recover: body.querySelector('#jAuto').checked,
-          requirements: {gpus: +v('jGpus') || 0, vram_mb: gb(v('jVram')), mem_mb: gb(v('jMem')), cpus: +v('jCpus') || 0, tags: v('jTags')},
+          requirements: {gpus: +v('jGpus') || 0, vram_mb: gb(v('jVram')), mem_mb: gb(v('jMem')), cpus: +v('jCpus') || 0, disk_mb: gb(v('jDisk')), models: v('jModels'), tags: v('jTags')},
           inputs: v('jIn'), outputs: v('jOut')});
         await A.refresh();
         if (j.warning) alert(j.warning);
@@ -276,7 +336,9 @@
         <div class="col-md-7"><table class="table table-sm small mb-2"><tbody>
           ${kv('UUID', `<code>${esc(j.uuid)}</code>`)}${kv('Tipo', `<code>${esc(j.type)}</code>${(() => { const t = types(A.data).find(t => t.id === j.type); return t ? ` · <i class="bi ${(RT[t.runtime] || RT.python)[0]}"></i> ${esc((RT[t.runtime] || RT.python)[1])}${resTxt(t.resources) ? ' · reserva ' + esc(resTxt(t.resources)) : ''}` : ''; })()}`)}
           ${kv('Prioridade', j.status === 'queued' && j.can_manage ? `<select class="form-select form-select-sm d-inline-block w-auto" id="jvPrio">${PRIOS.map(n => `<option${n === j.priority ? ' selected' : ''}>${n}</option>`).join('')}</select>` : j.priority)}
-          ${kv('Servidor', where(j))}${kv('Requisitos', esc(reqTxt(j.requirements)) || '<span class="ai-meta">nenhum</span>')}
+          ${kv('Categoria', catBadge(j) + (j.preemptible ? ' · interrompível' : '') + (j.preemptions ? ` · suspensa ${j.preemptions}×` : ''))}
+          ${kv('Servidor', where(j) + (j.server_id && j.gpus?.length ? ` · GPU ${j.gpus.join(',')}` : ''))}${j.sched_note ? kv('Escalonador', esc(j.sched_note)) : ''}
+          ${kv('Requisitos', esc(reqTxt(j.requirements)) || '<span class="ai-meta">nenhum</span>')}
           ${kv('Timeout', A.dur(j.timeout))}${kv('Tentativas', `${j.attempts} atribuição(ões) · ${j.failures} falha(s) · máx. ${j.max_attempts}${j.auto_recover ? ' · recuperação automática' : ''}`)}
           ${kv('Criada', `${esc(j.created_at)} por ${esc(j.created_by)}`)}
           ${j.started_at ? kv('Execução', `${esc(j.started_at)}${j.ended_at ? ' → ' + esc(j.ended_at) : ''} · ${durOf(j)}`) : ''}
@@ -339,6 +401,7 @@
       ev.preventDefault();
       const a = b.dataset.act, uuid = b.dataset.uuid;
       if (a === 'new') return launch();
+      if (a === 'sched') return schedConfig();
       if (a === 'view') return view(uuid);
       try {
         if (a === 'cancel' && !confirm('Cancelar esta tarefa?')) return;

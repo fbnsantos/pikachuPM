@@ -132,12 +132,19 @@ _J = lambda **k: dict({"type": "imgtools.image_stats", "params": {"path": "/dado
                        "server_id": 1, "run_id": None, "last_run": None, "recover_of": None, "cancel_requested": False, "timeout": 86400, "inputs": [{"kind": "path", "ref": "/dados/imagens", "name": ""}],
                        "outputs": [{"kind": "s3", "ref": "resultados/stats/", "name": ""}], "max_attempts": 1, "auto_recover": False, "attempts": 1, "failures": 0, "progress": None,
                        "error": None, "exit_code": None, "created_by": "admin", "created_at": "2026-12-17 09:00:00", "assigned_at": "2026-12-17 09:00:05",
-                       "started_at": "2026-12-17 09:00:06", "ended_at": None, "lease_expires": None, "last_report": ts, "can_manage": True}, **k)
+                       "started_at": "2026-12-17 09:00:06", "ended_at": None, "lease_expires": None, "last_report": ts, "can_manage": True,
+                       "category": "batch", "preemptible": False, "preempt_requested": False, "preemptions": 0, "planned_server_id": None, "gpus": [], "sched_note": None}, **k)
 R = lambda c: c * 32
 MOCK["jobs"] = [
     _J(id=7, uuid="3f1c2b9a-7d4e-4a1b-9c2d-1e2f3a4b5c6d", name="stats imagens", status="running", run_id=R("a"), lease_expires="2026-12-17 23:59:00",
        type="pkdemo.file_process", params={"input": "fotos", "pattern": "*.jpg"},
-       progress={"pct": 42.5, "msg": "fotos/img_0425.jpg", "step": 425, "total": 1000, "eta": 95, "metrics": {"files_per_s": 6.1, "mb": 812.4}}),
+       progress={"pct": 42.5, "msg": "fotos/img_0425.jpg", "step": 425, "total": 1000, "eta": 95, "metrics": {"files_per_s": 6.1, "mb": 812.4}},
+       preemptible=True, preempt_requested=True, preemptions=1, sched_note="atribuída: em cache: path:/dados/imagens; CPU 12%"),
+    _J(id=8, uuid="5d4c3b2a-1f0e-4d9c-8b7a-6f5e4d3c2b1a", name="detecção ao vivo", status="queued", server_id=None, category="interactive", attempts=0, started_at=None, assigned_at=None,
+       requirements={"gpus": 1, "vram_mb": 16384, "models": ["yolo:2"]}, planned_server_id=1, gpus=[0],
+       sched_note="reservada para gpu-01: GPU 0 (24 GB); modelo yolo:2 instalado (pontuação 27.5)"),
+    _J(id=9, uuid="6e5d4c3b-2a1f-4e0d-9c8b-7a6f5e4d3c2b", name="treino grande", status="queued", server_id=None, category="training", attempts=0, started_at=None, assigned_at=None,
+       requirements={"gpus": 1, "vram_mb": 81920}, sched_note="à espera: sem 1 GPU(s) com 81920 MiB livres (a VRAM não se soma entre GPUs nem entre servidores)"),
     _J(id=6, uuid="8a7b6c5d-4e3f-4a2b-8c1d-0e9f8a7b6c5d", name="treino yolo", type="djtest.slow", status="interrupted", run_id=R("b"), priority=8,
        requirements={"gpus": 2, "vram_mb": 20480, "tags": ["gpu"]}, error="sem notícias do servidor há mais de 300 s (a execução pode continuar; é reconciliada quando o agente voltar)", auto_recover=True),
     _J(id=5, uuid="1b2c3d4e-5f6a-4b7c-8d9e-0f1a2b3c4d5e", name="inferência lote 3", status="queued", server_id=None, pin_server_id=2, priority=9, attempts=0, started_at=None, assigned_at=None),
@@ -145,6 +152,9 @@ MOCK["jobs"] = [
     _J(id=3, uuid="2c3d4e5f-6a7b-4c8d-9e0f-1a2b3c4d5e6f", name="avaliação", status="failed", error="o plugin terminou com o código 1", attempts=3, failures=3, max_attempts=3, ended_at="2026-12-17 08:00:00", can_manage=False),
 ]
 MOCK["job_lease"] = 300
+MOCK["sched"] = {"limits": {"interactive": 0, "batch": 4, "training": 0}, "per_user": {"interactive": 4, "batch": 0, "training": 2},
+                 "per_server": {"interactive": 0, "batch": 0, "training": 1}, "reserve_gpus": 0, "preempt_after": 30,
+                 "handoff": {"interactive": 10, "batch": 90, "training": 180}, "aging_min": 15, "stale_s": 120}
 JOBS = {j["uuid"]: dict(j, log="09:00:06 plugin %s (pacote imgtools 1.0.0)\n09:00:07 a processar…\n" % j["type"],
                         result={"images": 1000, "outputs": [{"kind": "s3", "ref": "resultados/stats/sumario.json"}]} if j["status"] == "completed" else None,
                         runs=[{"run_id": j["run_id"] or R("c"), "server_id": 1, "attempt": 1, "status": "running" if j["status"] == "running" else j["status"], "recover_of": None,
@@ -162,6 +172,8 @@ window.fetch = async (url, opt) => { window.__calls.push([url, opt && opt.body])
   const a = new URL(url, location.href).searchParams.get('action');
   const q = new URL(url, location.href).searchParams;
   const body = a === 'list' ? MOCK : a === 'history' ? HIST : a === 'install_get' ? {install: INST[q.get('id')]} : a === 'install_create' ? {ok: true, id: 8, status: 'queued'}
+    : a === 'sched_config' && !(opt && opt.body) ? {config: MOCK.sched, categories: ['interactive', 'batch', 'training']}
+    : a === 'sched_config' ? {ok: true, config: JSON.parse(opt.body).config}
     : a === 'job_get' ? {job: JOBS[q.get('uuid')]} : a === 'job_create' ? {ok: true, uuid: '3f1c2b9a-7d4e-4a1b-9c2d-1e2f3a4b5c6d', id: 8} : {ok: true};
   return {ok: true, status: 200, json: async () => body}; };
 window.onerror = (m, s, l) => { document.title = 'ERR ' + m + ' @' + l; };

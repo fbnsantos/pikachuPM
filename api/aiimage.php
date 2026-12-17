@@ -597,7 +597,7 @@ try {
 
 // ── Schema ───────────────────────────────────────────────────────
 // Só corre quando AI_SCHEMA muda (sobe-o ao alterar tabelas/colunas abaixo); o normal é uma consulta por pedido.
-const AI_SCHEMA = '7';
+const AI_SCHEMA = '8';
 $aiSchemaOk = false;
 try { $aiSchemaOk = $pdo->query("SELECT v FROM aiimg_settings WHERE k='schema'")->fetchColumn() === AI_SCHEMA; } catch (PDOException $e) {}
 if (!$aiSchemaOk) {
@@ -643,6 +643,7 @@ foreach ([
     'inventory_at'    => "DATETIME NULL",
     'inventory_refresh'=> "TINYINT(1) NOT NULL DEFAULT 0",  // pedir ao agente que recolha de novo
     'digests_json'    => "TEXT NULL",                 // digests das partes lentas do runtime que o PK tem
+    'sched_json'      => "MEDIUMTEXT NULL",           // visão do escalonador no último heartbeat (livre, cache, modelos)
 ] as $col => $def) {
     $st = $pdo->prepare("SELECT 1 FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='aiimg_servers' AND COLUMN_NAME=?");
     $st->execute([$col]);
@@ -785,6 +786,20 @@ $pdo->exec("CREATE TABLE IF NOT EXISTS aiimg_jobs (
     INDEX idx_queue (status, priority, id),
     INDEX idx_srv (server_id, status)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci");
+foreach ([   // escalonador (schema 8)
+    'category'          => "ENUM('interactive','batch','training') NOT NULL DEFAULT 'batch'",
+    'preemptible'       => "TINYINT(1) NOT NULL DEFAULT 0",       // lote que pode ser suspenso para uma interactiva
+    'preempt_requested' => "TINYINT(1) NOT NULL DEFAULT 0",
+    'preemptions'       => "INT NOT NULL DEFAULT 0",
+    'planned_server_id' => "INT NULL",                            // reserva do plano global (ainda não atribuída)
+    'planned_gpus'      => "VARCHAR(100) NULL",                   // JSON [0,1] — GPUs reservadas no plano / na atribuição
+    'planned_at'        => "DATETIME NULL",
+    'sched_note'        => "VARCHAR(255) NULL",                   // porquê este servidor, ou porque ainda espera
+] as $col => $def) {
+    $st = $pdo->prepare("SELECT 1 FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='aiimg_jobs' AND COLUMN_NAME=?");
+    $st->execute([$col]);
+    if (!$st->fetchColumn()) $pdo->exec("ALTER TABLE aiimg_jobs ADD COLUMN `$col` $def");
+}
 $pdo->exec("CREATE TABLE IF NOT EXISTS aiimg_job_runs (
     run_id CHAR(32) PRIMARY KEY,
     job_id INT NOT NULL,
@@ -1059,7 +1074,7 @@ function ai_norm_runtime(array $in): array {
         'features' => array_values(array_intersect(AI_FEATURES, is_array($in['features'] ?? null) ? $in['features'] : [])),
         'packages' => $pk ?: null, 'plugins' => $plugins,
         'storage' => $sto ? ['disk' => is_array($sto['disk'] ?? null) ? ['total' => ai_n($sto['disk']['total'] ?? null, 0), 'free' => ai_n($sto['disk']['free'] ?? null, 0)] : null,
-                             'areas' => $areas] : null,
+                             'areas' => $areas, 'cached' => ai_sched_norm_cached($sto['cached'] ?? null)] : null,
         'models' => $mo ? ['count' => (int)ai_n($mo['count'] ?? 0, 0), 'items' => $models] : null,
         'install' => $ins ? ['mode' => in_array($ins['mode'] ?? '', ['user', 'system', 'none'], true) ? $ins['mode'] : null,
                              'kill_mode' => in_array($ins['kill_mode'] ?? '', ['process', 'control-group'], true) ? $ins['kill_mode'] : null,
@@ -1308,7 +1323,7 @@ function ai_job_spec(array $in): array {
     if ($att === null) return [null, 'Tentativas: entre 1 e 10.'];
     $r = is_array($in['requirements'] ?? null) ? $in['requirements'] : [];
     $req = [];
-    foreach (['gpus' => [0, 16], 'vram_mb' => [0, 1048576], 'mem_mb' => [0, 67108864], 'cpus' => [0, 4096]] as $k => [$lo, $hi]) {
+    foreach (['gpus' => [0, 16], 'vram_mb' => [0, 1048576], 'mem_mb' => [0, 67108864], 'cpus' => [0, 4096], 'disk_mb' => [0, 1073741824]] as $k => [$lo, $hi]) {
         $v = ai_job_int($r[$k] ?? null, $lo, $hi, 0);
         if ($v === null) return [null, "Requisito $k: inteiro entre $lo e $hi."];
         if ($v) $req[$k] = $v;
@@ -1319,6 +1334,13 @@ function ai_job_spec(array $in): array {
     if (!is_array($tags) || count($tags) > 10) return [null, 'Etiquetas: no máximo 10.'];
     foreach ($tags as $t) if (!is_string($t) || !preg_match(AI_JOB_TAG, $t)) return [null, 'Etiqueta inválida: ' . (is_string($t) ? $t : '?')];
     if ($tags) $req['tags'] = array_values(array_unique(array_map('mb_strtolower', $tags)));
+    $models = $r['models'] ?? [];
+    if (is_string($models)) $models = preg_split('/[\s,]+/', trim($models), -1, PREG_SPLIT_NO_EMPTY);
+    if (!is_array($models) || count($models) > 10) return [null, 'Modelos: no máximo 10.'];
+    foreach ($models as $mv) if (!is_string($mv) || !preg_match('/^[\w.\-]{1,64}(:[\w.\-]{1,64})?$/', $mv)) return [null, 'Modelo inválido (nome ou nome:versão): ' . (is_string($mv) ? $mv : '?')];
+    if ($models) $req['models'] = array_values(array_unique($models));
+    $cat = $in['category'] ?? null;
+    if ($cat !== null && $cat !== '' && !in_array($cat, AI_JOB_CATS, true)) return [null, 'Categoria: interactive, batch ou training.'];
     [$inputs, $e] = ai_job_refs($in['inputs'] ?? null, 'Entradas');
     if ($e) return [null, $e];
     [$outputs, $e] = ai_job_refs($in['outputs'] ?? null, 'Resultados');
@@ -1329,7 +1351,8 @@ function ai_job_spec(array $in): array {
     return [['uuid' => isset($in['uuid']) && $in['uuid'] !== '' ? (string)$in['uuid'] : null, 'type' => $type,
              'name' => mb_substr($name !== '' ? $name : $type, 0, 80), 'params' => $pj, 'priority' => $prio, 'req' => $req,
              'server_id' => $sid ? (int)$sid : null, 'timeout' => $timeout, 'inputs' => $inputs, 'outputs' => $outputs,
-             'max_attempts' => $att, 'auto_recover' => !empty($in['auto_recover'])], null];
+             'max_attempts' => $att, 'auto_recover' => !empty($in['auto_recover']),
+             'category' => $cat ?: null, 'preemptible' => !empty($in['preemptible']) && ($cat ?: 'batch') === 'batch'], null];
 }
 // O servidor pode receber a tarefa? null = sim; senão o motivo. $srv: id, owner_id, maintenance, plugins (ids),
 // gpus ([{mem_total MiB}]), mem_kb, cores, tags, cap (do agente: max, running, free_gpus, accepting)
@@ -1349,15 +1372,252 @@ function ai_job_match(array $job, array $srv): ?string {
         $gpus = $srv['gpus'] ?? [];
         $vram = (int)($req['vram_mb'] ?? 0);
         $ok = array_filter((array)($cap['free_gpus'] ?? []), fn($i) => isset($gpus[$i]) && (!$vram || (float)($gpus[$i]['mem_total'] ?? 0) >= $vram));
-        if (count($ok) < $want) return $vram ? "menos de $want GPU(s) livres com $vram MiB" : "menos de $want GPU(s) livres";
+        if (count($ok) < $want) return $vram ? "menos de $want GPU(s) livres com $vram MiB cada (a VRAM não se soma entre GPUs nem entre servidores)" : "menos de $want GPU(s) livres";
     }
     if (!empty($req['mem_mb']) && (float)($srv['mem_kb'] ?? 0) / 1024 < $req['mem_mb']) return 'memória insuficiente';
     if (!empty($req['cpus']) && (int)($srv['cores'] ?? 0) < $req['cpus']) return 'CPUs insuficientes';
     // agente 2.5+: recursos livres agora (os outros trabalhos reservam CPUs e memória)
     if (!empty($req['mem_mb']) && isset($cap['mem_free_mb']) && (float)$cap['mem_free_mb'] < $req['mem_mb']) return 'memória livre insuficiente agora';
     if (!empty($req['cpus']) && isset($cap['cpus_free']) && (float)$cap['cpus_free'] < $req['cpus']) return 'CPUs livres insuficientes agora';
+    if (!empty($req['disk_mb']) && isset($srv['disk_free_mb']) && (float)$srv['disk_free_mb'] < $req['disk_mb']) return 'espaço em disco insuficiente';
+    foreach ((array)($req['models'] ?? []) as $mv) {   // "nome" ou "nome:versão" registados no servidor (pkagent_models)
+        [$mn, $mver] = array_pad(explode(':', $mv, 2), 2, null);
+        $have = $srv['models'][$mn] ?? null;
+        if ($have === null || ($mver !== null && !in_array($mver, $have, true))) return "modelo $mv não instalado";
+    }
     if (!empty($req['tags']) && array_diff($req['tags'], array_map('mb_strtolower', $srv['tags'] ?? []))) return 'etiquetas em falta: ' . implode(', ', array_diff($req['tags'], array_map('mb_strtolower', $srv['tags'] ?? [])));
     return null;
+}
+// ── Escalonador leve (PK) ──────────────────────────────────────────────────────────────────────────────
+// Visão global: em cada heartbeat o PK planeia TODAS as tarefas em fila contra o último estado de todos os
+// servidores (ai_sched_plan) e reserva cada uma para o melhor servidor; a reserva desconta CPUs, memória, disco e
+// GPUs concretas da visão desse servidor, por isso duas tarefas nunca contam com o mesmo recurso. O servidor só
+// recebe (no seu heartbeat) as tarefas reservadas para ele. A VRAM é sempre por GPU de UM servidor: nunca se soma
+// memória de GPUs de servidores diferentes (nem de GPUs diferentes para um requisito "vram por GPU").
+// Categorias: interactive (inferência interactiva: passa à frente, heartbeat de 5 s nos servidores candidatos,
+// pode suspender um lote marcado como interrompível), batch (processamento em lote), training (treino prolongado:
+// nunca é interrompido pelo escalonador).
+const AI_JOB_CATS = ['interactive', 'batch', 'training'];
+const AI_SCHED_DEFAULTS = [
+    'limits'      => ['interactive' => 0, 'batch' => 0, 'training' => 0],   // máx. em execução no total (0 = sem limite)
+    'per_user'    => ['interactive' => 4, 'batch' => 0, 'training' => 2],   // máx. em execução por utilizador
+    'per_server'  => ['interactive' => 0, 'batch' => 0, 'training' => 1],   // máx. em execução por servidor
+    'reserve_gpus'=> 0,      // GPUs livres por servidor guardadas para interactivas (lote/treino não as ocupam)
+    'preempt_after' => 30,   // s que uma interactiva espera sem lugar antes de suspender um lote interrompível
+    'handoff'     => ['interactive' => 10, 'batch' => 90, 'training' => 180],   // s à espera do servidor escolhido
+    'aging_min'   => 15,     // +1 de prioridade por cada N min em fila (máx. +3)
+    'stale_s'     => 120,    // servidor sem heartbeat há mais do que isto não entra no plano
+];
+function ai_sched_config($json): array {
+    $c = AI_SCHED_DEFAULTS;
+    $in = is_array($json) ? $json : (json_decode((string)$json, true) ?: []);
+    foreach (['limits', 'per_user', 'per_server', 'handoff'] as $k)
+        foreach (AI_JOB_CATS as $cat)
+            if (isset($in[$k][$cat]) && is_numeric($in[$k][$cat])) $c[$k][$cat] = max(0, min($k === 'handoff' ? 3600 : 1000, (int)$in[$k][$cat]));
+    foreach (['reserve_gpus' => [0, 16], 'preempt_after' => [5, 3600], 'aging_min' => [1, 1440], 'stale_s' => [30, 3600]] as $k => [$lo, $hi])
+        if (isset($in[$k]) && is_numeric($in[$k])) $c[$k] = max($lo, min($hi, (int)$in[$k]));
+    return $c;
+}
+// Categoria por omissão: plugin de treino → training; o resto → batch (interactiva só quando pedida)
+function ai_sched_category(?string $asked, ?array $plugin): string {
+    if ($asked && in_array($asked, AI_JOB_CATS, true)) return $asked;
+    return ($plugin['kind'] ?? '') === 'train' ? 'training' : 'batch';
+}
+// Dados que o servidor já tem (relatório do armazenamento do agente): dataset:<nome>, model:<nome>:<versão>, s3/url/path:<ref>
+function ai_sched_norm_cached($c): array {
+    $out = [];
+    $n = 0;
+    foreach (is_array($c) ? array_slice(array_values($c), 0, 600) : [] as $k) {
+        if (!is_string($k) || !preg_match('#^(dataset|model|s3|url|path):[^\x00-\x1f]{1,300}$#u', $k)) continue;
+        if (($n += strlen($k)) > 14000) break;
+        $out[] = $k;
+    }
+    return array_values(array_unique($out));
+}
+// Visão de um servidor para o plano: [cached => [chave => 1], models => [nome => [versões]]]
+function ai_sched_cache_view(array $cached): array {
+    $c = $mo = [];
+    foreach ($cached as $k) {
+        if (strncmp($k, 'model:', 6) === 0) {
+            [$n, $v] = array_pad(explode(':', substr($k, 6), 2), 2, '');
+            $mo[$n][] = $v;
+            $c["model:$n"] = 1;
+        } else $c[$k] = 1;
+    }
+    return ['cached' => $c, 'models' => $mo];
+}
+// Visão de um servidor a partir do heartbeat (o que é guardado em aiimg_servers.sched_json para os planos seguintes)
+function ai_sched_server_view(array $s, array $rt, array $m, array $cap, int $pending, int $now): array {
+    $free = array_values(array_unique(array_map('intval', array_filter(array_slice(is_array($cap['free_gpus'] ?? null) ? $cap['free_gpus'] : [], 0, 64), 'is_numeric'))));
+    $cv = ai_sched_cache_view(ai_sched_norm_cached($rt['storage']['cached'] ?? null));
+    foreach ((array)($rt['models']['items'] ?? []) as $mo) if (!empty($mo['name'])) $cv['models'][$mo['name']][] = (string)($mo['version'] ?? '');
+    $disk = $rt['storage']['disk']['free'] ?? ($m['disk']['free'] ?? null);
+    $max = (int)ai_n($cap['max'] ?? 0, 0, 64);
+    $run = (int)ai_n($cap['running'] ?? 0, 0, 1000) + $pending;
+    return ['id' => (int)$s['id'], 'name' => (string)($s['name'] ?? ''), 'owner_id' => (int)$s['owner_id'], 'maintenance' => !empty($s['maintenance']),
+            'plugins' => array_column($rt['plugins'] ?? [], 'id'), 'pinfo' => array_column($rt['plugins'] ?? [], null, 'id'),
+            'gpus' => $m['gpus'] ?? [], 'mem_kb' => $m['mem']['total'] ?? 0, 'cores' => $m['cores'] ?? 0,
+            'tags' => !empty($s['tags']) ? (json_decode($s['tags'], true) ?: []) : [],
+            'cap' => ['max' => $max, 'running' => $run, 'accepting' => !empty($cap['accepting']) && $run < $max, 'free_gpus' => $free]
+                    + (isset($cap['cpus_free']) ? ['cpus_free' => (float)ai_n($cap['cpus_free'], 0, 4096)] : [])
+                    + (isset($cap['mem_free_mb']) ? ['mem_free_mb' => (float)ai_n($cap['mem_free_mb'], 0)] : []),
+            'seen_ts' => $now, 'cpu_pct' => (float)($m['cpu_pct'] ?? 0),
+            'disk_free_mb' => $disk === null ? null : round($disk / 1048576),
+            'cached' => $cv['cached'], 'models' => array_map(fn($v) => array_values(array_unique($v)), $cv['models'])];
+}
+// Ordem da fila: interactivas primeiro; depois prioridade + envelhecimento (+1 por aging_min em fila, máx. +3)
+function ai_sched_rank(array $j, int $now, array $cfg): float {
+    $wait = max(0, $now - (int)($j['queued_ts'] ?? $now));
+    $age = min(3.0, $wait / 60 / max(1, $cfg['aging_min']));
+    return (($j['category'] ?? 'batch') === 'interactive' ? 100 : 0) + (int)($j['priority'] ?? 5) + $age - (int)($j['id'] ?? 0) * 1e-9;
+}
+// Chaves de cache de uma referência (para a afinidade com dados que o servidor já tem)
+function ai_sched_ref_keys(array $ref): array {
+    $k = $ref['kind'] ?? '';
+    $r = trim((string)($ref['ref'] ?? ''), '/');
+    if ($k === 'dataset') return ['dataset:' . explode('/', $r)[0]];
+    if ($k === 'model') return ['model:' . explode(':', $r)[0]];
+    if (in_array($k, ['s3', 'url', 'path'], true)) return ["$k:$r"];
+    return [];
+}
+// O servidor tem a referência em cache? (s3/url/path: a fonte em cache é igual ou um prefixo da referência)
+function ai_sched_cached(array $ref, array $cached): bool {
+    foreach (ai_sched_ref_keys($ref) as $key) {
+        if (isset($cached[$key])) return true;
+        if (preg_match('#^(s3|url|path):#', $key))
+            foreach ($cached as $c => $_) if (strncmp($key, $c, strlen($c)) === 0 && in_array($key[strlen($c)] ?? '/', ['/', ''], true) && strpos($c, ':') !== false) return true;
+    }
+    return false;
+}
+// Escolha de GPUs num servidor: livres (não reservadas) com VRAM livre real ≥ pedida (memória total menos a usada
+// por processos alheios); interactivas: as menos ocupadas; lote/treino: as mais pequenas que chegam (guarda as
+// grandes para tarefas grandes). null = não cabe.
+function ai_sched_pick_gpus(array $view, int $want, int $vram, string $cat): ?array {
+    $c = [];
+    foreach ((array)($view['cap']['free_gpus'] ?? []) as $i) {
+        $g = $view['gpus'][$i] ?? null;
+        if (!$g) continue;
+        $free = (float)($g['mem_total'] ?? 0) - (float)($g['mem_used'] ?? 0);
+        if ($vram && ((float)($g['mem_total'] ?? 0) < $vram || $free < $vram)) continue;
+        $c[] = ['i' => (int)$i, 'total' => (float)($g['mem_total'] ?? 0), 'util' => (float)($g['util'] ?? 0)];
+    }
+    usort($c, $cat === 'interactive' ? fn($a, $b) => [$a['util'], $a['total'], $a['i']] <=> [$b['util'], $b['total'], $b['i']]
+                                     : fn($a, $b) => [$a['total'], $a['util'], $a['i']] <=> [$b['total'], $b['util'], $b['i']]);
+    if (count($c) < $want) return null;
+    return array_slice($c, 0, $want);
+}
+// Um servidor pode correr a tarefa? Devolve [motivo|null, gpus escolhidas, pontuação, porquê[]]
+function ai_sched_fit(array $job, array $view, array $cfg, int $now): array {
+    if (($why = ai_job_match($job, $view)) !== null) return [$why, [], 0.0, []];
+    if (in_array((int)$view['id'], (array)($job['avoid'] ?? []), true)) return ['recusada há pouco por este servidor', [], 0.0, []];
+    $cat = $job['category'] ?? 'batch';
+    if ($now - (int)($view['seen_ts'] ?? 0) > $cfg['stale_s']) return ['sem heartbeat recente', [], 0.0, []];
+    $lim = (int)($cfg['per_server'][$cat] ?? 0);
+    if ($lim && (int)($view['cat_running'][$cat] ?? 0) >= $lim) return ["limite de $lim tarefa(s) $cat por servidor", [], 0.0, []];
+    $req = ai_plugin_need($job['req'] ?? [], $view['pinfo'][$job['type']] ?? null);
+    $want = (int)($req['gpus'] ?? 0);
+    $pick = [];
+    $why = [];
+    $score = 0.0;
+    if ($want) {
+        $pick = ai_sched_pick_gpus($view, $want, (int)($req['vram_mb'] ?? 0), $cat);
+        if ($pick === null) return [($req['vram_mb'] ?? 0) ? "sem $want GPU(s) com {$req['vram_mb']} MiB livres (a VRAM não se soma entre GPUs nem entre servidores)" : "sem $want GPU(s) livres", [], 0.0, []];
+        $left = count($view['cap']['free_gpus'] ?? []) - $want;
+        if ($cat !== 'interactive' && $cfg['reserve_gpus'] && count($view['gpus'] ?? []) > $cfg['reserve_gpus'] && $left < $cfg['reserve_gpus'])
+            return ["{$cfg['reserve_gpus']} GPU(s) guardadas para tarefas interactivas", [], 0.0, []];
+        $waste = array_sum(array_column($pick, 'total')) - $want * (float)($req['vram_mb'] ?? 0);
+        if ($cat !== 'interactive') $score -= $waste / 4096;   // encaixe: menos VRAM desperdiçada
+        $score -= array_sum(array_column($pick, 'util')) / max(1, $want) / 10;
+        $why[] = 'GPU ' . implode(',', array_column($pick, 'i')) . ' (' . implode(' + ', array_map(fn($g) => round($g['total'] / 1024) . ' GB', $pick)) . ')';
+    }
+    $aff = 0;
+    foreach ((array)($job['inputs'] ?? []) as $ref) if (is_array($ref) && ai_sched_cached($ref, $view['cached'] ?? [])) { $aff++; $why[] = 'em cache: ' . $ref['kind'] . ':' . $ref['ref']; }
+    if (in_array((int)$view['id'], (array)($job['affinity_servers'] ?? []), true)) { $aff += 2; $why[] = 'checkpoint da execução anterior aqui'; }
+    foreach ((array)($req['models'] ?? []) as $mv) $why[] = "modelo $mv instalado";
+    $score += 30 * min(3, $aff);
+    $load = (float)($view['cpu_pct'] ?? 0);
+    $score -= $load / 10;
+    if ($load) $why[] = 'CPU ' . round($load) . '%';
+    $busy = (int)($view['cap']['running'] ?? 0);
+    if ($cat === 'interactive') { $score -= ($now - (int)($view['seen_ts'] ?? $now)) / 5 + 3 * $busy; }   // latência: ouvido há pouco e livre
+    elseif ($cat === 'training') { $score -= 5 * (int)($view['cat_running']['training'] ?? 0) + 2 * $busy; }  // espalha os treinos
+    else { $score -= $busy; }
+    if (!empty($job['planned_server_id']) && (int)$job['planned_server_id'] === (int)$view['id']) {
+        if ($now - (int)($job['planned_ts'] ?? $now) > ($cfg['handoff'][$cat] ?? 60)) { $score -= 50; $why[] = 'não a recebeu a tempo'; }
+        else $score += 2;   // estabilidade do plano
+    }
+    return [null, $pick, round($score, 2), $why];
+}
+// Desconta a reserva de uma tarefa da visão do servidor
+function ai_sched_reserve(array &$v, array $job, array $pick): void {
+    $req = ai_plugin_need($job['req'] ?? [], $v['pinfo'][$job['type']] ?? null);
+    $cat = $job['category'] ?? 'batch';
+    $v['cap']['running'] = (int)($v['cap']['running'] ?? 0) + 1;
+    $v['cat_running'][$cat] = (int)($v['cat_running'][$cat] ?? 0) + 1;
+    if (isset($v['cap']['cpus_free'])) $v['cap']['cpus_free'] -= (float)($req['cpus'] ?? 0);
+    if (isset($v['cap']['mem_free_mb'])) $v['cap']['mem_free_mb'] -= (float)($req['mem_mb'] ?? 0);
+    if (isset($v['disk_free_mb'])) $v['disk_free_mb'] -= (float)($req['disk_mb'] ?? 0);
+    if ($pick) $v['cap']['free_gpus'] = array_values(array_diff((array)$v['cap']['free_gpus'], array_column($pick, 'i')));
+    $v['cap']['accepting'] = (int)$v['cap']['running'] < (int)($v['cap']['max'] ?? 0);
+}
+// Plano: $jobs = em fila (com category, priority, queued_ts, req, inputs, pin, planned_server_id/ts, created_by…),
+// $views = servidores (ai_job_match + seen_ts, cpu_pct, disk_free_mb, models, cached, cat_running, running_jobs),
+// $counts = em execução por categoria (global) e por utilizador/categoria. Devolve:
+//   place[job_id] = [server_id, gpus, score, why[]]; wait[job_id] = motivo; preempt = [[job_id interactiva, uuid do lote]]
+function ai_sched_plan(array $jobs, array $views, array $cfg, int $now, array $counts): array {
+    usort($jobs, fn($a, $b) => ai_sched_rank($b, $now, $cfg) <=> ai_sched_rank($a, $now, $cfg));
+    $views = array_column($views, null, 'id');
+    $place = $wait = $preempt = [];
+    $preempted = [];
+    $g = $counts['global'] ?? [];
+    $u = $counts['user'] ?? [];
+    foreach ($jobs as $j) {
+        $cat = $j['category'] ?? 'batch';
+        $uid = (int)($j['created_by'] ?? 0);
+        if (($l = (int)$cfg['limits'][$cat]) && (int)($g[$cat] ?? 0) >= $l) { $wait[$j['id']] = "limite global: $l tarefa(s) $cat em execução"; continue; }
+        if (($l = (int)$cfg['per_user'][$cat]) && (int)($u[$uid][$cat] ?? 0) >= $l) { $wait[$j['id']] = "limite por utilizador: $l tarefa(s) $cat em execução"; continue; }
+        $best = null;
+        $why0 = [];
+        foreach ($views as $sid => $v) {
+            [$no, $pick, $score, $why] = ai_sched_fit($j, $v, $cfg, $now);
+            if ($no !== null) { $why0[$no] = ($why0[$no] ?? 0) + 1; continue; }
+            if ($best === null || $score > $best[2]) $best = [$sid, $pick, $score, $why];
+        }
+        if ($best) {
+            ai_sched_reserve($views[$best[0]], $j, $best[1]);
+            $g[$cat] = (int)($g[$cat] ?? 0) + 1;
+            $u[$uid][$cat] = (int)($u[$uid][$cat] ?? 0) + 1;
+            $place[$j['id']] = [$best[0], array_column($best[1], 'i'), $best[2], $best[3]];
+            continue;
+        }
+        arsort($why0);
+        $wait[$j['id']] = $views ? (array_key_first($why0) ?? 'nenhum servidor compatível') . (count($why0) > 1 ? ' (+' . (count($why0) - 1) . ' outro(s) motivo(s))' : '') : 'nenhum servidor disponível';
+        // interactiva à espera há tempo demais: suspende UM lote interrompível se isso lhe der lugar (treinos nunca)
+        if ($cat !== 'interactive' || $now - (int)($j['queued_ts'] ?? $now) < $cfg['preempt_after']) continue;
+        foreach ($views as $sid => $v) {
+            foreach ((array)($v['running_jobs'] ?? []) as $rj) {
+                if (($rj['category'] ?? '') !== 'batch' || empty($rj['preemptible']) || isset($preempted[$rj['uuid']]) || (int)($rj['preemptions'] ?? 0) >= 3) continue;
+                $v2 = $v;   // o que fica livre se o lote parar
+                $rq = ai_plugin_need($rj['req'] ?? [], $v['pinfo'][$rj['type'] ?? ''] ?? null);
+                $v2['cap']['running'] = max(0, (int)$v2['cap']['running'] - 1);
+                $v2['cap']['accepting'] = true;
+                $v2['cat_running']['batch'] = max(0, (int)($v2['cat_running']['batch'] ?? 0) - 1);
+                if (isset($v2['cap']['cpus_free'])) $v2['cap']['cpus_free'] += (float)($rq['cpus'] ?? 0);
+                if (isset($v2['cap']['mem_free_mb'])) $v2['cap']['mem_free_mb'] += (float)($rq['mem_mb'] ?? 0);
+                foreach ((array)($rj['gpus'] ?? []) as $gi) {
+                    $v2['cap']['free_gpus'][] = (int)$gi;
+                    if (isset($v2['gpus'][$gi]['mem_used'])) $v2['gpus'][$gi]['mem_used'] = max(0, $v2['gpus'][$gi]['mem_used'] - (float)($rq['vram_mb'] ?? $v2['gpus'][$gi]['mem_used']));
+                }
+                if (ai_sched_fit($j, $v2, $cfg, $now)[0] === null) {
+                    $preempt[] = [$j['id'], $rj['uuid'], $sid];
+                    $preempted[$rj['uuid']] = true;
+                    $wait[$j['id']] .= ' — a suspender um lote interrompível em ' . ($v['name'] ?? "#$sid");
+                    break 2;
+                }
+            }
+        }
+    }
+    return ['place' => $place, 'wait' => $wait, 'preempt' => $preempt, 'views' => $views];
 }
 // Reconciliação de um relatório do agente com o que o PK sabe (tarefa por UUID, execução por run_id).
 // Devolve: set (colunas da tarefa a alterar; 'run_id' => null limpa), lease (renovar), run (estado da execução),
@@ -1412,6 +1672,11 @@ function ai_job_decide(?array $job, ?array $run, array $rep, int $sid): array {
     if ($st === 'completed') {
         $D['set'] = ['status' => 'completed', 'error' => null];
         $D['event'] = ['jobdone', 'concluída'];
+    } elseif (!$cancel && !empty($job['preempt_requested']) && $st !== 'rejected') {
+        // suspensa pelo escalonador para dar lugar a uma tarefa interactiva: volta à fila e retoma do checkpoint
+        $D['set'] = $requeue + ['recover_of' => $rid, 'preempt_requested' => 0, 'preemptions' => (int)($job['preemptions'] ?? 0) + 1,
+                                'error' => 'suspensa para uma tarefa interactiva (retoma do checkpoint)'];
+        $D['event'] = ['jobpreempt', 'suspensa para uma tarefa interactiva — volta à fila'];
     } elseif ($st === 'cancelled' || ($cancel && $st !== 'rejected')) {
         $D['set'] = ['status' => 'cancelled', 'error' => $err ?: 'cancelada'];
         $D['event'] = ['jobcancel', 'cancelada'];
@@ -1701,6 +1966,8 @@ if (str_starts_with($action, 'agent_')) {
     if (in_array('jobs', $feat, true) && empty($in['status_only'])) {
         ai_jobs_expire($pdo);
         $res += ai_jobs_poll($pdo, $s, $in, $runtime ? (json_decode($runtime, true) ?: []) : ($s['runtime_json'] ? (json_decode($s['runtime_json'], true) ?: []) : []));
+        if (!empty($res['sched_fast'])) $res['interval'] = min($res['interval'], 5);   // baixa latência das tarefas interactivas (agente 2.5+: mínimo 5 s)
+        unset($res['sched_fast']);
     }
     ai_pk_tick();
     ai_json($res);
@@ -1890,7 +2157,8 @@ function ai_job_offer(array $j): array {
             'params' => ai_job_json($j['params_json'], true), 'priority' => (int)$j['priority'],
             'requirements' => ai_job_json($j['req_json'], true), 'timeout' => (int)$j['timeout_s'],
             'inputs' => ai_job_json($j['inputs_json']), 'outputs' => ai_job_json($j['outputs_json']),
-            'recover_of' => $j['recover_of'], 'attempt' => (int)$j['attempts'], 'lease' => AI_JOB_LEASE];
+            'recover_of' => $j['recover_of'], 'attempt' => (int)$j['attempts'], 'lease' => AI_JOB_LEASE,
+            'category' => $j['category'] ?? 'batch', 'gpus' => json_decode((string)($j['planned_gpus'] ?? ''), true) ?: []];   // GPUs escolhidas pelo escalonador
 }
 function ai_job_label(array $j): string { return $j['name'] . ' [' . substr($j['uuid'], 0, 8) . ']'; }
 // Leases expirados (corre em cada heartbeat e em cada "list"; consultas pelo índice de estado)
@@ -1944,6 +2212,9 @@ function ai_job_apply(PDO $pdo, int $sid, ?array $job, ?array $run, array $r, ar
     if (is_string($r['log'] ?? null)) { $cols[] = 'log=?'; $vals[] = mb_substr($r['log'], -60000); }
     if ($fin && is_array($r['result'] ?? null) && ($res = ai_clean_json(ai_norm_tree($r['result']), 200000)) !== null) { $cols[] = 'result_json=?'; $vals[] = $res; }
     if (isset($r['exit_code']) && is_numeric($r['exit_code'])) { $cols[] = 'exit_code=?'; $vals[] = (int)$r['exit_code']; }
+    if (is_array($r['gpus'] ?? null) && !$fin && ($g = array_values(array_unique(array_map('intval', array_filter(array_slice($r['gpus'], 0, 16), fn($x) => is_numeric($x) && $x >= 0 && $x < 64)))))) {
+        $cols[] = 'planned_gpus=?'; $vals[] = json_encode($g);   // as GPUs que o agente usou de facto
+    }
     $cols[] = 'last_report=NOW()';
     $new = $d['set']['status'] ?? $job['status'];
     if ($d['lease']) $cols[] = 'lease_expires=NOW() + INTERVAL ' . AI_JOB_LEASE . ' SECOND, started_at=COALESCE(started_at, NOW())';
@@ -1986,9 +2257,6 @@ function ai_jobs_poll(PDO $pdo, array $s, array $in, array $rt): array {
         ai_job_apply($pdo, $sid, $j, $gRun->fetch() ?: null, ['run_id' => $j['run_id'], 'uuid' => $j['uuid'], 'status' => 'interrupted',
                      'error' => 'o agente já não conhece esta execução'], $out, $stats);
     }
-    $c = $pdo->prepare("SELECT uuid, run_id FROM aiimg_jobs WHERE server_id=? AND cancel_requested=1 AND status IN ('assigned','running') AND run_id IS NOT NULL");
-    $c->execute([$sid]);
-    foreach ($c->fetchAll() as $j) $out['job_cancel'][] = ['uuid' => $j['uuid'], 'run_id' => $j['run_id'], 'reason' => 'cancelada no PK'];
     if (is_array($in['djobs_reconnect'] ?? null) && ($reps || $stats)) {
         $t = [];
         foreach (['reconciled' => 'reencontradas', 'readopted' => 'retomadas', 'aborted' => 'paradas', 'interrupted' => 'perdidas'] as $k => $l)
@@ -1996,57 +2264,106 @@ function ai_jobs_poll(PDO $pdo, array $s, array $in, array $rt): array {
         ai_history($pdo, $sid, 'jobreconcile', null, null, 'ligação restabelecida após ' . (int)ai_n($in['djobs_reconnect']['offline_secs'] ?? 0, 0) . ' s: '
                    . count($reps) . ' execução(ões) reportada(s)' . ($t ? ' — ' . implode(', ', $t) : ''));
     }
-    // atribuições novas (por prioridade; uma tarefa que este servidor não pode receber não bloqueia as outras)
+    // ── escalonador: visão deste servidor → plano global (todas as tarefas em fila × todos os servidores) → este
+    //    servidor recebe só as tarefas planeadas para ele; as outras ficam reservadas para o servidor escolhido
     $cap = is_array($in['djobs_cap'] ?? null) ? $in['djobs_cap'] : null;
-    if ($cap && !(int)$s['maintenance'] && !empty($cap['accepting'])) {
-        $m = ai_norm_metrics($in['metrics'] ?? null) ?? [];
-        $free = array_values(array_unique(array_map('intval', array_filter(array_slice(is_array($cap['free_gpus'] ?? null) ? $cap['free_gpus'] : [], 0, 64), 'is_numeric'))));
-        $srv = ['id' => $sid, 'owner_id' => (int)$s['owner_id'], 'maintenance' => false, 'plugins' => array_column($rt['plugins'] ?? [], 'id'),
-                'pinfo' => array_column($rt['plugins'] ?? [], null, 'id'),
-                'gpus' => $m['gpus'] ?? [], 'mem_kb' => $m['mem']['total'] ?? 0, 'cores' => $m['cores'] ?? 0,
-                'tags' => $s['tags'] ? (json_decode($s['tags'], true) ?: []) : [],
-                'cap' => ['max' => (int)ai_n($cap['max'] ?? 0, 0, 64), 'running' => (int)ai_n($cap['running'] ?? 0, 0, 1000) + $pending, 'accepting' => true, 'free_gpus' => $free]
-                        + (isset($cap['cpus_free']) ? ['cpus_free' => (float)ai_n($cap['cpus_free'], 0, 4096)] : [])
-                        + (isset($cap['mem_free_mb']) ? ['mem_free_mb' => (float)ai_n($cap['mem_free_mb'], 0)] : [])];
-        $rej = $pdo->prepare("SELECT DISTINCT job_id FROM aiimg_job_runs WHERE server_id=? AND status='rejected' AND ended_at > NOW() - INTERVAL 120 SECOND");
-        $rej->execute([$sid]);
-        $rej = array_flip(array_map('intval', $rej->fetchAll(PDO::FETCH_COLUMN)));
-        $qq = $pdo->prepare("SELECT * FROM aiimg_jobs WHERE status='queued' AND run_id IS NULL AND cancel_requested=0 AND (pin_server_id IS NULL OR pin_server_id=?)
-                             ORDER BY priority DESC, id LIMIT 200");
-        $qq->execute([$sid]);
-        $upd = $pdo->prepare("UPDATE aiimg_jobs SET status='assigned', server_id=?, run_id=?, attempts=attempts+1, assigned_at=NOW(), last_report=NULL,
-                              lease_expires=NOW() + INTERVAL " . AI_JOB_ASSIGN_LEASE . " SECOND, progress_json=NULL, error=NULL WHERE id=? AND status='queued' AND run_id IS NULL");
-        $ins = $pdo->prepare("INSERT INTO aiimg_job_runs (run_id, job_id, server_id, attempt, status, recover_of, assigned_at) VALUES (?,?,?,?,'assigned',?,NOW())");
-        $n = 0;
-        foreach ($qq->fetchAll() as $j) {
-            if ($srv['cap']['running'] >= $srv['cap']['max'] || $n >= 5) break;
-            if (isset($rej[(int)$j['id']])) continue;
-            $req = ai_job_json($j['req_json']);
-            if (ai_job_match(['type' => $j['type'], 'req' => $req, 'server_id' => $j['pin_server_id'], 'created_by' => $j['created_by'],
-                              'creator_admin' => (int)$j['creator_admin']], $srv) !== null) continue;
-            $runId = bin2hex(random_bytes(16));
-            $upd->execute([$sid, $runId, $j['id']]);
-            if (!$upd->rowCount()) continue;   // outro servidor ficou com ela no mesmo instante
-            $ins->execute([$runId, $j['id'], $sid, (int)$j['attempts'] + 1, $j['recover_of']]);
-            $j = array_merge($j, ['run_id' => $runId, 'attempts' => (int)$j['attempts'] + 1, 'status' => 'assigned']);
-            $out['job_offers'][] = ai_job_offer($j);
-            $srv['cap']['running']++;
-            $n++;
-            $req = ai_plugin_need($req, $srv['pinfo'][$j['type']] ?? null);   // a reserva desta tarefa já não está livre nesta ronda
-            if (isset($srv['cap']['cpus_free'])) $srv['cap']['cpus_free'] -= (float)($req['cpus'] ?? 0);
-            if (isset($srv['cap']['mem_free_mb'])) $srv['cap']['mem_free_mb'] -= (float)($req['mem_mb'] ?? 0);
-            if ($want = (int)($req['gpus'] ?? 0)) {   // as GPUs escolhidas pelo agente deixam de contar como livres nesta ronda
-                $vram = (int)($req['vram_mb'] ?? 0);
-                $use = array_slice(array_values(array_filter($srv['cap']['free_gpus'], fn($i) => isset($srv['gpus'][$i]) && (!$vram || (float)($srv['gpus'][$i]['mem_total'] ?? 0) >= $vram))), 0, $want);
-                $srv['cap']['free_gpus'] = array_values(array_diff($srv['cap']['free_gpus'], $use));
-            }
+    $now = time();
+    $view = $cap ? ai_sched_server_view($s, $rt, ai_norm_metrics($in['metrics'] ?? null) ?? [], $cap, $pending, $now) : null;
+    if ($view && (int)$s['maintenance']) $view['maintenance'] = true;
+    $stored = $view;
+    $queued = $pdo->query("SELECT id, uuid, type, category, priority, preemptible, req_json, inputs_json, pin_server_id, created_by, creator_admin, recover_of,
+                           planned_server_id, planned_gpus, sched_note, UNIX_TIMESTAMP(created_at) AS created_ts, UNIX_TIMESTAMP(planned_at) AS planned_ts
+                           FROM aiimg_jobs WHERE status='queued' AND run_id IS NULL AND cancel_requested=0 ORDER BY priority DESC, id LIMIT 300")->fetchAll();
+    if ($queued) {
+        $cfg = ai_sched_config(ai_setting($pdo, 'sched_config'));
+        $views = [];
+        foreach ($pdo->query("SELECT id, name, owner_id, maintenance, tags, sched_json, UNIX_TIMESTAMP(last_seen) AS seen FROM aiimg_servers
+                              WHERE token_hash IS NOT NULL AND sched_json IS NOT NULL AND id<>" . $sid)->fetchAll() as $r) {
+            $v = json_decode($r['sched_json'], true);
+            if (!is_array($v)) continue;
+            $views[(int)$r['id']] = array_merge($v, ['id' => (int)$r['id'], 'name' => $r['name'], 'owner_id' => (int)$r['owner_id'], 'maintenance' => (bool)(int)$r['maintenance'],
+                                    'tags' => $r['tags'] ? (json_decode($r['tags'], true) ?: []) : [], 'seen_ts' => (int)$r['seen']]);
         }
+        if ($view) $views[$sid] = $view;
+        $counts = ['global' => [], 'user' => []];
+        foreach ($pdo->query("SELECT category, created_by, server_id, COUNT(*) AS n FROM aiimg_jobs WHERE status IN ('assigned','running') GROUP BY category, created_by, server_id")->fetchAll() as $r) {
+            $counts['global'][$r['category']] = ($counts['global'][$r['category']] ?? 0) + (int)$r['n'];
+            $counts['user'][(int)$r['created_by']][$r['category']] = ($counts['user'][(int)$r['created_by']][$r['category']] ?? 0) + (int)$r['n'];
+            if (isset($views[(int)$r['server_id']])) $views[(int)$r['server_id']]['cat_running'][$r['category']] = ($views[(int)$r['server_id']]['cat_running'][$r['category']] ?? 0) + (int)$r['n'];
+        }
+        foreach ($pdo->query("SELECT uuid, type, category, preemptible, preemptions, req_json, planned_gpus, server_id FROM aiimg_jobs
+                              WHERE status='running' AND category='batch' AND preemptible=1 AND preempt_requested=0 AND cancel_requested=0")->fetchAll() as $r)
+            if (isset($views[(int)$r['server_id']])) $views[(int)$r['server_id']]['running_jobs'][] = ['uuid' => $r['uuid'], 'type' => $r['type'], 'category' => 'batch',
+                'preemptible' => true, 'preemptions' => (int)$r['preemptions'], 'req' => ai_job_json($r['req_json']), 'gpus' => json_decode((string)$r['planned_gpus'], true) ?: []];
+        $avoid = [];
+        foreach ($pdo->query("SELECT DISTINCT job_id, server_id FROM aiimg_job_runs WHERE status='rejected' AND ended_at > NOW() - INTERVAL 120 SECOND")->fetchAll() as $r)
+            $avoid[(int)$r['job_id']][] = (int)$r['server_id'];
+        $prevSrv = [];
+        $ofs = array_values(array_filter(array_column($queued, 'recover_of')));
+        if ($ofs) {
+            $st = $pdo->prepare("SELECT run_id, server_id FROM aiimg_job_runs WHERE run_id IN (" . implode(',', array_fill(0, count($ofs), '?')) . ")");
+            $st->execute($ofs);
+            $prevSrv = array_map('intval', $st->fetchAll(PDO::FETCH_KEY_PAIR));
+        }
+        $jobs = [];
+        foreach ($queued as $q) $jobs[] = ['id' => (int)$q['id'], 'uuid' => $q['uuid'], 'type' => $q['type'], 'category' => $q['category'], 'priority' => (int)$q['priority'],
+            'req' => ai_job_json($q['req_json']), 'inputs' => ai_job_json($q['inputs_json']), 'server_id' => $q['pin_server_id'], 'created_by' => (int)$q['created_by'],
+            'creator_admin' => (int)$q['creator_admin'], 'queued_ts' => (int)$q['created_ts'], 'avoid' => $avoid[(int)$q['id']] ?? [],
+            'affinity_servers' => isset($prevSrv[$q['recover_of']]) ? [$prevSrv[$q['recover_of']]] : [],
+            'planned_server_id' => $q['planned_server_id'] ? (int)$q['planned_server_id'] : null, 'planned_ts' => (int)$q['planned_ts']];
+        $plan = ai_sched_plan($jobs, array_values($views), $cfg, $now, $counts);
+        $byId = array_column($queued, null, 'id');
+        $upd = $pdo->prepare("UPDATE aiimg_jobs SET status='assigned', server_id=?, run_id=?, attempts=attempts+1, assigned_at=NOW(), last_report=NULL, planned_server_id=NULL,
+                              planned_at=NULL, planned_gpus=?, sched_note=?, lease_expires=NOW() + INTERVAL " . AI_JOB_ASSIGN_LEASE . " SECOND, progress_json=NULL, error=NULL
+                              WHERE id=? AND status='queued' AND run_id IS NULL");
+        $ins = $pdo->prepare("INSERT INTO aiimg_job_runs (run_id, job_id, server_id, attempt, status, recover_of, assigned_at) VALUES (?,?,?,?,'assigned',?,NOW())");
+        // planned_at antes de planned_server_id: o MySQL aplica o SET da esquerda para a direita
+        $note = $pdo->prepare("UPDATE aiimg_jobs SET planned_at=IF(planned_server_id <=> ?, COALESCE(planned_at, NOW()), IF(? IS NULL, NULL, NOW())), planned_server_id=?, planned_gpus=?,
+                               sched_note=? WHERE id=? AND status='queued' AND run_id IS NULL");
+        $n = 0;
+        foreach ($plan['place'] as $jid => [$psid, $gp, $score, $why]) {
+            $txt = ai_str((($psid === $sid || !isset($views[$psid])) ? '' : 'reservada para ' . ($views[$psid]['name'] ?? "#$psid") . ': ') . ($why ? implode('; ', $why) : 'compatível') . " (pontuação $score)", 255);
+            $q = $byId[$jid];
+            if ($psid === $sid && $n < 5 && $view && $view['cap']['accepting'] && !$view['maintenance']) {
+                $runId = bin2hex(random_bytes(16));
+                $upd->execute([$sid, $runId, $gp ? json_encode($gp) : null, ai_str('atribuída: ' . ($why ? implode('; ', $why) : 'compatível'), 255), $jid]);
+                if (!$upd->rowCount()) continue;   // outro servidor ficou com ela no mesmo instante
+                $full = $pdo->prepare("SELECT * FROM aiimg_jobs WHERE id=?");
+                $full->execute([$jid]);
+                $j = $full->fetch();
+                $ins->execute([$runId, $jid, $sid, (int)$j['attempts'], $j['recover_of']]);
+                $out['job_offers'][] = ai_job_offer($j);
+                ai_sched_reserve($stored, ['type' => $q['type'], 'category' => $q['category'], 'req' => ai_job_json($q['req_json'])], array_map(fn($i) => ['i' => $i], $gp));
+                $n++;
+                continue;
+            }
+            $gj = $gp ? json_encode($gp) : null;
+            if ((int)$q['planned_server_id'] !== $psid || $q['sched_note'] !== $txt || $q['planned_gpus'] !== $gj) $note->execute([$psid, $psid, $psid, $gj, $txt, $jid]);
+        }
+        foreach ($plan['wait'] as $jid => $why) {
+            $txt = ai_str('à espera: ' . $why, 255);
+            if ($byId[$jid]['sched_note'] !== $txt || $byId[$jid]['planned_server_id'] !== null) $note->execute([null, null, null, null, $txt, $jid]);
+        }
+        foreach ($plan['preempt'] as [$jid, $buuid, $bsid]) {
+            $pp = $pdo->prepare("UPDATE aiimg_jobs SET preempt_requested=1 WHERE uuid=? AND status='running' AND category='batch' AND preemptible=1 AND cancel_requested=0 AND preempt_requested=0");
+            $pp->execute([$buuid]);
+            if ($pp->rowCount()) ai_history($pdo, (int)$bsid, 'jobpreempt', null, null, ai_str('lote ' . substr($buuid, 0, 8) . ' a suspender para a tarefa interactiva #' . $jid, 255));
+        }
+        foreach ($plan['place'] + $plan['wait'] as $jid => $_) if (($byId[$jid]['category'] ?? '') === 'interactive') $out['sched_fast'] = true;
     }
+    if ((int)ai_setting($pdo, 'sched_interactive_at', '0') > $now - 600) $out['sched_fast'] = true;   // interactivas recentes: heartbeats mais curtos
+    $pdo->prepare("UPDATE aiimg_servers SET sched_json=? WHERE id=?")->execute([$stored ? json_encode(array_diff_key($stored, array_flip(['cat_running', 'running_jobs'])), JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES) : null, $sid]);
+    // paragens pedidas (cancelamento no PK ou suspensão de um lote pelo escalonador)
+    $c = $pdo->prepare("SELECT uuid, run_id, cancel_requested FROM aiimg_jobs WHERE server_id=? AND (cancel_requested=1 OR preempt_requested=1) AND status IN ('assigned','running') AND run_id IS NOT NULL");
+    $c->execute([$sid]);
+    foreach ($c->fetchAll() as $j) $out['job_cancel'][] = ['uuid' => $j['uuid'], 'run_id' => $j['run_id'],
+                                                           'reason' => (int)$j['cancel_requested'] ? 'cancelada no PK' : 'suspensa pelo escalonador (tarefa interactiva)'];
     return array_filter($out);
 }
 const AI_JOB_COLS = 'id, uuid, type, name, params_json, priority, req_json, pin_server_id, server_id, status, run_id, last_run, recover_of, cancel_requested,
                      timeout_s, inputs_json, outputs_json, max_attempts, auto_recover, attempts, failures, progress_json, error, exit_code, created_by,
-                     created_at, assigned_at, started_at, ended_at, lease_expires, last_report';
+                     created_at, assigned_at, started_at, ended_at, lease_expires, last_report,
+                     category, preemptible, preempt_requested, preemptions, planned_server_id, planned_gpus, planned_at, sched_note';
 function ai_job_public(array $j, array $names, int $uid, bool $isAdmin, array $owners): array {
     return ['id' => (int)$j['id'], 'uuid' => $j['uuid'], 'type' => $j['type'], 'name' => $j['name'], 'params' => ai_job_json($j['params_json'], true),
             'priority' => (int)$j['priority'], 'requirements' => ai_job_json($j['req_json'], true),
@@ -2060,6 +2377,9 @@ function ai_job_public(array $j, array $names, int $uid, bool $isAdmin, array $o
             'created_by' => $names[(int)$j['created_by']] ?? ('user' . $j['created_by']), 'created_at' => $j['created_at'],
             'assigned_at' => $j['assigned_at'], 'started_at' => $j['started_at'], 'ended_at' => $j['ended_at'],
             'lease_expires' => $j['lease_expires'], 'last_report' => $j['last_report'],
+            'category' => $j['category'] ?? 'batch', 'preemptible' => (bool)(int)($j['preemptible'] ?? 0), 'preempt_requested' => (bool)(int)($j['preempt_requested'] ?? 0),
+            'preemptions' => (int)($j['preemptions'] ?? 0), 'planned_server_id' => !empty($j['planned_server_id']) ? (int)$j['planned_server_id'] : null,
+            'gpus' => json_decode((string)($j['planned_gpus'] ?? ''), true) ?: [], 'sched_note' => $j['sched_note'] ?? null,
             'can_manage' => $isAdmin || (int)$j['created_by'] === $uid || ($j['server_id'] && ($owners[(int)$j['server_id']] ?? -1) === $uid)];
 }
 function ai_job_row(PDO $pdo, string $uuid, int $uid, bool $isAdmin): array {
@@ -2112,7 +2432,7 @@ switch ($action) {
                  'packages' => ai_packages_public($pdo, $names), 'disk_packages' => ai_disk_packages($pdo),
                  'recipes' => ai_recipes_public($pdo, $names), 'disk_recipes' => ai_disk_recipes($pdo), 'install_state' => (object)ai_install_state($pdo),
                  'installs' => array_map(fn($i) => ai_install_public($i, $names), $pdo->query("SELECT " . AI_INSTALL_COLS . " FROM aiimg_installs ORDER BY id DESC LIMIT 150")->fetchAll()),
-                 'jobs' => $jobs, 'job_lease' => AI_JOB_LEASE,
+                 'jobs' => $jobs, 'job_lease' => AI_JOB_LEASE, 'sched' => ai_sched_config(ai_setting($pdo, 'sched_config')),
                  'pk_cpu' => ai_pk_stats(), 'is_admin' => $isAdmin]);
     }
     case 'pk_cpu':
@@ -2339,6 +2659,18 @@ switch ($action) {
 
     // ── servidores ──
     // ── Job Manager distribuído ──
+    case 'sched_config': {   // configuração do escalonador (limites de concorrência, reservas para interactivas…)
+        if ($method === 'POST') {
+            ai_need_admin($isAdmin);
+            $c = ai_sched_config(ai_body()['config'] ?? []);
+            ai_set_setting($pdo, 'sched_config', json_encode($c));
+            ai_json(['ok' => true, 'config' => $c]);
+        }
+        $q = [];
+        foreach ($pdo->query("SELECT category, status, COUNT(*) AS n FROM aiimg_jobs WHERE status IN ('queued','assigned','running') GROUP BY category, status")->fetchAll() as $r)
+            $q[$r['category']][$r['status']] = (int)$r['n'];
+        ai_json(['config' => ai_sched_config(ai_setting($pdo, 'sched_config')), 'defaults' => AI_SCHED_DEFAULTS, 'categories' => AI_JOB_CATS, 'queues' => (object)$q]);
+    }
     case 'job_create': {   // idempotente: o cliente envia um UUID; repetir o pedido devolve a mesma tarefa
         if ($method !== 'POST') ai_err(405, 'POST');
         [$spec, $e] = ai_job_spec(ai_body());
@@ -2356,20 +2688,24 @@ switch ($action) {
         }
         $have = false;   // algum servidor tem o tipo instalado? (só aviso: um pacote pode ser instalado depois)
         $plugin = null;  // esquema dos parâmetros reportado pelo agente (o agente valida de novo antes de executar)
+        $pinfo = null;
         foreach ($pdo->query("SELECT runtime_json FROM aiimg_servers WHERE token_hash IS NOT NULL")->fetchAll(PDO::FETCH_COLUMN) as $rj) {
             $p = $rj ? (array_column((json_decode($rj, true) ?: [])['plugins'] ?? [], null, 'id')[$spec['type']] ?? null) : null;
-            if ($p) { $have = true; if (isset($p['params']) && !$plugin) $plugin = $p; }
+            if ($p) { $have = true; $pinfo = $pinfo ?? $p; if (isset($p['params']) && !$plugin) $plugin = $p; }
         }
+        $cat = ai_sched_category($spec['category'], $pinfo ?? null);   // sem categoria: plugin de treino → training; resto → batch
         if ($plugin) {
             [$clean, $e] = ai_param_check($plugin['params'], json_decode($spec['params'], true) ?: [], !empty($plugin['additional_params']));
             if ($e) ai_err(422, "Parâmetros de {$spec['type']}: $e");
             $spec['params'] = json_encode((object)$clean, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
         }
         $pdo->prepare("INSERT INTO aiimg_jobs (uuid, type, name, params_json, priority, req_json, pin_server_id, timeout_s, inputs_json, outputs_json,
-                       max_attempts, auto_recover, created_by, creator_admin) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
+                       max_attempts, auto_recover, created_by, creator_admin, category, preemptible) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
             ->execute([$uuid, $spec['type'], $spec['name'], $spec['params'], $spec['priority'], json_encode((object)$spec['req']), $spec['server_id'],
                        $spec['timeout'], json_encode($spec['inputs'], JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE),
-                       json_encode($spec['outputs'], JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE), $spec['max_attempts'], (int)$spec['auto_recover'], $uid, (int)$isAdmin]);
+                       json_encode($spec['outputs'], JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE), $spec['max_attempts'], (int)$spec['auto_recover'], $uid, (int)$isAdmin,
+                       $cat, (int)($spec['preemptible'] && $cat === 'batch')]);
+        if ($cat === 'interactive') ai_set_setting($pdo, 'sched_interactive_at', (string)time());   // heartbeats de 5 s durante 10 min
         ai_json(['ok' => true, 'uuid' => $uuid, 'id' => (int)$pdo->lastInsertId(),
                  'warning' => $have ? null : "Nenhum servidor emparelhado tem o plugin {$spec['type']}: a tarefa fica em fila até um ter."]);
     }
@@ -2408,7 +2744,7 @@ switch ($action) {
                 if ($pin) ai_server($pdo, $pin, $uid, $isAdmin);
             }
             $u = $pdo->prepare("UPDATE aiimg_jobs SET status='queued', run_id=NULL, last_run=NULL, recover_of=NULL, cancel_requested=0, failures=0, error=NULL,
-                                progress_json=NULL, exit_code=NULL, started_at=NULL, ended_at=NULL, lease_expires=NULL, server_id=NULL, pin_server_id=? WHERE id=? AND status=?");
+                                progress_json=NULL, exit_code=NULL, started_at=NULL, ended_at=NULL, lease_expires=NULL, server_id=NULL, pin_server_id=?, preempt_requested=0, planned_server_id=NULL, planned_at=NULL WHERE id=? AND status=?");
             $u->execute([$pin, $j['id'], $j['status']]);
             $label = 'repetida';
         } else {
@@ -2423,7 +2759,7 @@ switch ($action) {
             ai_server($pdo, $srvId, $uid, $isAdmin, false);
             $alive = $j['status'] === 'interrupted' ? $prevRun : null;   // se a execução antiga reaparecer, é retomada em vez de duplicada
             $u = $pdo->prepare("UPDATE aiimg_jobs SET status='queued', run_id=NULL, last_run=?, recover_of=?, cancel_requested=0, failures=0, error=NULL,
-                                exit_code=NULL, ended_at=NULL, lease_expires=NULL, pin_server_id=? WHERE id=? AND status=?");
+                                exit_code=NULL, ended_at=NULL, lease_expires=NULL, pin_server_id=?, preempt_requested=0, planned_server_id=NULL, planned_at=NULL WHERE id=? AND status=?");
             $u->execute([$alive, $prevRun, $srvId, $j['id'], $j['status']]);
             $label = 'em recuperação';
         }

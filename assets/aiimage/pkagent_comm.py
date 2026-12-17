@@ -167,7 +167,7 @@ class Agent:
                 if self.offline_since:
                     boot.log("Ligação ao PK restabelecida após %ss — tarefas reconciliadas." % int(time.time() - self.offline_since))
                     self.offline_since = None
-                interval = max(10, min(300, int(r.get("interval") or 30)))
+                interval = max(5, min(300, int(r.get("interval") or 30)))   # 5 s: o PK tem tarefas interactivas
                 self.after(b, r)
                 self.handle(r, busy)
                 pkagent_storage.housekeeping()

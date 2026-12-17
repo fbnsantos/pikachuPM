@@ -468,8 +468,10 @@ try:
     ok(res.get("images") == 5 and res.get("unreadable") == 1 and res.get("formats") == {"png": 1, "gif": 1, "jpeg": 1, "bmp": 1}
        and res.get("width", {}).get("max") == 640 and res.get("height", {}).get("min") == 16,
        "resultado do plugin: %s" % {k: res.get(k) for k in ("images", "formats", "width", "height")})
+    jfile = os.path.join(E.inst, "jobs", jid + ".json")
+    E.wait(lambda: json.load(open(jfile)).get("status") == "done", 10, "o monitor regista o fim (verifica o processo a cada 0,5 s)")
     try:
-        job = json.load(open(os.path.join(E.inst, "jobs", jid + ".json")))
+        job = json.load(open(jfile))
     except (OSError, ValueError):
         job = {}
     ok(job.get("status") == "done" and job.get("kind") == "infer" and (job.get("progress") or {}).get("pct") == 100
@@ -508,7 +510,7 @@ try:
     o2 = offer("djtest.slow", {"secs": 30}, requirements={"gpus": 1}, inputs=[{"kind": "s3", "ref": "dados/a"}])
     E.wait(lambda: djrep(o2["run_id"]).get("status") == "running" and (djrep(o2["run_id"]).get("progress") or {}).get("pct"), 30, "tarefa longa a correr com progresso")
     E.wait(lambda: (S["body"].get("busy") or {}).get("reserved", {}).get("gpus") == [0], 20, "GPU 0 reservada para a tarefa")
-    ok((S["dj_bodies"][-1].get("djobs_cap") or {}).get("accepting") is False, "capacidade esgotada (1/1): não aceita mais")
+    ok((S["dj_bodies"][-1].get("djobs_cap") or {}).get("free_gpus") == [], "GPU ocupada: sem GPUs livres (tarefas só de CPU continuam a ser aceites)")
     S["down"] = True
     t_down = time.time()
     lj = lambda: json.load(open(os.path.join(E.inst, "jobs", djrep(o2["run_id"])["local_id"] + ".json")))

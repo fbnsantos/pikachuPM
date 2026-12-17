@@ -212,7 +212,7 @@ def main():
     ok(dict(tasks.recover()).get(j8) is None, "recover() repetido não adopta duas vezes")
     r = final(j8, 30)
     ok(r["status"] == "done" and r["exit_code"] == 0 and r.get("adopted") and (r["progress"] or {}).get("pct") == 100,
-       "terminou com o monitor retomado (código 0, progresso 100 %): %s" % {k: r.get(k) for k in ("status", "exit_code", "adopted", "progress")})
+       "terminou com o monitor retomado (código 0, progresso 100 %%): %s" % {k: r.get(k) for k in ("status", "exit_code", "adopted", "progress")})
 
     # ── o monitor morre e o trabalho termina sem monitor → código recuperado do shim ──
     j9 = run("pkdemo.long_run", {"steps": 4, "step_secs": 0.5, "fail_at": 3})

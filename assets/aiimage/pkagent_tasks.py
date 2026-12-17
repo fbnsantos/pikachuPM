@@ -340,16 +340,10 @@ def launch(cmd, name=None, kind="other", cwd=None, env=None, meta=None, foregrou
     if mt.get("on") and not force:
         raise Maintenance("Servidor em modo de manutenção no PK%s. Usa --force para arrancar na mesma." % (": " + mt["note"] if mt.get("note") else ""))
     reserve = norm_reserve(reserve)
-    if admit_check:
-        why = admit(reserve)
-        if why:
-            raise Refused(why)
     env = dict(env or {})
     if reserve.get("gpus"):
         env.setdefault("CUDA_VISIBLE_DEVICES", ",".join(map(str, reserve["gpus"])))
     lim = dict(limits or {})
-    if "cpuset" not in lim and reserve.get("cpus"):
-        lim["cpuset"] = pick_cpus(reserve["cpus"])
     if "mem_mb" not in lim and reserve.get("mem_mb"):
         lim["mem_mb"] = reserve["mem_mb"]
     lim = {k: v for k, v in lim.items() if v not in (None, [], 0)}
@@ -361,7 +355,16 @@ def launch(cmd, name=None, kind="other", cwd=None, env=None, meta=None, foregrou
            "limits": lim, "runtime": runtime or {"type": "process"}, "split_output": bool(split_output),
            "clean_env": bool(clean_env)}
     job.update(meta or {})
-    save(job)
+    with _lock("admission"):   # admissão + registo atómicos (o agente e o worker podem lançar ao mesmo tempo)
+        if admit_check:
+            why = admit(reserve)
+            if why:
+                raise Refused(why)
+        if "cpuset" not in (limits or {}) and reserve.get("cpus"):
+            lim["cpuset"] = job["limits"]["cpuset"] = pick_cpus(reserve["cpus"])   # com as reservas actuais
+            if not lim["cpuset"]:
+                job["limits"].pop("cpuset", None)
+        save(job)
     if not foreground:
         if _detach():
             return jid

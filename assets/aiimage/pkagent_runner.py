@@ -80,6 +80,30 @@ class Context:
                     continue
         return None
 
+    def mark_cached(self, kind, ref):
+        """Regista que `kind:ref` (s3, url, path) está agora na cache local deste servidor — o escalonador do PK
+        prefere este servidor para tarefas com os mesmos dados. Melhor esforço: sem erro se a cache não for gravável."""
+        if kind not in ("s3", "url", "path") or not isinstance(ref, str) or not ref or len(ref) > 300:
+            return False
+        p = os.path.join(self.data_dir or "", "cache", "index.json")
+        try:
+            try:
+                with open(p) as f:
+                    idx = json.load(f)
+            except (OSError, ValueError):
+                idx = {}
+            keys = idx.get("keys") if isinstance(idx.get("keys"), dict) else {}
+            keys["%s:%s" % (kind, ref.strip("/"))] = int(time.time())
+            if len(keys) > 500:   # fica com as 500 mais recentes
+                keys = dict(sorted(keys.items(), key=lambda kv: kv[1])[-500:])
+            tmp = "%s.%d.tmp" % (p, os.getpid())
+            with open(tmp, "w") as f:
+                json.dump({"keys": keys}, f)
+            os.replace(tmp, p)
+            return True
+        except OSError:
+            return False
+
     def model_path(self, name, version=None):
         try:
             import pkagent_models   # fora do Docker (o agente está no sys.path)

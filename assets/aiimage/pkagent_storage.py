@@ -62,7 +62,43 @@ def report():
         disk = {"total": du.total, "free": du.free}
     except OSError:
         disk = None
-    return {"disk": disk, "areas": usage(), "scanned_at": int(_cache["at"])}
+    return {"disk": disk, "areas": usage(), "scanned_at": int(_cache["at"]), "cached": cached_keys()}
+
+
+CACHED_MAX_CHARS = 12000
+
+
+def cached_keys():
+    """O que este servidor já tem localmente, para a afinidade do escalonador do PK: dataset:<nome> (pastas em
+    datasets/), model:<nome>:<versão> (pkagent_models) e as fontes s3/url/path que os plugins registaram com
+    ctx.mark_cached() em cache/index.json (as mais recentes primeiro). Limitado a ~12 000 caracteres."""
+    out = []
+    try:
+        out += ["dataset:" + n for n in sorted(os.listdir(area("datasets"))) if not n.startswith(".") and os.path.isdir(os.path.join(area("datasets"), n))]
+    except OSError:
+        pass
+    try:
+        import pkagent_models
+        out += ["model:%s:%s" % (m["name"], m["version"]) for m in pkagent_models.list_models()]
+    except Exception:   # nunca impedir o relatório por causa de um modelo mal registado
+        pass
+    try:
+        import json
+        with open(os.path.join(area("cache"), "index.json")) as f:
+            keys = json.load(f).get("keys") or {}
+        out += [k for k, _ in sorted(keys.items(), key=lambda kv: -int(kv[1] if isinstance(kv[1], (int, float)) else 0))
+                if isinstance(k, str) and k.split(":", 1)[0] in ("s3", "url", "path")]
+    except (OSError, ValueError, AttributeError):
+        pass
+    res, n = [], 0
+    for k in out:
+        if len(k) > 320 or k in res:
+            continue
+        n += len(k) + 4
+        if n > CACHED_MAX_CHARS:
+            break
+        res.append(k)
+    return res
 
 
 def housekeeping():
@@ -80,3 +116,4 @@ def housekeeping():
 
 def selftest():
     assert dir_size(os.path.dirname(os.path.abspath(__file__)), 5)[1] <= 5
+    assert isinstance(cached_keys(), list)

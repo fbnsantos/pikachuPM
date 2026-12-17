@@ -188,6 +188,8 @@ def report():
              "started": r.get("started"), "ended": r.get("ended")}
         if r.get("no_retry"):
             e["no_retry"] = True
+        if r.get("gpus"):
+            e["gpus"] = r["gpus"]   # as GPUs que o agente usou (o escalonador do PK conta-as como ocupadas)
         if r.get("local_id") and r["status"] != "rejected":
             e["log"] = job_log(r["local_id"], LOG_FINAL if fin else LOG_RUNNING)
             if fin:
@@ -232,8 +234,15 @@ def _refs(v):
     return out
 
 
-def _pick_gpus(want, vram_mb, gpus, free):
-    ok = [i for i in free if not vram_mb or ((gpus[i] or {}).get("mem_total") or 0) >= vram_mb]
+def _pick_gpus(want, vram_mb, gpus, free, prefer=None):
+    """GPUs livres com VRAM total ≥ vram_mb (por GPU: a memória de GPUs diferentes nunca se soma). As escolhidas
+    pelo escalonador do PK (`prefer`) primeiro, se ainda estiverem livres."""
+    def fits(i):
+        g = gpus[i] if 0 <= i < len(gpus) else None
+        return not vram_mb or ((g or {}).get("mem_total") or 0) >= vram_mb
+    ok = [i for i in free if fits(i)]
+    pref = [i for i in (prefer or []) if isinstance(i, int) and i in ok]
+    ok = pref + [i for i in ok if i not in pref]
     return ok[:want] if len(ok) >= want else None
 
 
@@ -266,7 +275,8 @@ def receive(offers, gpus, cfg=None):
         if why:
             pass
         elif want:
-            pick = _pick_gpus(want, int(req.get("vram_mb") or 0), gpus, cap["free_gpus"])
+            pick = _pick_gpus(want, int(req.get("vram_mb") or 0), gpus, cap["free_gpus"],
+                              o.get("gpus") if isinstance(o.get("gpus"), list) else None)
             if pick is None:
                 why = "GPUs livres insuficientes (%d pedidas)" % want
         if why:
@@ -362,3 +372,6 @@ def selftest():
     assert _refs([{"kind": "s3", "ref": "b/k"}, {"kind": "sh", "ref": "x"}]) == [{"kind": "s3", "ref": "b/k", "name": ""}]
     assert _pick_gpus(2, 10000, [{"mem_total": 8000}, {"mem_total": 24000}, {"mem_total": 24000}], [0, 1, 2]) == [1, 2]
     assert _pick_gpus(2, 0, [{}, {}], [1]) is None
+    assert _pick_gpus(1, 0, [{}, {}, {}], [0, 1, 2], prefer=[2]) == [2]   # GPU escolhida pelo PK, se livre
+    assert _pick_gpus(1, 0, [{}, {}], [0, 1], prefer=[5, "x"]) == [0]
+    assert _pick_gpus(1, 30000, [{"mem_total": 24000}, {"mem_total": 48000}], [0, 1], prefer=[0]) == [1]   # VRAM por GPU

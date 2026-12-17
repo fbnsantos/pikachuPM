@@ -12,6 +12,29 @@
   const bytes = b => b == null ? '—' : b < 1048576 ? (b / 1024).toFixed(0) + ' KB' : b < 1073741824 ? (b / 1048576).toFixed(1) + ' MB' : (b / 1073741824).toFixed(2) + ' GB';
   const key = (id, v) => id + '@' + v;
   const ago = t => t ? A.ago(+t) : '—';
+  // Variantes DINOv3 (Meta, «DINOv3 License»): gera o manifesto de um rascunho para o pacote pkdino. Os pesos não são distribuídos pelo PK:
+  // obtém-nos aceitando a licença (Meta ou Hugging Face), usa «Importar pesos» e cola o resultado em `weights`. O nome do repositório segue o padrão
+  // oficial facebook/dinov3-<variante>-pretrain-<dados>; confirma-o na página do modelo antes de descarregar.
+  const DINO = [
+    {k: 'vits16', name: 'ViT-S/16 (LVD-1689M)', dims: 384, vram: 2048, d: 'lvd1689m'}, {k: 'vits16plus', name: 'ViT-S+/16 (LVD-1689M)', dims: 384, vram: 2048, d: 'lvd1689m'},
+    {k: 'vitb16', name: 'ViT-B/16 (LVD-1689M)', dims: 768, vram: 3072, d: 'lvd1689m'}, {k: 'vitl16', name: 'ViT-L/16 (LVD-1689M)', dims: 1024, vram: 6144, d: 'lvd1689m'},
+    {k: 'vith16plus', name: 'ViT-H+/16 (LVD-1689M)', dims: 1280, vram: 10240, d: 'lvd1689m'}, {k: 'vitl16', name: 'ViT-L/16 satélite (SAT-493M)', dims: 1024, vram: 6144, d: 'sat493m', sat: true}];
+  function dinoManifest(d) {
+    const id = 'dinov3-' + d.k + (d.sat ? '-sat' : ''), repo = `facebook/dinov3-${d.k}-pretrain-${d.d}`, ref = f => `ai-models/models/${id}/1.0/${f}`;
+    return {id, version: '1.0', name: 'DINOv3 ' + d.name,
+      description: `Embeddings visuais de uso geral (${d.dims}-d, patch 16, 4 registos). Pesos: ${repo} — obter aceitando a licença da Meta e importar com «Importar pesos»; substituir em weights os sha256/size/ref pelos do resultado.`,
+      license: {spdx: 'dinov3-license', url: 'https://github.com/facebookresearch/dinov3/blob/main/LICENSE.md', commercial: null},
+      source: {kind: 'huggingface', url: 'https://huggingface.co/' + repo, ref: repo, citation: 'Siméoni et al., DINOv3, Meta AI, 2025'},
+      weights: ['config.json', 'preprocessor_config.json', 'model.safetensors'].map(f => ({name: f, sha256: '<sha256>', size: 0, ref: ref(f)})),
+      entry: {package: 'pkdino', module: 'adapters', class: 'Dinov3'}, runtime: {type: 'venv', venv: {name: 'pk-ai'}},
+      dependencies: {python: '>=3.9', packages: ['torch>=2.1', 'transformers>=4.56', 'Pillow>=9.1', 'faiss-cpu>=1.8', 'numpy>=1.22'], recipe: 'dinov3'},
+      requirements: {gpu: true, gpu_count: 1, vram_mb: d.vram, ram_mb: 4096}, tasks: ['embed'],
+      io: {embed: {input: {type: 'object', required: ['items'], properties: {items: {type: 'array', max_items: 256, items: {type: 'object', required: ['image'], properties: {image: {type: 'image'}, box: {type: 'array', max_items: 4, items: {type: 'number'}}}}}}},
+        output: {type: 'object', additional: true, properties: {embeddings: {type: 'array', items: {type: 'array', items: {type: 'number'}}}, dims: {type: 'integer'}}}}},
+      params: {type: 'object', properties: {size: {type: 'integer', min: 64, max: 1024, default: 224}, pooling: {type: 'enum', values: ['cls', 'mean', 'cls_mean'], default: 'cls'},
+        norm: {type: 'enum', values: ['lvd', 'sat'], default: d.sat ? 'sat' : 'lvd'}, crop_mode: {type: 'enum', values: ['square_pad', 'stretch'], default: 'square_pad'}}},
+      policy: {idle_unload_s: 900, keep_loaded: false, max_concurrency: 1}};
+  }
   const TEMPLATE = {
     id: 'meu-modelo', version: '1.0', name: 'O meu modelo', description: '',
     license: {spdx: 'Apache-2.0', url: '', commercial: true},
@@ -91,6 +114,8 @@
           ${D.is_admin && v.status === 'retired' ? `<button class="btn btn-sm btn-outline-success" data-react="${esc(v.model_id)}|${esc(v.version)}">Reactivar</button>` : ''}</td></tr>`).join('')}
         </tbody></table></div>`).join('');
     return `${D.is_admin ? `<div class="mb-3"><button class="btn btn-sm btn-primary" id="mrNew"><i class="bi bi-plus-lg"></i> Novo modelo</button>
+        <div class="btn-group btn-group-sm ms-1"><button class="btn btn-outline-primary dropdown-toggle" data-bs-toggle="dropdown"><i class="bi bi-stars"></i> Novo modelo DINOv3</button>
+          <ul class="dropdown-menu">${DINO.map((d, i) => `<li><a class="dropdown-item" href="#" data-dino="${i}">${esc(d.name)} <span class="ai-meta">${d.dims} dim.</span></a></li>`).join('')}</ul></div>
         <span class="ai-meta ms-2">Aprovar assina o manifesto (imutável); mudanças = versão nova.</span></div>` : '<div class="ai-meta mb-3">Só os administradores definem e aprovam modelos.</div>'}
       ${rows || '<div class="ai-stat ai-meta">Ainda não há modelos registados.</div>'}`;
   }
@@ -275,6 +300,8 @@
 
   // ── eventos ──
   async function onClick(ev) {
+    const dn = ev.target.closest('[data-dino]');
+    if (dn) { ev.preventDefault(); return editor(dinoManifest(DINO[+dn.dataset.dino]), 'Novo modelo DINOv3'); }
     const t = ev.target.closest('a[data-tab],button'); if (!t) return;
     if (t.dataset.tab) { ev.preventDefault(); tab = t.dataset.tab; msg = null; if (tab === 'cmds') cmds = null; draw(); if (tab === 'test') testPrepare(); return; }
     const sp = s => s.split('|');

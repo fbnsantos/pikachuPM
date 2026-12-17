@@ -6,6 +6,8 @@
 //   Embeddings   emb_run_create · emb_runs          (imagens completas e objectos anotados de uma versão de dataset / colecção)
 //   Índices      emb_index_create · emb_indexes      (versões imutáveis: o que se muda é uma versão nova; juntam execuções de vários datasets)
 //   Análises     emb_analyze (search | duplicates | cluster | outliers) · emb_analysis_get · emb_analyses
+//   Projecções   emb_project (PCA | UMAP 2D num servidor) · emb_projections · emb_projection_data — resultados derivados versionados (emb/projections/<uuid>/out/projection.json);
+//                clusters, outliers, suspeitas de classe errada e semelhança entre classes vêm calculados do servidor; o PK só transmite o ficheiro (nunca o decodifica).
 //
 // Regras a manter:
 //   • Cada execução regista modelo, versão, parâmetros (aiimg_emb_runs.config_json + run.json no MinIO) e, por embedding, a imagem (sha256),
@@ -17,8 +19,9 @@
 //   • Consultas por imagem/objecto exigem acesso ao dataset da imagem (o original é transferido pelo agente por sha256).
 //   • Resultados grandes ficam no MinIO; o PK só lê result.json (≤ 64 MB) quando alguém o pede e filtra-o outra vez.
 
-const AI_EMB_ACTIONS = ['emb_models', 'emb_runs', 'emb_run_create', 'emb_indexes', 'emb_index_create', 'emb_analyze', 'emb_analysis_get', 'emb_analyses'];
-const AI_EMB_GET = ['emb_models', 'emb_runs', 'emb_indexes', 'emb_analysis_get', 'emb_analyses'];
+const AI_EMB_ACTIONS = ['emb_models', 'emb_runs', 'emb_run_create', 'emb_indexes', 'emb_index_create', 'emb_analyze', 'emb_analysis_get', 'emb_analyses', 'emb_project', 'emb_projections', 'emb_projection_data'];
+const AI_EMB_GET = ['emb_models', 'emb_runs', 'emb_indexes', 'emb_analysis_get', 'emb_analyses', 'emb_projections', 'emb_projection_data'];
+const AI_EMB_PROJ_METHODS = ['pca', 'umap'];
 const AI_EMB_PKG = 'pkdino';
 const AI_EMB_EMBED_FORMAT = 'pkdino-embed/1';
 const AI_EMB_OPS = ['search', 'duplicates', 'cluster', 'outliers'];
@@ -38,6 +41,8 @@ function ai_emb_schema(PDO $pdo): void {
             "CREATE TABLE IF NOT EXISTS aiimg_emb_versions (id INTEGER PRIMARY KEY AUTOINCREMENT, index_id INT NOT NULL, version INT NOT NULL, status TEXT NOT NULL, job_uuid TEXT NULL, type TEXT NOT NULL,
                 dims INT NULL, count INT NULL, model_id TEXT NOT NULL, model_version TEXT NOT NULL, config_json TEXT NOT NULL, runs_json TEXT NOT NULL, kinds_json TEXT NULL, engine TEXT NULL, error TEXT NULL,
                 created_by INT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, UNIQUE (index_id, version))",
+            "CREATE TABLE IF NOT EXISTS aiimg_emb_projections (id INTEGER PRIMARY KEY AUTOINCREMENT, uuid TEXT NOT NULL UNIQUE, version_id INT NOT NULL, rev INT NOT NULL, project_id INT NOT NULL, method TEXT NOT NULL,
+                params_json TEXT NOT NULL, status TEXT NOT NULL, job_uuid TEXT NULL, summary_json TEXT NULL, error TEXT NULL, created_by INT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, UNIQUE (version_id, rev))",
             "CREATE TABLE IF NOT EXISTS aiimg_emb_analyses (id INTEGER PRIMARY KEY AUTOINCREMENT, uuid TEXT NOT NULL UNIQUE, version_id INT NOT NULL, project_id INT NOT NULL, op TEXT NOT NULL, params_json TEXT NOT NULL,
                 query_json TEXT NULL, status TEXT NOT NULL, job_uuid TEXT NULL, summary_json TEXT NULL, error TEXT NULL, created_by INT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL)",
         ] as $q) $pdo->exec($q);
@@ -53,6 +58,9 @@ function ai_emb_schema(PDO $pdo): void {
     $pdo->exec("CREATE TABLE IF NOT EXISTS aiimg_emb_versions (id INT AUTO_INCREMENT PRIMARY KEY, index_id INT NOT NULL, version INT NOT NULL, status VARCHAR(8) NOT NULL, job_uuid CHAR(36) NULL, type VARCHAR(8) NOT NULL,
         dims INT NULL, count INT NULL, model_id VARCHAR(64) NOT NULL, model_version VARCHAR(32) NOT NULL, config_json TEXT NOT NULL, runs_json TEXT NOT NULL, kinds_json VARCHAR(100) NULL, engine VARCHAR(40) NULL,
         error VARCHAR(500) NULL, created_by INT NULL, created_at DATETIME NOT NULL, updated_at DATETIME NOT NULL, UNIQUE KEY uk_ver (index_id, version)) $o");
+    $pdo->exec("CREATE TABLE IF NOT EXISTS aiimg_emb_projections (id INT AUTO_INCREMENT PRIMARY KEY, uuid CHAR(36) NOT NULL, version_id INT NOT NULL, rev INT NOT NULL, project_id INT NOT NULL, method VARCHAR(8) NOT NULL,
+        params_json TEXT NOT NULL, status VARCHAR(8) NOT NULL, job_uuid CHAR(36) NULL, summary_json VARCHAR(2000) NULL, error VARCHAR(500) NULL, created_by INT NULL, created_at DATETIME NOT NULL,
+        updated_at DATETIME NOT NULL, UNIQUE KEY uk_uuid (uuid), UNIQUE KEY uk_rev (version_id, rev)) $o");
     $pdo->exec("CREATE TABLE IF NOT EXISTS aiimg_emb_analyses (id INT AUTO_INCREMENT PRIMARY KEY, uuid CHAR(36) NOT NULL, version_id INT NOT NULL, project_id INT NOT NULL, op VARCHAR(12) NOT NULL, params_json TEXT NOT NULL,
         query_json MEDIUMTEXT NULL, status VARCHAR(8) NOT NULL, job_uuid CHAR(36) NULL, summary_json VARCHAR(2000) NULL, error VARCHAR(500) NULL, created_by INT NULL, created_at DATETIME NOT NULL,
         updated_at DATETIME NOT NULL, UNIQUE KEY uk_uuid (uuid), INDEX idx_ver (version_id, id), INDEX idx_user (created_by, status)) $o");
@@ -84,6 +92,25 @@ function ai_emb_space_key(array $run): string {
 function ai_emb_prefix_run(string $uuid): string { return "emb/runs/$uuid"; }
 function ai_emb_prefix_index(string $uuid, int $v): string { return "emb/indexes/$uuid/v$v"; }
 function ai_emb_prefix_analysis(string $uuid): string { return "emb/analyses/$uuid"; }
+function ai_emb_prefix_projection(string $uuid): string { return "emb/projections/$uuid"; }
+// Parâmetros da projecção (espelham projection.project): só estes campos seguem para o servidor
+function ai_emb_project_params($p, array &$errs): array {
+    $p = is_array($p) ? $p : [];
+    $o = ['method' => (string)($p['method'] ?? 'pca')];
+    if (!in_array($o['method'], AI_EMB_PROJ_METHODS, true)) $errs[] = 'method: pca ou umap';
+    $num = function (string $k, float $lo, float $hi, bool $int = true) use ($p, &$o, &$errs) {
+        if (!isset($p[$k])) return;
+        if (!is_numeric($p[$k]) || $p[$k] < $lo || $p[$k] > $hi) { $errs[] = "$k: entre $lo e $hi"; return; }
+        $o[$k] = $int ? (int)$p[$k] : (float)$p[$k];
+    };
+    $num('max_points', 10, 200000); $num('clusters', 0, 200); $num('k', 2, 100); $num('seed', 0, 1000000); $num('n_neighbors', 2, 200);
+    $num('min_dist', 0, 1, false); $num('z', 0.5, 20, false); $num('suspect_share', 0.5, 1, false);
+    if (isset($p['kinds'])) {
+        if (!is_array($p['kinds']) || array_diff($p['kinds'], AI_EMB_KINDS)) $errs[] = 'kinds: image, object, roi';
+        else $o['kinds'] = array_values($p['kinds']);
+    }
+    return $o;
+}
 function ai_emb_params(string $op, $p, array &$errs): array {
     $p = is_array($p) ? $p : [];
     $o = [];
@@ -168,6 +195,22 @@ function ai_emb_sync_versions(PDO $pdo, array $deps, array $rows, string $iuuid)
                        $ok ? null : ($done ? 'a tarefa terminou sem manifesto de índice' : 'a tarefa não terminou com sucesso'), ai_pj_now(), $v['id']]);
     }
 }
+function ai_emb_sync_projections(PDO $pdo, array $deps, array $rows): void {
+    if (empty($deps['job_status'])) return;
+    foreach ($rows as $a) {
+        if ($a['status'] !== 'queued' || !$a['job_uuid']) continue;
+        $js = ($deps['job_status'])($a['job_uuid']);
+        $done = ai_emb_done($js);
+        if ($done === null) continue;
+        $ok = false; $sum = null; $err = $done ? null : 'a tarefa não terminou com sucesso';
+        if ($done) {
+            $h = !empty($deps['store']['head']) ? ($deps['store']['head'])('ai-derived', ai_emb_prefix_projection($a['uuid']) . '/out/projection.json') : null;
+            $ok = is_array($h) && ($h['size'] ?? -1) > 0;
+            if ($ok) $sum = ai_ds_json(['bytes' => (int)$h['size']]); else $err = 'a tarefa terminou sem projecção';
+        }
+        $pdo->prepare("UPDATE aiimg_emb_projections SET status=?, summary_json=?, error=?, updated_at=? WHERE id=?")->execute([$ok ? 'ready' : 'failed', $sum, $ok ? null : $err, ai_pj_now(), $a['id']]);
+    }
+}
 function ai_emb_sync_analyses(PDO $pdo, array $deps, array $rows): void {
     if (empty($deps['job_status'])) return;
     foreach ($rows as $a) {
@@ -219,6 +262,23 @@ function ai_emb_put(array $deps, string $bucket, string $key, string $body, stri
     if ($e = ($deps['store']['put'])($bucket, $key, $body, hash('sha256', $body), $ct)) ai_pj_fail(502, "MinIO ($bucket/$key): $e");
 }
 
+// Versão de índice acessível ao utilizador (404 se não vê o projecto); `ready` exige estado pronto. Devolve a linha com iuuid/pid/iname.
+function ai_emb_version_for(PDO $pdo, int $vid, int $uid, bool $isAdmin, array $deps, bool $ready = true): array {
+    $q = "SELECT v.*, i.uuid AS iuuid, i.project_id AS pid, i.name AS iname FROM aiimg_emb_versions v JOIN aiimg_emb_indexes i ON i.id=v.index_id WHERE v.id=?";
+    $ver = ai_pj_row($pdo, $q, [$vid]);
+    $pc = $ver ? ai_pj_ctx_or_null($pdo, (int)$ver['pid'], $uid, $isAdmin) : null;
+    if (!$pc || !ai_pj_can($pc, 'view')) ai_pj_fail(404, 'Versão de índice não encontrada');
+    if ($ver['status'] === 'queued') { ai_emb_sync_versions($pdo, $deps, [$ver], $ver['iuuid']); $ver = ai_pj_row($pdo, $q, [$vid]); }
+    if ($ready && $ver['status'] !== 'ready') ai_pj_fail(409, 'O índice ainda não está pronto');
+    return $ver;
+}
+// [execuções acessíveis (uuid→true), execuções da versão (uuid[])]
+function ai_emb_allowed_for_version(PDO $pdo, array $ver, int $uid, bool $isAdmin): array {
+    $uu = json_decode($ver['runs_json'], true) ?: [];
+    $rr = [];
+    foreach ($uu as $u) if ($r = ai_pj_row($pdo, "SELECT uuid, project_id FROM aiimg_emb_runs WHERE uuid=?", [$u])) $rr[] = $r;
+    return [ai_emb_allowed_runs($pdo, $rr, $uid, $isAdmin), $uu];
+}
 function ai_emb_api(PDO $pdo, string $action, string $method, int $uid, bool $isAdmin, array $names, array $in, array $get, array $deps = []): array {
     if (!in_array($action, AI_EMB_GET, true) && $method !== 'POST') ai_pj_fail(405, 'POST');
     $P = in_array($action, AI_EMB_GET, true) ? $get : $in;
@@ -279,7 +339,7 @@ function ai_emb_api(PDO $pdo, string $action, string $method, int $uid, bool $is
             $did = (int)$S['dataset_id'];
             $last = 0; $seen = [];
             do {
-                $st = $pdo->prepare("SELECT a.id, a.uid, a.image_sha256, a.class_id, a.data_json FROM aiimg_annotations a JOIN aiimg_items i ON i.sha256=a.image_sha256 JOIN aiimg_ds_members m ON m.item_id=i.id
+                $st = $pdo->prepare("SELECT a.id, a.uid, a.image_sha256, a.class_id, a.data_json, a.origin, a.status, a.model_name, a.model_version, a.confidence FROM aiimg_annotations a JOIN aiimg_items i ON i.sha256=a.image_sha256 JOIN aiimg_ds_members m ON m.item_id=i.id
                                      WHERE a.dataset_id=? AND a.is_current=1 AND a.category<>'rejected' AND a.status<>'rejected' AND m.version_id=? AND a.id>? ORDER BY a.id LIMIT 2000");
                 $st->execute([$did, $S['id'], $last]);
                 $rows = $st->fetchAll(PDO::FETCH_ASSOC);
@@ -291,6 +351,9 @@ function ai_emb_api(PDO $pdo, string $action, string $method, int $uid, bool $is
                     $seen[$r['uid']] = 1;
                     $it = ['ref' => 'o:' . $did . ':' . $r['uid'], 'sha256' => $r['image_sha256'], 'kind' => 'object', 'box' => array_map(fn($v) => round((float)$v, 1), $box), 'ann_uid' => $r['uid'], 'dataset_id' => $did];
                     if ($r['class_id'] !== null) $it['class'] = (int)$r['class_id'];
+                    $it['origin'] = $r['origin']; $it['status'] = $r['status'];   // instantâneo no momento do cálculo (a vista de projecção colore por estes campos)
+                    if ($r['model_name'] !== null && $r['model_name'] !== '') $it['model'] = $r['model_name'] . ($r['model_version'] ? ' ' . $r['model_version'] : '');
+                    if ($r['confidence'] !== null) $it['confidence'] = round((float)$r['confidence'], 4);
                     $items[] = $it; $nObj++;
                 }
             } while (count($rows) === 2000 && $nObj < AI_EMB_MAX_OBJECTS);
@@ -441,6 +504,50 @@ function ai_emb_api(PDO $pdo, string $action, string $method, int $uid, bool $is
         $pdo->prepare("INSERT INTO aiimg_emb_analyses (uuid, version_id, project_id, op, params_json, query_json, status, job_uuid, created_by, created_at, updated_at) VALUES (?,?,?,?,?,?,'queued',?,?,?,?)")
             ->execute([$au, $ver['id'], $ver['pid'], $op, ai_ds_json((object)$params), $queries ? ai_ds_json($queries) : null, $au, $uid, $now, $now]);
         return ['ok' => true, 'id' => (int)$pdo->lastInsertId(), 'uuid' => $au, 'warning' => $jr['warning'] ?? null];
+    }
+    case 'emb_project': {   // {version_id, method?, params…, server_id?} → trabalho pkdino.project (projecção 2D + análises) → versão nova e imutável da projecção
+        $ver = ai_emb_version_for($pdo, (int)($P['version_id'] ?? 0), $uid, $isAdmin, $deps);
+        $errs = [];
+        $params = ai_emb_project_params($P['params'] ?? $P, $errs);
+        if ($errs) ai_pj_fail(422, implode('; ', $errs));
+        $allowed = ai_emb_allowed_for_version($pdo, $ver, $uid, $isAdmin);
+        if (count($allowed[0]) !== count($allowed[1])) ai_pj_fail(403, 'A projecção usa todos os vectores do índice e não tens acesso a todas as suas origens');
+        if (empty($deps['store']['put']) || empty($deps['job'])) ai_pj_fail(409, 'Armazenamento (MinIO) ou Job Manager indisponível');
+        $open = (int)$pdo->query("SELECT COUNT(*) FROM aiimg_emb_projections WHERE created_by=" . (int)$uid . " AND status='queued'")->fetchColumn();
+        if ($open >= AI_EMB_OPEN_PER_USER) ai_pj_fail(429, 'Tens ' . $open . ' projecções por concluir');
+        $rev = (int)$pdo->query("SELECT COALESCE(MAX(rev),0) FROM aiimg_emb_projections WHERE version_id=" . (int)$ver['id'])->fetchColumn() + 1;
+        $pu = ai_io_uuid();
+        $pre = ai_emb_prefix_projection($pu);
+        ai_emb_put($deps, 'ai-derived', "$pre/request/spec.json", ai_ds_json(['projection_uuid' => $pu, 'params' => (object)$params, 'allowed_runs' => array_keys($allowed[0])]), 'application/json');
+        $jr = ($deps['job'])(['uuid' => $pu, 'type' => AI_EMB_PKG . '.project', 'name' => mb_substr(strtoupper($params['method']) . ' 2D: ' . $ver['iname'] . ' v' . $ver['version'], 0, 80), 'params' => (object)[],
+                              'inputs' => [['kind' => 's3', 'ref' => "ai-derived/$pre/request/", 'name' => 'pedido'], ['kind' => 's3', 'ref' => 'ai-derived/' . ai_emb_prefix_index($ver['iuuid'], (int)$ver['version']) . '/out/', 'name' => 'índice']],
+                              'outputs' => [['kind' => 's3', 'ref' => "ai-derived/$pre/out/", 'name' => 'projecção']], 'server_id' => !empty($P['server_id']) ? (int)$P['server_id'] : null, 'category' => 'batch', 'timeout' => 43200]);
+        $pdo->prepare("INSERT INTO aiimg_emb_projections (uuid, version_id, rev, project_id, method, params_json, status, job_uuid, created_by, created_at, updated_at) VALUES (?,?,?,?,?,?,'queued',?,?,?,?)")
+            ->execute([$pu, $ver['id'], $rev, $ver['pid'], $params['method'], ai_ds_json((object)$params), $pu, $uid, $now, $now]);
+        ai_pj_audit($pdo, $uid, (int)$ver['pid'], 'embeddings.project', $ver['iuuid'] . ' v' . $ver['version'] . ' p' . $rev, ['method' => $params['method']]);
+        return ['ok' => true, 'uuid' => $pu, 'rev' => $rev, 'warning' => $jr['warning'] ?? null];
+    }
+    case 'emb_projections': {   // ?version_id → projecções da versão de índice (mais recentes primeiro)
+        $ver = ai_emb_version_for($pdo, (int)($P['version_id'] ?? 0), $uid, $isAdmin, $deps, false);
+        $st = $pdo->prepare("SELECT * FROM aiimg_emb_projections WHERE version_id=? ORDER BY rev DESC LIMIT 40");
+        $st->execute([$ver['id']]);
+        $rows = $st->fetchAll(PDO::FETCH_ASSOC);
+        if (array_filter($rows, fn($r) => $r['status'] === 'queued')) { ai_emb_sync_projections($pdo, $deps, $rows); $st->execute([$ver['id']]); $rows = $st->fetchAll(PDO::FETCH_ASSOC); }
+        return ['projections' => array_map(fn($r) => ['id' => (int)$r['id'], 'uuid' => $r['uuid'], 'rev' => (int)$r['rev'], 'method' => $r['method'], 'params' => json_decode($r['params_json'], true), 'status' => $r['status'],
+            'job_uuid' => $r['job_uuid'], 'summary' => $r['summary_json'] ? json_decode($r['summary_json'], true) : null, 'error' => $r['error'], 'created_by' => $uname((int)$r['created_by']), 'created_at' => $r['created_at']], $rows)];
+    }
+    case 'emb_projection_data': {   // ?uuid → projection.json tal como o servidor o gerou (transmitido sem decodificar)
+        $a = ai_pj_row($pdo, "SELECT p.*, v.runs_json, v.index_id FROM aiimg_emb_projections p JOIN aiimg_emb_versions v ON v.id=p.version_id WHERE p.uuid=?", [(string)($P['uuid'] ?? '')]);
+        $pc = $a ? ai_pj_ctx_or_null($pdo, (int)$a['project_id'], $uid, $isAdmin) : null;
+        if (!$pc || !ai_pj_can($pc, 'view')) ai_pj_fail(404, 'Projecção não encontrada');
+        if ($a['status'] !== 'ready') ai_pj_fail(409, 'A projecção ainda não está pronta');
+        $runRows = [];
+        foreach (json_decode($a['runs_json'], true) ?: [] as $u) if ($r = ai_pj_row($pdo, "SELECT uuid, project_id FROM aiimg_emb_runs WHERE uuid=?", [$u])) $runRows[] = $r;
+        if (count(ai_emb_allowed_runs($pdo, $runRows, $uid, $isAdmin)) !== count($runRows)) ai_pj_fail(403, 'Sem acesso a todas as origens desta projecção');
+        if (empty($deps['store']['get'])) ai_pj_fail(409, 'Armazenamento (MinIO) indisponível');
+        $body = ($deps['store']['get'])('ai-derived', ai_emb_prefix_projection($a['uuid']) . '/out/projection.json');
+        if (!is_string($body) || $body === '') ai_pj_fail(502, 'Projecção indisponível no MinIO');
+        return ['_raw' => $body];
     }
     case 'emb_analyses': {   // ?version_id → análises recentes do índice (do projecto)
         $ver = ai_pj_row($pdo, "SELECT v.*, i.project_id AS pid FROM aiimg_emb_versions v JOIN aiimg_emb_indexes i ON i.id=v.index_id WHERE v.id=?", [(int)($P['version_id'] ?? 0)]);

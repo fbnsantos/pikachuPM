@@ -117,6 +117,7 @@
           ${S.kind === 'version' && S.versions?.length > 1 ? '<button class="btn btn-sm btn-outline-secondary" data-act="compare"><i class="bi bi-arrow-left-right"></i> Comparar versões</button>' : ''}
           <button class="btn btn-sm btn-outline-secondary" data-act="sim"><i class="bi bi-stars"></i> Semelhança</button>
           <button class="btn btn-sm btn-outline-secondary" data-act="vis" title="Embeddings DINOv3, índices FAISS, pesquisa por exemplos, quase duplicados, clusters e outliers (calculados nos servidores)"><i class="bi bi-image-alt"></i> Pesquisa visual</button>
+          <button class="btn btn-sm btn-outline-secondary" data-act="proj" title="Mapa 2D dos embeddings (PCA/UMAP calculado num servidor): colorir, seleccionar grupos, clusters, outliers e classes suspeitas"><i class="bi bi-diagram-2"></i> Mapa de embeddings</button>
           ${can('run') ? '<button class="btn btn-sm btn-outline-primary" data-act="prep"><i class="bi bi-magic"></i> Preparar imagens</button>' : ''}
           <button class="btn btn-sm btn-outline-secondary" data-act="reload" title="Recarregar"><i class="bi bi-arrow-clockwise"></i></button></span></h4>
       <details class="mb-2"><summary class="small ai-meta">Derivados preparados nos servidores</summary><div id="mdStatus" class="mt-1"></div></details>
@@ -598,6 +599,20 @@
   };
   const visCtx = () => ({scope: qs(), dataset_id: S.dataset_id || null, server_id: A.ctxServer(), canRun: can('run'), open: sha => { const j = items.findIndex(x => x.sha256 === sha); if (j >= 0) viewer(j); else setF('q', sha); }});
   async function visSearch(q) { try { await A.lib('explorer_vis', 'explorer'); } catch (e) { return A.toast ? A.toast(e.message) : alert(e.message); } window.AIIMG_VIS.open(q, visCtx()); }
+  // tarefa de anotação e revisão (Tasks & Review): distribui as imagens e acompanha o estado de cada uma
+  async function mkTask() {
+    const WF = await A.wf();
+    return WF.createTask({version_id: S.id, body: pickBody(), count: selAll ? total : sel.size, done: r => msgOk(el.querySelector('#mdMsg'),
+      `Tarefa «${esc(r.task.name)}» criada com ${r.task.total} imagens${r.skipped ? ` (${r.skipped} já estavam noutra tarefa aberta)` : ''}: <a href="#/tasks?task=${r.task.id}">abrir em Tasks &amp; Review</a>.`)});
+  }
+  // mapa de embeddings (ECharts): a selecção de pontos passa para a selecção da grelha e daí para subconjunto/tarefa de revisão
+  const projCtx = () => Object.assign(visCtx(), {version_id: S.kind === 'version' ? S.id : null, classes: S.classes || [], useSelection: (shas, then) => {
+    sel = new Set(shas.slice(0, 5000)); selAll = null;
+    cards.forEach((c, i) => { const on = sel.has(items[i]?.sha256); c.classList.toggle('sel', on); const k = c.querySelector('.chk'); if (k) k.checked = on; });
+    drawSel();
+    if (then === 'subset') subsetForm(); else if (then === 'task') mkTask();
+  }});
+  async function projOpen() { try { await A.lib('explorer_proj', 'explorer'); } catch (e) { return A.toast ? A.toast(e.message) : alert(e.message); } window.AIIMG_PROJ.open(projCtx()); }
   async function visManage() { try { await A.lib('explorer_vis', 'explorer'); } catch (e) { return A.toast ? A.toast(e.message) : alert(e.message); } window.AIIMG_VIS.manage(visCtx()); }
   async function viewer(i) {
     const it0 = items[i];
@@ -806,16 +821,13 @@
     if (a === 'onlysel') { if (sel.size > 300) { msgErr(el.querySelector('#mdMsg'), 'Mais de 300 seleccionadas: usa tags («Tags») e filtra por elas.'); return; } return setF('shas', [...sel]); }
     if (a === 'tags') return tagsForm();
     if (a === 'send') return sendForm(b.dataset.p);
-    if (a === 'mktask') {   // tarefa de anotação e revisão (Tasks & Review): distribui as imagens e acompanha o estado de cada uma
-      const WF = await A.wf();
-      return WF.createTask({version_id: S.id, body: pickBody(), count: selAll ? total : sel.size, done: r => msgOk(el.querySelector('#mdMsg'),
-        `Tarefa «${esc(r.task.name)}» criada com ${r.task.total} imagens${r.skipped ? ` (${r.skipped} já estavam noutra tarefa aberta)` : ''}: <a href="#/tasks?task=${r.task.id}">abrir em Tasks &amp; Review</a>.`)});
-    }
+    if (a === 'mktask') return mkTask();
     if (a === 'batch') return batchForm();
     if (a === 'subset') return subsetForm();
     if (a === 'compare') return compareForm();
     if (a === 'sim') return simForm(null);
     if (a === 'vis') return visManage();
+    if (a === 'proj') return projOpen();
     if (a === 'vers') {
       const box = el.querySelector(`[data-vers="${b.dataset.id}"]`);
       box.textContent = 'A carregar…';

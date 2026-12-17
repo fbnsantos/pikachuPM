@@ -6,6 +6,8 @@
                   saída [0]: fragmentos vectors-NNNNN.f16 + meta-NNNNN.jsonl + run.json (modelo, versão, parâmetros, dimensões, pesos)
                   items.jsonl: {"ref", "sha256", "kind": image|roi|object, "box"?: [x1,y1,x2,y2], "ann_uid"?, "dataset_id"?, "class"?}
   pkdino.index    entradas: [0] pedido (spec.json) · [1..] saídas de pkdino.embed (ordem de spec.runs) ; saída [0]: versão do índice
+  pkdino.project  entradas: [0] pedido (spec.json: params, allowed_runs) · [1] versão do índice ; saída [0]: projection.json (PCA/UMAP 2D, clusters,
+                  outliers, suspeitas de classe errada, semelhança entre classes) — a vista interactiva do Data Explorer
   pkdino.analyze  entradas: [0] pedido (spec.json: op, params, queries, allowed_runs) · [1] versão do índice · [2] manifesto com os originais das
                   consultas (opcional) ; saída [0]: result.json (+ assignment.jsonl no clustering)
 """
@@ -14,6 +16,7 @@ import os
 import time
 
 import dino_core
+import projection
 import vindex
 
 EMBED_FORMAT = "pkdino-embed/1"
@@ -129,7 +132,7 @@ def embed(params, ctx, embedder=None):
                                 continue
                         crop = be.crop(im, box)
                         meta = {"id": it["ref"], "sha256": sha, "kind": kind, "w": w, "h": h}
-                        for k in ("ann_uid", "dataset_id", "class"):
+                        for k in ("ann_uid", "dataset_id", "class", "origin", "status", "model", "confidence"):
                             if it.get(k) is not None:
                                 meta[k] = it[k]
                         if box:
@@ -240,3 +243,22 @@ def analyze(params, ctx, embedder_factory=None):
               "params": {k: v for k, v in (spec.get("params") or {}).items()}, "elapsed_s": round(time.time() - t0, 2), "result": res}
     _json_dump(os.path.join(out, "result.json"), result)
     return {"op": op, "elapsed_s": result["elapsed_s"], "engine": idx.engine}
+
+
+def project(params, ctx):
+    t0 = time.time()
+    if len(ctx.inputs) < 2 or not ctx.outputs:
+        raise DinoJobError("a tarefa precisa do pedido, do índice e de uma saída")
+    with open(os.path.join(ctx.inputs[0]["path"], "spec.json"), encoding="utf-8") as f:
+        spec = json.load(f)
+    idx = vindex.Index(ctx.inputs[1]["path"])
+    out = ctx.outputs[0]["path"]
+    os.makedirs(out, exist_ok=True)
+    try:
+        res = projection.project(idx, spec.get("params") or {}, spec.get("allowed_runs"))
+    except projection.ProjectionError as e:
+        raise DinoJobError(str(e))
+    res["elapsed_s"] = round(time.time() - t0, 2)
+    res["projection_uuid"] = spec.get("projection_uuid")
+    _json_dump(os.path.join(out, "projection.json"), res)
+    return {"n": res["n"], "method": res["method"], "elapsed_s": res["elapsed_s"]}

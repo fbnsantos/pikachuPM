@@ -625,7 +625,7 @@ try {
 
 // ── Schema ───────────────────────────────────────────────────────
 // Só corre quando AI_SCHEMA muda (sobe-o ao alterar tabelas/colunas abaixo); o normal é uma consulta por pedido.
-const AI_SCHEMA = '23';
+const AI_SCHEMA = '24';
 $aiSchemaOk = false;
 try { $aiSchemaOk = $pdo->query("SELECT v FROM aiimg_settings WHERE k='schema'")->fetchColumn() === AI_SCHEMA; } catch (PDOException $e) {}
 if (!$aiSchemaOk) {
@@ -3142,7 +3142,11 @@ if ($action === 'md_get') {   // GET ?s=<sha256>&v=orig|thumb|preview|webp|tiles
     exit;
 }
 if (in_array($action, AI_EMB_ACTIONS, true)) {
-    try { ai_json(ai_emb_api($pdo, $action, $method, $uid, $isAdmin, ai_names($pdo), $method === 'POST' ? ai_body() : [], $_GET, ai_md_deps($pdo, $uid, $isAdmin))); }
+    try {
+        $r = ai_emb_api($pdo, $action, $method, $uid, $isAdmin, ai_names($pdo), $method === 'POST' ? ai_body() : [], $_GET, ai_md_deps($pdo, $uid, $isAdmin));
+        if (isset($r['_raw'])) { header('Content-Type: application/json; charset=utf-8'); header('Cache-Control: private, no-store'); echo $r['_raw']; exit; }   // projecção: transmitida tal como está
+        ai_json($r);
+    }
     catch (AiPjError $e) { ai_err($e->getCode(), $e->getMessage()); }
 }
 if (in_array($action, AI_MR_ACTIONS, true)) {

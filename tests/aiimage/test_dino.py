@@ -221,6 +221,54 @@ def main():
     ok(ol["outliers"] and ol["outliers"][0]["sha256"] == IMGS["odd"], "outlier: a imagem xadrez é a mais distante (%s)" % [o["sha256"][:2] for o in ol["outliers"][:3]])
     ok(all(o["z"] > 2.0 and o["distance"] >= ol["threshold"] for o in ol["outliers"]), "só devolve o que passa o limiar robusto (mediana + z·MAD)")
 
+    # ── projecção 2D (PCA) e análises da vista interactiva ──
+    items_d = []
+    for n in ("red0", "red1", "red2", "red3", "red0_dup"):
+        items_d.append({"ref": "i:" + IMGS[n], "sha256": IMGS[n], "kind": "image", "dataset_id": 1, "class": 1, "origin": "human", "status": "validated"})
+    for n in ("blue0", "blue1", "blue2", "blue3"):
+        items_d.append({"ref": "i:" + IMGS[n], "sha256": IMGS[n], "kind": "image", "dataset_id": 2, "class": 2, "origin": "model", "model": "det-1", "confidence": 0.8, "status": "pending"})
+    for n in ("green0", "green1", "green2", "green3"):
+        items_d.append({"ref": "i:" + IMGS[n], "sha256": IMGS[n], "kind": "image", "dataset_id": 2, "class": 3, "origin": "human"})
+    items_d.append({"ref": "i:" + IMGS["red0_dup2"], "sha256": IMGS["red0_dup2"], "kind": "image", "dataset_id": 1, "class": 2, "origin": "human"})   # classe errada: é vermelha
+    items_d.append({"ref": "i:" + IMGS["odd"], "sha256": IMGS["odd"], "kind": "image", "dataset_id": 1})
+    out_d, _ = run_embed("d", "run-d", items_d, man=man)
+    ivd = os.path.join(T, "idx-d")
+    pkdino.index({}, Ctx([req_dir("req-idxd", {"index_uuid": "ix3", "version": 1, "runs": ["run-d"]}), out_d], [ivd]))
+
+    def proj(name, params, allowed=None, iv_=ivd):
+        out = os.path.join(T, "pj-" + name)
+        pkdino.project({}, Ctx([req_dir("rp-" + name, {"params": params, "allowed_runs": allowed, "projection_uuid": "pj1"}), iv_], [out]))
+        return json.load(open(os.path.join(out, "projection.json")))
+
+    P = proj("a", {"method": "pca", "k": 3, "clusters": 3, "seed": 1}, ["run-d"])
+    C = P["columns"]
+    ok(P["format"] == "pkdino-projection/1" and P["n"] == 15 and not P["sampled"] and all(len(v) == 15 for v in C.values()), "projecção em colunas: %d pontos" % P["n"])
+    ok(P["explained"] and 0 < P["explained"][0] <= 1 and P["explained"][0] >= P["explained"][1], "PCA com variância explicada %s" % [round(v, 3) for v in P["explained"]])
+    ok(P["index"]["model"]["id"] == "dinov3-vits16" and P["params"]["method"] == "pca" and P["projection_uuid"] == "pj1", "proveniência: modelo, versão, parâmetros")
+    cx = {}
+    for i, sha in enumerate(C["sha"]):
+        cx.setdefault(sha, (C["x"][i], C["y"][i]))
+    dr = lambda a, b: ((cx[IMGS[a]][0] - cx[IMGS[b]][0]) ** 2 + (cx[IMGS[a]][1] - cx[IMGS[b]][1]) ** 2) ** 0.5
+    ok(dr("red0", "red1") < dr("red0", "blue0") and dr("blue0", "blue1") < dr("blue0", "green0"), "pontos semelhantes ficam próximos")
+    ok(len(P["clusters"]) == 3 and sum(c["size"] for c in P["clusters"]) == 15 and all(c["top_classes"] is not None for c in P["clusters"]), "clusters com tamanho e classes dominantes")
+    sus = [i for i, v in enumerate(C["sus"]) if v]
+    ok(len(sus) == 1 and C["sha"][sus[0]] == IMGS["red0_dup2"] and C["sug"][sus[0]] == 1 and C["cls"][sus[0]] == 2, "suspeita de classe errada: vermelha etiquetada como 2, sugere 1")
+    ok(P["suspects"]["count"] == 1, "contagem de suspeitas")
+    oi = max(range(15), key=lambda i: C["oz"][i])
+    ok(C["sha"][oi] == IMGS["odd"] and C["oz"][oi] > 3, "outlier: a imagem xadrez tem o z mais alto (%s)" % C["oz"][oi])
+    ok(set(P["classes"]["ids"]) == {1, 2, 3} and P["classes"]["pairs"] and P["classes"]["pairs"][0]["sim"] <= 1.0001, "semelhança entre classes")
+    ok(P["categories"]["origin"] == ["human", "model"] and C["confidence"].count(0.8) == 4 and P["categories"]["model"] == ["det-1"], "atributos de origem, modelo, confiança e estado")
+    ok(P["categories"]["status"] == ["validated", "pending"], "estado de validação")
+    P2 = proj("b", {"method": "pca", "max_points": 10, "seed": 3}, None)
+    ok(P2["n"] == 10 and P2["sampled"] and P2["n_total"] == 15, "limite de pontos: amostra determinística")
+    ok(proj("b2", {"method": "pca", "max_points": 10, "seed": 3}, None)["columns"]["id"] == P2["columns"]["id"], "a amostra repete-se com a mesma semente")
+    raises(lambda: proj("c", {"method": "pca"}, ["run-x"]), pkdino.DinoJobError, "projecção recusada sem acesso a todas as origens")
+    raises(lambda: proj("d", {"method": "tsne"}), pkdino.DinoJobError, "método desconhecido")
+    try:
+        import umap  # noqa: F401
+    except ImportError:
+        raises(lambda: proj("e", {"method": "umap"}), pkdino.DinoJobError, "UMAP sem umap-learn: erro claro (sem alternativa silenciosa)")
+
     # ── adaptador do Model Runtime ──
     import adapters
     import pkmodel

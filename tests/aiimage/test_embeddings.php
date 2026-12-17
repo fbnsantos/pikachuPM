@@ -42,6 +42,13 @@ $f = ai_emb_filter_result($res, ['r1' => true])['result'];
 ok(count($f['results'][0]['hits']) === 1 && $f['results'][0]['hits'][0]['id'] === 'a', 'pesquisa: só itens acessíveis');
 ok(count($f['groups']) === 1 && $f['groups'][0]['members'][0]['id'] === 'c', 'duplicados: grupos que ficam com < 2 membros desaparecem');
 ok(count($f['clusters'][0]['representatives']) === 1 && count($f['outliers']) === 1, 'clusters e outliers filtrados');
+$e = []; $pp = ai_emb_project_params(['method' => 'umap', 'max_points' => 5000, 'clusters' => 8, 'n_neighbors' => 20, 'min_dist' => 0.2, 'kinds' => ['image'], 'evil' => 1, 'allowed_runs' => ['x']], $e);
+ok(!$e && $pp['method'] === 'umap' && $pp['clusters'] === 8 && $pp['min_dist'] === 0.2 && !isset($pp['evil']) && !isset($pp['allowed_runs']), 'parâmetros de projecção (allowed_runs nunca vem do cliente)');
+foreach ([['method' => 'tsne'], ['max_points' => 5], ['clusters' => 9999], ['kinds' => ['video']], ['suspect_share' => 0.1]] as $bad) {
+    $e = []; ai_emb_project_params($bad, $e);
+    ok(count($e) === 1, 'projecção recusada: ' . json_encode($bad));
+}
+ok(ai_emb_prefix_projection('p') === 'emb/projections/p', 'prefixo da projecção');
 ok(ai_emb_prefix_index('u', 3) === 'emb/indexes/u/v3' && ai_emb_prefix_run('x') === 'emb/runs/x', 'prefixos versionados no MinIO');
 ok(ai_emb_done('completed') === true && ai_emb_done('failed') === false && ai_emb_done('running') === null && ai_emb_done('cancelled') === false, 'estado do trabalho → resultado');
 

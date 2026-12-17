@@ -435,6 +435,8 @@ Todos os pedidos do agente: `POST <api>?action=<acção>`, corpo JSON, `User-Age
 
 **Proveniência**: cada embedding tem imagem (sha256), região (`box`), anotação (`ann_uid`, `class`, `dataset_id`) e execução; a execução guarda modelo/versão/hash dos pesos/licença e todos os parâmetros efectivos (tamanho, pooling, normalização, `crop_mode`, `context`, dtype, dispositivo).
 
+**Mapa de embeddings (schema 24)**: `emb_project` → trabalho `pkdino.project` (PCA ou UMAP 2D, até 200 000 pontos com amostragem determinística por semente; clusters, outliers, suspeitas de classe errada e semelhança entre classes calculados no servidor) → `projection.json` versionado (`emb/projections/<uuid>/out/`, `rev` por versão de índice, nunca substituído). O PK só transmite o ficheiro (`emb_projection_data`) depois de verificar o acesso a todas as origens; o browser desenha com Apache ECharts (scatter `large`, `brush` rectângulo/laço, zoom). As selecções reaproveitam o fluxo existente do Explorer (subconjunto agregado por referência, tarefa de revisão do Tasks & Review). Atributos de origem/estado/confiança/modelo = instantâneo do cálculo dos embeddings (refazer os embeddings actualiza-os).
+
 **Limites assumidos**: pesquisa interactiva = um trabalho (latência de heartbeat); evolução prevista = índice residente num servidor de modelo do Model Runtime. Pontos não verificados nas fontes: formato exacto de `last_hidden_state`/`pooler_output`, Python mínimo, ConvNeXt dims.
 
 ### `GET installer&code=<pair_code>`

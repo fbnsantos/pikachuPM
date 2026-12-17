@@ -17,6 +17,7 @@ Arquitectura e contratos: [AIIMAGE_ARCHITECTURE.md](AIIMAGE_ARCHITECTURE.md). Es
 - [x] **Formato de anotação** — `pk-aiimage-annotation` 1.0 ([AIIMAGE_ANNOTATION_FORMAT.md](AIIMAGE_ANNOTATION_FORMAT.md)): classificação, caixas (também orientadas), polígonos, máscaras de instância, segmentação semântica, pontos-chave, atributos, relações e contagens; revisões imutáveis com origem, autor, modelo/versão, confiança e estado de validação (humanas, propostas, corrigidas, rejeitadas, validadas); coordenadas no referencial da imagem original; máscaras no MinIO; validadores PHP e Python concordantes, JSON Schema e testes de compatibilidade (PK schema 13). Falta a interface (Annotation Studio).
 - [x] **Importação/exportação de datasets** — pacote `pkio` (plugins Python pelo Job Manager): pastas dos servidores, MinIO, S3, ZIP/TAR, Git/Git LFS; COCO, YOLO, Pascal VOC, LabelMe e imagens sem anotação; originais imutáveis no `ai-raw` com proveniência; duplicados, ficheiros inválidos e anotações inconsistentes no relatório da página Datasets; aplicação com escolha explícita das classes (nunca alteradas automaticamente); exportação das versões publicadas para COCO/YOLO/VOC/LabelMe (PK schema 14). Por validar: S3 externo, MinIO e Git LFS reais.
 - [x] **Ontologies** — ontologias com hierarquia, aliases, sinónimos, atributos, papéis (objecto, desconhecida, ignorar) e relações; biblioteca do projecto com revisões; correspondências entre ontologias propostas pelo PK e validadas por pessoas, com conflitos; cobertura das anotações por imagem e classe (não anotada, parcial, completa, verificada ausente/sem objectos); datasets agregados por referência (versões publicadas e colecções sem anotação), com exportação que respeita a cobertura (`pkio` 1.1.0)
+- [x] **Imagens para o browser / Data Explorer** — pacote `pkmedia` (miniaturas e pré-visualizações WebP, WebP integral, tiles para alta resolução, rasterização de máscaras, metadados, composição multiespectral) nos servidores emparelhados, derivados no ai-derived com cache por (original, variante, receita); galeria paginada com carregamento progressivo; entrega autenticada pelo PK (stream com Range, reverse proxy nginx ou URL assinado com chave só de leitura), cache HTTP imutável
 - [x] **Agent Updates** — releases assinadas, teste num servidor, aprovação (normal/urgente), retirar, pausa global e por servidor, "Tentar de novo", histórico por servidor
 - [x] Placeholders "Em desenvolvimento" para os outros módulos
 
@@ -53,7 +54,7 @@ Arquitectura e contratos: [AIIMAGE_ARCHITECTURE.md](AIIMAGE_ARCHITECTURE.md). Es
 
 | Módulo | Ideia | Depende de |
 |---|---|---|
-| Data Explorer | pesquisa/filtragem de imagens e metadados | Datasets |
+| Data Explorer — pesquisa | filtros por metadados (EXIF, GPS, bandas) e anotações na galeria | Datasets, Imagens para o browser |
 | Annotation Studio | caixas, polígonos, máscaras, classes (barra lateral recolhida) | Datasets |
 | Models | registo de modelos, versões, métricas, pesos | Storage |
 | AI Assistant | ajuda a explorar dados, sugerir anotações, configurar treinos | Datasets, Models |

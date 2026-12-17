@@ -14,7 +14,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.abspath(os.path.join(HERE, "..", ".."))
 PORT = int(sys.argv[1]) if len(sys.argv) > 1 else 8765
 
-PJ_ACTIONS = json.loads(subprocess.check_output(["php", "-r", "require 'api/aiimage_ontology.php'; echo json_encode(array_merge(AI_PJ_ACTIONS, AI_DS_ACTIONS, AI_AN_ACTIONS, AI_ON_ACTIONS));"], cwd=REPO).decode())
+PJ_ACTIONS = json.loads(subprocess.check_output(["php", "-r", "require 'api/aiimage_media.php'; echo json_encode(array_merge(AI_PJ_ACTIONS, AI_DS_ACTIONS, AI_AN_ACTIONS, AI_ON_ACTIONS, AI_MD_ACTIONS));"], cwd=REPO).decode())
 tab = subprocess.check_output(["php", os.path.join(REPO, "tabs", "aiimage.php")], cwd=REPO).decode()
 now, ts = int(time.time()), time.strftime("%Y-%m-%d %H:%M:%S")
 # plugins do pacote de demonstração tal como o agente 2.5 os reporta (runtime, esquema, recursos; Docker indisponível)
@@ -281,7 +281,33 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
+    def _img(self):   # md_get simulado: PNG gerado (cor pelo sha; tiles com a grelha e o nível)
+        import struct, zlib, hashlib
+        from urllib.parse import urlparse, parse_qs
+        q = {k: v[0] for k, v in parse_qs(urlparse(self.path).query).items()}
+        h = hashlib.sha256((q.get("s", "") + q.get("v", "")).encode()).digest()
+        w, ht = {"thumb": (256, 171), "preview": (1024, 683), "tiles": (512, 512), "orig": (1500, 1000)}.get(q.get("v"), (64, 64))
+        z = int(q.get("z", 0) or 0)
+        rows = b""
+        for y in range(ht):
+            line = bytearray()
+            for x in range(w):
+                edge = q.get("v") == "tiles" and (x < 2 or y < 2)
+                stripe = ((x // (8 << min(z, 3))) + (y // (8 << min(z, 3)))) % 2
+                line += bytes((255, 255, 255) if edge else ((h[0] + 40 * stripe) % 256, (h[1] + 30 * z) % 256, h[2]))
+            rows += b"\x00" + bytes(line)
+        ch = lambda t, d: struct.pack(">I", len(d)) + t + d + struct.pack(">I", zlib.crc32(t + d) & 0xFFFFFFFF)
+        data = b"\x89PNG\r\n\x1a\n" + ch(b"IHDR", struct.pack(">IIBBBBB", w, ht, 8, 2, 0, 0, 0)) + ch(b"IDAT", zlib.compress(rows, 1)) + ch(b"IEND", b"")
+        self.send_response(200)
+        self.send_header("Content-Type", "image/png")
+        self.send_header("Cache-Control", "private, max-age=31536000, immutable")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
     def do_GET(self):
+        if self.path.startswith("/api/aiimage.php?action=md_get"):
+            return self._img()
         if self.path.startswith("/pj?") or self.path.startswith("/api/aiimage.php?action=ds_manifest"):
             return self._pj(None)
         return super().do_GET()

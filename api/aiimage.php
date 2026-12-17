@@ -46,10 +46,11 @@ const AI_PKG_NAME    = '/^[a-z][a-z0-9_]{1,39}$/';
 require_once __DIR__ . '/broker_lib.php';      // bk_encrypt / bk_decrypt (secret do MinIO cifrada)
 require_once __DIR__ . '/aiimage_store.php';   // armazenamento MinIO do AI Image (funções puras; inclui s3_lib.php)
 require_once __DIR__ . '/aiimage_projects.php';   // Projects: papéis, permissões por projecto, referências partilhadas, auditoria
-require_once __DIR__ . '/aiimage_datasets.php';
+require_once __DIR__ . '/aiimage_datasets.php';      // Dataset Manager: colecções de originais, datasets, versões, splits, manifestos
 require_once __DIR__ . '/aiimage_annotations.php';
-require_once __DIR__ . '/aiimage_io.php';
-require_once __DIR__ . '/aiimage_ontology.php';   // ontologias, correspondências, cobertura das anotações, datasets agregados   // importação/exportação de datasets (tarefas pkio.ds_import / pkio.ds_export)   // Dataset Manager: colecções de originais, datasets, versões, splits, manifestos
+require_once __DIR__ . '/aiimage_io.php';            // importação/exportação de datasets (tarefas pkio.ds_import / pkio.ds_export)
+require_once __DIR__ . '/aiimage_ontology.php';      // ontologias, correspondências, cobertura das anotações, datasets agregados
+require_once __DIR__ . '/aiimage_media.php';         // derivados de imagens (pkmedia.prepare) e entrega autenticada ao browser
 
 function ai_err(int $code, string $msg): void {
     http_response_code($code);
@@ -612,7 +613,7 @@ try {
 
 // ── Schema ───────────────────────────────────────────────────────
 // Só corre quando AI_SCHEMA muda (sobe-o ao alterar tabelas/colunas abaixo); o normal é uma consulta por pedido.
-const AI_SCHEMA = '15';
+const AI_SCHEMA = '16';
 $aiSchemaOk = false;
 try { $aiSchemaOk = $pdo->query("SELECT v FROM aiimg_settings WHERE k='schema'")->fetchColumn() === AI_SCHEMA; } catch (PDOException $e) {}
 if (!$aiSchemaOk) {
@@ -921,6 +922,7 @@ ai_ds_schema($pdo);   // Dataset Manager (schema 12): colecções, itens, datase
 ai_io_schema($pdo);   // importações/exportações (schema 14)
 ai_an_schema($pdo);   // anotações (schema 13): revisões no formato pk-aiimage-annotation 1.x, dimensões das imagens
 ai_on_schema($pdo);   // ontologias, correspondências, cobertura, agregados (schema 15)
+ai_md_schema($pdo);   // derivados de imagens (schema 16)
 $pdo->prepare("REPLACE INTO aiimg_settings (k, v) VALUES ('schema', ?)")->execute([AI_SCHEMA]);
 }
 
@@ -2983,6 +2985,139 @@ if (in_array($action, AI_DS_ACTIONS, true) || in_array($action, AI_AN_ACTIONS, t
 if (in_array($action, AI_ON_ACTIONS, true)) {
     try { ai_json(ai_on_api($pdo, $action, $method, $uid, $isAdmin, ai_names($pdo), $method === 'POST' ? ai_body() : [], $_GET)); }
     catch (AiPjError $e) { ai_err($e->getCode(), $e->getMessage()); }
+}
+// ── imagens para o browser (api/aiimage_media.php) ──
+// Dependências do módulo: MinIO (escrita de pedidos, leitura de índices, URLs assinados), Job Manager e definições
+function ai_md_deps(PDO $pdo, int $uid, bool $isAdmin): array {
+    [$scfg, $secret] = ai_st_load($pdo);
+    $deps = ['store' => [], 'job' => fn(array $spec) => ai_job_create($pdo, $spec, $uid, $isAdmin),
+             'job_status' => function (string $u) use ($pdo) { $st = $pdo->prepare("SELECT status FROM aiimg_jobs WHERE uuid=?"); $st->execute([$u]); return $st->fetchColumn() ?: null; },
+             'setting' => fn(string $k) => ai_setting($pdo, $k), 'set_setting' => fn(string $k, ?string $v) => ai_set_setting($pdo, $k, $v),
+             'encrypt' => fn(string $v) => bk_encrypt($v), 'pk_access_key' => $scfg['access_key']];
+    if (!$scfg['enabled']) return $deps;
+    $cpk = ai_st_client($scfg, $secret);
+    $deps['store']['put'] = function (string $b, string $k, string $body, string $sha, string $ctype = 'application/json') use ($cpk, $scfg, $pdo, $uid) {
+        if ($p = ai_st_key_problem($b, $k)) return $p;
+        $h = ai_st_head($cpk, $b, $k);
+        if (is_array($h) && isset($h['error'])) return $h['error'];
+        if ($h !== null) return $h['sha256'] === $sha ? null : 'exists';
+        $hd = ai_st_meta_headers($sha, basename($k), $ctype) + ['x-amz-checksum-sha256' => ai_st_b64($sha)] + ($scfg['cond_put'] ? ['if-none-match' => '*'] : []);
+        $r = ai_st_s3($cpk, 'PUT', $b, $k, [], ['body' => $body, 'headers' => $hd, 'timeout' => 120]);
+        if ($r['status'] === 412) return null;   // outro pedido gravou-o entretanto (o conteúdo é o mesmo: chave por uuid)
+        if ($r['status'] !== 200) return s3_error_msg($r);
+        (new AiStPdoRepo($pdo))->add(['bucket' => $b, 'key' => $k, 'sha256' => $sha, 'size' => strlen($body), 'name' => basename($k), 'ctype' => $ctype, 'user_id' => $uid]);
+        return null;
+    };
+    // índice JSONL de uma tarefa, linha a linha (em stream: nunca o ficheiro inteiro em memória)
+    $deps['lines'] = function (string $b, string $k, callable $fn) use ($cpk) {
+        $buf = '';
+        $tot = 0;
+        $eat = function (bool $all) use (&$buf, $fn) {
+            while (($p = strpos($buf, "\n")) !== false || ($all && $buf !== '')) {
+                if ($p === false) $p = strlen($buf);
+                $line = substr($buf, 0, $p);
+                $buf = (string)substr($buf, $p + 1);
+                if (trim($line) !== '' && is_array($d = json_decode($line, true))) $fn($d);
+            }
+        };
+        $r = ai_st_s3($cpk, 'GET', $b, $k, [], ['timeout' => 300, 'sink' => function ($chunk) use (&$buf, &$tot, $eat) {
+            $tot += strlen($chunk);
+            if ($tot > 512 << 20) return false;
+            $buf .= $chunk;
+            $eat(false);
+            return true;
+        }]);
+        if ($r['status'] === 404) return false;
+        if ($r['status'] !== 200) return s3_error_msg($r);
+        $eat(true);
+        return true;
+    };
+    $deps['browser_presign'] = function (string $b, string $k, int $ttl) use ($pdo, $scfg) {
+        $bc = ai_md_browser_client($scfg, ai_md_config(json_decode((string)ai_setting($pdo, 'media_config', '{}'), true)), (string)(bk_decrypt(ai_setting($pdo, 'media_ro_secret')) ?? ''));
+        return $bc ? ai_st_presign($bc, 'GET', $b, $k, $ttl) : null;
+    };
+    return $deps;
+}
+// Envia um objecto ao browser segundo o plano de ai_md_plan: stream em blocos (Range), X-Accel-Redirect ou URL assinado
+function ai_md_deliver(PDO $pdo, array $plan, array $scfg, string $secret, array $mcfg): void {
+    $mode = $plan['mode'] ?? 'stream';
+    if (!empty($plan['slice'])) $mode = 'stream';
+    if ($mode === 'presign') {
+        $bc = ai_md_browser_client($scfg, $mcfg, (string)(bk_decrypt(ai_setting($pdo, 'media_ro_secret')) ?? ''));
+        if ($bc) {
+            foreach ($plan['headers'] as $k => $v) if (!in_array($k, ['Content-Type', 'Accept-Ranges', 'Content-Disposition'], true)) header("$k: $v");
+            header('Cache-Control: private, max-age=' . intdiv($mcfg['presign_ttl'], 2));   // o URL expira: o redireccionamento não é imutável
+            header('Location: ' . ai_st_presign($bc, 'GET', $plan['bucket'], $plan['key'], $mcfg['presign_ttl']), true, 302);
+            exit;
+        }
+        $mode = 'stream';   // sem chave só de leitura configurada: pelo PK
+    }
+    $cpk = ai_st_client($scfg, $secret);
+    if ($mode === 'accel') {   // o nginx vai buscar ao MinIO (location interna); o browser só vê o PK
+        $u = parse_url(ai_st_presign($cpk, 'GET', $plan['bucket'], $plan['key'], 300));
+        foreach ($plan['headers'] as $k => $v) header("$k: $v");
+        header('X-Accel-Redirect: ' . $mcfg['accel_prefix'] . ($u['path'] ?? '/') . (isset($u['query']) ? '?' . $u['query'] : ''));
+        header('X-Accel-Buffering: no');
+        exit;
+    }
+    @set_time_limit(0);
+    while (ob_get_level()) ob_end_clean();
+    $sent = false;
+    $emit = function (int $st, array $up) use (&$sent, $plan) {
+        $sent = true;
+        $code = !empty($plan['slice']) ? 200 : ($st === 206 ? 206 : 200);
+        http_response_code($code);
+        foreach ($plan['headers'] as $k => $v) header("$k: $v");
+        if (!empty($plan['slice'])) header('Content-Length: ' . $plan['size']);
+        else {
+            if (isset($up['content-length'])) header('Content-Length: ' . (int)$up['content-length']);
+            if ($code === 206 && isset($up['content-range'])) header('Content-Range: ' . $up['content-range']);
+        }
+    };
+    $r = ai_st_s3($cpk, 'GET', $plan['bucket'], $plan['key'], [], ['timeout' => 900, 'headers' => $plan['range'] ? ['range' => $plan['range']] : [],
+        'sink' => function ($chunk, $st, $up) use (&$sent, $emit) {
+            if (!$sent) $emit($st, $up);
+            echo $chunk;
+            flush();
+            return connection_aborted() ? false : true;   // o browser desistiu (ex.: saiu da página): pára a transferência
+        }]);
+    if ($sent) exit;
+    if ($r['status'] === 200 || $r['status'] === 206) { $emit($r['status'], $r['headers']); exit; }   // objecto vazio
+    if ($r['status'] === 416) { http_response_code(416); header('Content-Range: bytes */' . (int)($plan['size'] ?? 0)); exit; }
+    ai_err($r['status'] === 404 ? 404 : 502, $r['status'] === 404 ? 'O objecto não existe no MinIO' : s3_error_msg($r));
+}
+if ($action === 'md_get') {   // GET ?s=<sha256>&v=orig|thumb|preview|webp|tiles|meta|msi|mask[&r=<receita>][&z&x&y][&o=1] · ?probe=stream|accel (admin)
+    [$scfg, $secret] = ai_st_load($pdo);
+    $mcfg = ai_md_config(json_decode((string)ai_setting($pdo, 'media_config', '{}'), true));
+    if (isset($_GET['probe'])) {
+        ai_need_admin($isAdmin);
+        $plan = ['code' => 200, 'headers' => ['Content-Type' => 'image/png', 'Cache-Control' => 'no-store'], 'bucket' => 'ai-derived', 'key' => AI_MD_PROBE_KEY, 'range' => null,
+                 'mode' => $_GET['probe'] === 'accel' ? 'accel' : 'stream', 'size' => null];
+    } else {
+        try { $plan = ai_md_plan($pdo, $_GET, $_SERVER, $uid, $isAdmin, $mcfg); }
+        catch (AiPjError $e) { ai_err($e->getCode(), $e->getMessage()); }
+    }
+    if (isset($plan['error'])) { foreach ($plan['headers'] as $k => $v) header("$k: $v"); ai_err($plan['code'], $plan['error']); }
+    if ($plan['code'] === 304) { http_response_code(304); foreach ($plan['headers'] as $k => $v) header("$k: $v"); exit; }
+    if (!$scfg['enabled']) ai_err(409, 'Armazenamento não configurado.');
+    ai_md_deliver($pdo, $plan, $scfg, $secret, $mcfg);
+    exit;
+}
+if (in_array($action, AI_MD_ACTIONS, true)) {
+    try {
+        $res = ai_md_api($pdo, $action, $method, $uid, $isAdmin, $method === 'POST' ? ai_body() : [], $_GET, ai_md_deps($pdo, $uid, $isAdmin));
+    } catch (AiPjError $e) { ai_err($e->getCode(), $e->getMessage()); }
+    if ($method === 'GET') {   // listagens: ETag do conteúdo; o browser revalida (304 sem corpo)
+        $body = json_encode($res, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_INVALID_UTF8_SUBSTITUTE);
+        $etag = '"' . substr(hash('sha256', $body), 0, 32) . '"';
+        header('Cache-Control: private, no-cache');
+        header('ETag: ' . $etag);
+        if (trim((string)($_SERVER['HTTP_IF_NONE_MATCH'] ?? '')) === $etag) { http_response_code(304); exit; }
+        header('Content-Type: application/json; charset=utf-8');
+        echo $body;
+        exit;
+    }
+    ai_json($res);
 }
 if ($action === 'io_download') {   // GET ?id — arquivo de uma exportação (até 256 MB pelo PK; maiores pelos agentes)
     try { [$b, $k, $fname] = ai_io_download_target($pdo, (int)($_GET['id'] ?? 0), $uid, $isAdmin); }

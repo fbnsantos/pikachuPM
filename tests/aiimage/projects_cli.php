@@ -5,7 +5,7 @@
 // php projects_cli.php <ficheiro.sqlite> <acção> <GET|POST> <user_id> < {"in": {...}, "get": {...}}
 // Saída: {"code": 200, "body": {...}}
 if (PHP_SAPI !== 'cli') { http_response_code(404); exit; }
-require __DIR__ . '/../../api/aiimage_ontology.php';   // inclui datasets e anotações
+require __DIR__ . '/../../api/aiimage_media.php';   // inclui ontologias, datasets e anotações
 [, $db, $action, $method, $uid] = $argv + [null, null, '', 'GET', '2'];
 $uid = (int)$uid;
 $pdo = new PDO('sqlite:' . $db, null, null, [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION, PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC]);
@@ -16,6 +16,8 @@ ai_pj_schema($pdo);
 ai_ds_schema($pdo);
 ai_an_schema($pdo);
 ai_on_schema($pdo);
+ai_md_schema($pdo);
+$pdo->exec("CREATE TABLE IF NOT EXISTS fake_kv (k TEXT PRIMARY KEY, v TEXT)");
 $pdo->exec("CREATE TABLE IF NOT EXISTS fake_s3 (k TEXT PRIMARY KEY, body BLOB)");
 $store = [
     'put' => function ($b, $k, $body, $sha) use ($pdo) {
@@ -72,9 +74,31 @@ if ($fresh) {   // dados de exemplo, criados pela própria API
     $nd = $ds(3, 'ds_publish', ['version_id' => $v, 'notes' => 'Primeira versão: campanha 2025.'])['draft_id'];
     $ds(4, 'ds_members_add', ['version_id' => $nd, 'filter' => ['collection_id' => $c, 'campaign' => '2026-poda']]);
 }
+if ($fresh) {   // derivados de exemplo (Data Explorer): o ui_harness.py gera as imagens; a tarefa "a correr" nunca termina
+    $now = ai_pj_now();
+    $ins = $pdo->prepare("INSERT INTO aiimg_media (src_sha256, variant, recipe, status, job_uuid, obj_key, sha256, size, ctype, width, height, info_json, error, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)");
+    $lv = [];
+    for ($w = 6000, $h = 4000; ; $w = intdiv($w + 1, 2), $h = intdiv($h + 1, 2)) { array_unshift($lv, ['w' => $w, 'h' => $h, 'cols' => (int)ceil($w / 512), 'rows' => (int)ceil($h / 512), 'offsets' => array_fill(0, (int)(ceil($w / 512) * ceil($h / 512)), [0, 1])]); if (max($w, $h) <= 512) break; }
+    foreach ($pdo->query("SELECT DISTINCT sha256 FROM aiimg_items ORDER BY id")->fetchAll(PDO::FETCH_COLUMN) as $k => $s) {
+        if ($k >= 180) break;
+        $st = $k < 150 ? 'ready' : ($k < 178 ? 'queued' : 'failed');
+        $job = $st === 'queued' ? '00000000-0000-4000-8000-00000000c0de' : null;
+        foreach (['thumb' => [256, 171], 'preview' => [1024, 683], 'meta' => [6000, 4000]] as $v => [$w, $h])
+            $ins->execute([$s, $v, ai_md_recipe($v), $st, $job, $st === 'ready' ? "media/demo/$s/$v" : null, $st === 'ready' ? hash('sha256', "$s$v") : null, 1000, $v === 'meta' ? 'application/json' : 'image/webp',
+                           $w, $h, $v === 'meta' ? ai_ds_json(['format' => 'jpeg', 'width' => 6000, 'height' => 4000, 'exif' => ['make' => 'DJI', 'model' => 'Mavic 3', 'datetime_original' => '2025:09:12 10:31:05', 'gps' => ['lat' => 41.1579, 'lon' => -8.6291]]]) : null,
+                           $st === 'failed' ? 'não foi possível ler a imagem: cannot identify image file' : null, $now, $now]);
+        if ($k < 3) $ins->execute([$s, 'tiles', ai_md_recipe('tiles'), 'ready', null, "media/demo/$s/tiles", hash('sha256', "{$s}tiles"), 1, 'application/octet-stream', 6000, 4000,
+                                   ai_ds_json(['tile' => 512, 'width' => 6000, 'height' => 4000, 'format' => 'webp', 'levels' => $lv]), null, $now, $now]);
+    }
+}
 $req = json_decode(stream_get_contents(STDIN), true) ?: [];
 try {
     $in = (array)($req['in'] ?? []); $get = (array)($req['get'] ?? []);
+    $kv = function ($k) use ($pdo) { $st = $pdo->prepare("SELECT v FROM fake_kv WHERE k=?"); $st->execute([$k]); return $st->fetchColumn() ?: null; };
+    $mdDeps = ['store' => $store, 'job' => fn(array $s) => ['uuid' => $s['uuid'], 'warning' => 'Nenhum servidor emparelhado tem o plugin pkmedia.prepare (página de teste)'],
+               'job_status' => fn($u) => 'running', 'lines' => fn() => false, 'setting' => $kv,
+               'set_setting' => function ($k, $v) use ($pdo) { $pdo->prepare("REPLACE INTO fake_kv VALUES (?, ?)")->execute([$k, $v]); }, 'encrypt' => fn($v) => 'enc', 'pk_access_key' => 'PKKEY', 'browser_presign' => fn() => null];
+    if (in_array($action, AI_MD_ACTIONS, true)) $body = ai_md_api($pdo, $action, $method, $uid, $uid === 1, $in, $get, $mdDeps); else
     $body = in_array($action, AI_ON_ACTIONS, true) ? ai_on_api($pdo, $action, $method, $uid, $uid === 1, $names, $in, $get)
           : (in_array($action, AI_AN_ACTIONS, true) ? ai_an_api($pdo, $action, $method, $uid, $uid === 1, $names, $in, $get, $store)
           : (in_array($action, AI_DS_ACTIONS, true) ? ai_ds_api($pdo, $action, $method, $uid, $uid === 1, $names, $in, $get, $store) : ai_pj_api($pdo, $action, $method, $uid, $uid === 1, $names, $in, $get)));

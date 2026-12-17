@@ -1,0 +1,18 @@
+{
+  "id": "pillow",
+  "version": "1.0.0",
+  "title": "Pillow (imagens para o pkmedia)",
+  "description": "Pillow, numpy e tifffile num ambiente Python (por omissão pk-media, o que o pacote pkmedia usa): miniaturas WebP, tiles e leitura de TIFF multiespectrais sem os carregar inteiros.",
+  "requires": {"python": "3.8", "min_free_mb": 300},
+  "depends": [{"recipe": "python-venv", "params": {"venv": "{venv}"}}],
+  "params": {"venv": {"type": "name", "default": "pk-media"}},
+  "privileged": false,
+  "operations": ["pip_install"],
+  "steps": [
+    {"id": "pil", "title": "Pillow, numpy e tifffile", "op": "pip_install", "args": {"venv": "{venv}", "packages": ["Pillow>=9.1", "numpy>=1.22", "tifffile>=2022.5.4"]}}
+  ],
+  "verify": [
+    {"title": "pacotes", "check": "pip_installed", "args": {"venv": "{venv}", "packages": ["Pillow>=9.1", "numpy>=1.22", "tifffile>=2022.5.4"]}}
+  ],
+  "recover": {"undo": ["pip_install"], "auto": false}
+}

@@ -355,6 +355,53 @@ def _yolo_txt(files, images):
     return None
 
 
+def check_manifests(root, files, probs):
+    """Manifestos CSV que acompanham a origem (ex.: _Manifest.csv com path,md5,size): confirma que cada ficheiro listado
+    chegou inteiro (tamanho e MD5). Só verifica — o manifesto não muda o que se importa. Devolve (verificados, manifestos)."""
+    import csv
+    import hashlib
+    have = set(files)
+    ok_n, used = 0, []
+    for mf in files:
+        if not re.match(r"^_?manifest\.csv$", os.path.basename(mf), re.I):
+            continue
+        base = os.path.dirname(mf)
+        try:
+            with open(os.path.join(root, mf), encoding="utf-8-sig", newline="") as fh:
+                rows = list(csv.DictReader(fh))
+        except (OSError, UnicodeDecodeError, csv.Error) as e:
+            probs.append(problem("warning", "manifest_unreadable", mf, "manifesto ilegível: %s" % str(e)[:200]))
+            continue
+        cols = {c.lower().strip(): c for c in (rows[0].keys() if rows else [])}
+        pc = cols.get("path") or cols.get("file") or cols.get("filename")
+        if not pc:
+            continue
+        used.append(mf)
+        for r in rows:
+            rel = (r.get(pc) or "").replace("\\", "/").strip().lstrip("./")
+            if not rel:
+                continue
+            f = (base + "/" + rel) if base else rel
+            if f not in have:
+                probs.append(problem("error", "manifest_missing", f, "listado em %s mas não chegou à origem" % mf))
+                continue
+            p = os.path.join(root, f)
+            size, md5 = (r.get(cols.get("size", "")) or "").strip(), (r.get(cols.get("md5", "")) or "").strip().lower()
+            if size.isdigit() and int(size) != os.path.getsize(p):
+                probs.append(problem("error", "manifest_mismatch", f, "tamanho %d ≠ %s do manifesto (ficheiro incompleto?)" % (os.path.getsize(p), size)))
+                continue
+            if re.match(r"^[0-9a-f]{32}$", md5):
+                h = hashlib.md5()
+                with open(p, "rb") as fh:
+                    for b in iter(lambda: fh.read(1 << 20), b""):
+                        h.update(b)
+                if h.hexdigest() != md5:
+                    probs.append(problem("error", "manifest_mismatch", f, "MD5 diferente do manifesto (ficheiro alterado ou corrompido na transferência)"))
+                    continue
+            ok_n += 1
+    return ok_n, used
+
+
 def detect(root, files):
     """Formato provável a partir dos ficheiros (caminhos relativos). Devolve (formato, motivo)."""
     names = set(files)

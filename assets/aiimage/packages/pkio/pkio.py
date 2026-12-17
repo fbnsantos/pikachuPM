@@ -187,6 +187,9 @@ def ds_import(params, ctx, uploader=None):
     if fmt == "auto":
         fmt, why = F.detect(root, files)
     ctx.log("origem %s: %d ficheiros, formato %s%s" % (prov["kind"], len(files), fmt, " (%s)" % why if why else ""))
+    man_ok, man_files = F.check_manifests(root, files, probs)
+    if man_files:
+        ctx.log("manifestos %s: %d ficheiros confirmados" % (", ".join(man_files), man_ok))
     up = uploader or (_Uploader(ctx) if params.get("upload", True) else _NoUpload())
     prefix = (params.get("name_prefix") or "").strip("/")
     pre = prefix + "/" if prefix else ""
@@ -332,7 +335,7 @@ def ds_import(params, ctx, uploader=None):
                "annotated_images": len(docs), "annotations": n_ok, "annotations_rejected": n_bad,
                "annotations_rejected_unattributed": n_read_unattr, "annotations_clipped": n_clip,
                "classes": len(cls_list), "errors": sev["error"], "warnings": sev["warning"], "problems_by_code": by_code,
-               "upload": stats, "annotation_files": len(sources), "seconds": round(time.time() - t0, 1)}
+               "upload": stats, "annotation_files": len(sources), "manifest_verified": man_ok, "manifests": man_files, "seconds": round(time.time() - t0, 1)}
     with open(os.path.join(out_dir, "images.jsonl"), "w", encoding="utf-8") as f:
         for rel, info in uniq:
             f.write(json.dumps({"name": pre + rel, "sha256": info["sha256"], "size": info["size"], "width": info["width"], "height": info["height"],

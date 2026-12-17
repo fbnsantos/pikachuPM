@@ -272,6 +272,9 @@ ok($n("SELECT COUNT(*) FROM aiimg_audit WHERE action='io.import'") >= 8 && $n("S
    && $n("SELECT COUNT(*) FROM aiimg_audit WHERE action='dataset.update' AND detail LIKE '%praga%'") === 1 && $n("SELECT COUNT(*) FROM aiimg_audit WHERE action='denied' AND target IN ('io_import','io_apply','io_export')") >= 4,
    'auditoria: importações, aplicações, exportações, classe acrescentada e recusas');
 
+ok(ai_io_s3_rel('voos/lote1', 'voos/lote1/images/a.jpg') === 'images/a.jpg' && ai_io_s3_rel('voos/lote1/', 'voos/lote1/images/a.jpg') === 'images/a.jpg'
+   && ai_io_s3_rel('voos/a.jpg', 'voos/a.jpg') === 'a.jpg' && ai_io_s3_rel('', 'x/y.txt') === 'x/y.txt', 'S3: chaves relativas ao prefixo com ou sem / no fim (nunca começam por /)');
+
 // ── enviar um arquivo do computador (partes pelo PK) e importá-lo ──
 $zip = random_bytes(13 << 20);   // 13 MB com um PHP que aceita 6 MB por pedido → partes de 6 + 6 + 1 MB
 ok(call(VIEW, 'io_upload_start', ['project_id' => $P1, 'name' => 'lote.zip', 'size' => strlen($zip)])[0] === 403

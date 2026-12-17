@@ -488,6 +488,27 @@ try:
     ok(cls.get("lote1/images/0000.png") == 0 and cls.get("lote2/images/0000.png") == 1 and all(by[n]["annotations"] == 1 for n in by),
        "cada etiqueta vai para a imagem do seu lote (0000.png existe nos dois)")
     ok(s_["other_files"] == 2 and "orphan_label" not in codes(rep), "_Manifest.csv contado como outro ficheiro, sem etiquetas órfãs")
+    # o caso real: um lote com images/ (jpg e png), annotations/*.txt (vazios = sem objectos marcados), _Manifest.csv (path,md5,size,…), sem classes.txt
+    import hashlib
+    dl = os.path.join(T, "lote-real")
+    rows = []
+    for j, (ext, txt) in enumerate([(".jpg", "0 0.435547 0.330729 0.088281 0.061458\n"), (".png", ""), (".jpg", "0 0.5 0.5 0.1 0.1\n1 0.2 0.2 0.1 0.1\n")]):
+        data = jpeg(64, 48) if ext == ".jpg" else png(64, 48, seed=j)
+        if ext == ".jpg":
+            data = data + bytes([j])   # conteúdos diferentes
+        for rel, b in (("images/081QE1_%d%s" % (j, ext), data), ("annotations/081QE1_%d.txt" % j, txt.encode())):
+            wr(dl, rel, b)
+            rows.append("%s,%s,%d,torino:test/x,orig/%s" % (rel, hashlib.md5(b).hexdigest(), len(b), rel))
+    wr(dl, "_Manifest.csv", "path,md5,size,image_id,original\n" + "\n".join(rows) + "\n")
+    res, rep, imgs, anns, up = run_import(dl, os.path.join(T, "w-real"))
+    s_ = rep["summary"]
+    ok(s_["format"] == "yolo" and s_["images"] == 3 and s_["annotations"] == 3 and s_["annotated_images"] == 2 and s_["manifest_verified"] == 6,
+       "lote real: YOLO reconhecido, as 3 imagens importadas (a sem objectos também), 3 anotações, manifesto com os 6 ficheiros confirmados %s" % json.dumps({k: s_.get(k) for k in ("format", "images", "annotations", "annotated_images", "manifest_verified")}))
+    ok([c["name"] for c in rep["classes"]] == [None, None] and codes(rep) == ["class_unnamed"], "sem classes.txt: as classes 0 e 1 ficam sem nome e o relatório diz porquê (dás-lhes nome ou fazes a correspondência ao aplicar)")
+    wr(dl, "images/081QE1_1.png", png(64, 48, seed=99))   # chegou diferente
+    os.remove(os.path.join(dl, "annotations/081QE1_2.txt"))
+    res, rep, imgs, anns, up = run_import(dl, os.path.join(T, "w-real2"))
+    ok("manifest_mismatch" in codes(rep) and "manifest_missing" in codes(rep) and rep["summary"]["manifest_verified"] == 4, "manifesto: ficheiro alterado e ficheiro em falta → erros no relatório")
     dc = os.path.join(T, "multi-coco")
     for k, lote in enumerate(["lote1", "lote2"]):
         wr(dc, "%s/images/0000.png" % lote, png(40, 30, seed=50 + k))

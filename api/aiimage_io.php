@@ -95,6 +95,12 @@ function ai_io_get_obj(array $store, string $key): string {
     if (!is_string($b)) ai_pj_fail(404, "Resultado da tarefa em falta no MinIO: ai-derived/$key");
     return $b;
 }
+// Chave de um objecto S3 relativa ao prefixo importado: "voos/lote1" e "voos/lote1/" dão "images/a.jpg" (nunca "/images/a.jpg",
+// que a tarefa recusaria como caminho absoluto); um prefixo que é o próprio ficheiro dá o nome do ficheiro.
+function ai_io_s3_rel(string $prefix, string $key): string {
+    $rel = ltrim(substr($key, strlen($prefix)), '/');
+    return $rel !== '' ? $rel : basename($key);
+}
 function ai_io_put_obj(array $store, string $key, string $body, string $ctype): void {
     if (empty($store['put'])) ai_pj_fail(409, 'O armazenamento MinIO não está configurado (página Storage)');
     $e = ($store['put'])('ai-derived', $key, $body, hash('sha256', $body), $ctype);

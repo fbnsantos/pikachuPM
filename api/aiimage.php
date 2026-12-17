@@ -3210,7 +3210,7 @@ if (in_array($action, AI_IO_ACTIONS, true)) {
             foreach ($l['files'] as $f) {
                 if (str_ends_with($f['key'], '/')) continue;
                 if (count($objs) >= $max) return ['error' => "Mais de $max objectos nesse prefixo: usa um prefixo mais estreito", 'code' => 413];
-                $objs[] = ['key' => substr($f['key'], strlen($prefix)) ?: basename($f['key']), 'size' => $f['size'], 'etag' => $f['etag'],
+                $objs[] = ['key' => ai_io_s3_rel($prefix, $f['key']), 'size' => $f['size'], 'etag' => $f['etag'],
                            'url' => s3_presign($c, 'GET', $b, $f['key'], 86400)];
             }
             $token = $l['truncated'] ? $l['next'] : null;

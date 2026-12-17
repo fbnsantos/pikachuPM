@@ -590,7 +590,7 @@
                   failed: ['danger', 'falhou'], cancelled: ['secondary', 'cancelada'], interrupted: ['warning text-dark', 'interrompida']};
   const FMT = {auto: 'reconhecer', coco: 'COCO', yolo: 'YOLO', voc: 'Pascal VOC', labelme: 'LabelMe', images: 'só imagens', pk: 'formato interno'};
   const SRC = {path: 'pasta do servidor', minio: 'MinIO', s3: 'ligação S3', archive: 'ZIP/TAR', git: 'Git'};
-  const PCODE = {duplicate: 'duplicado', invalid_image: 'ficheiro inválido', missing_image: 'imagem em falta', orphan_annotation: 'anotação sem imagem', orphan_label: 'etiquetas sem imagem',
+  const PCODE = {manifest_missing: 'em falta (manifesto)', manifest_mismatch: 'diferente do manifesto', manifest_unreadable: 'manifesto ilegível', unsafe_member: 'caminho inseguro', download_failed: 'falha a ler do S3', duplicate: 'duplicado', invalid_image: 'ficheiro inválido', missing_image: 'imagem em falta', orphan_annotation: 'anotação sem imagem', orphan_label: 'etiquetas sem imagem',
                  unknown_class: 'classe desconhecida', class_unnamed: 'classe sem nome', class_conflict: 'classe com dois nomes', class_name: 'nome de classe inválido', duplicate_ann_id: 'anotação repetida',
                  bad_geometry: 'geometria inválida', bad_line: 'linha inválida', invalid_annotation: 'anotação inválida', clipped: 'encostada à margem', dims_mismatch: 'dimensões diferentes',
                  exif_rotated: 'rodada pelo EXIF', unsupported_shape: 'forma não suportada', obb_not_rect: 'caixa orientada irregular', parse_error: 'ficheiro ilegível', too_large: 'ficheiro grande demais',
@@ -837,7 +837,7 @@
         · formato <b>${esc(FMT[s.format] || s.format)}</b>${s.detected_from ? ` <span class="ai-meta">(reconhecido por ${esc(s.detected_from)})</span>` : ''} · ${esc(A.ago(rp.created_at))}</div>
       <div class="d-flex flex-wrap gap-2 mb-2">${tile(s.images, 'imagens')}${tile(s.duplicates, 'duplicados', s.duplicates ? 'text-warning' : '')}${tile(s.invalid_files, 'ficheiros inválidos', s.invalid_files ? 'text-danger' : '')}
         ${tile(s.annotations, 'anotações')}${tile(s.annotations_rejected, 'anotações recusadas', s.annotations_rejected ? 'text-danger' : '')}${tile(s.annotations_clipped, 'encostadas à margem', s.annotations_clipped ? 'text-warning' : '')}
-        ${tile(s.classes, 'classes')}${tile(s.errors, 'erros', s.errors ? 'text-danger' : '')}${tile(s.warnings, 'avisos', s.warnings ? 'text-warning' : '')}</div>
+        ${tile(s.classes, 'classes')}${s.manifests?.length ? tile(s.manifest_verified, 'confirmados pelo manifesto', 'text-success') : ''}${tile(s.errors, 'erros', s.errors ? 'text-danger' : '')}${tile(s.warnings, 'avisos', s.warnings ? 'text-warning' : '')}</div>
       <h6 class="mt-2">Classes da origem <span class="ai-meta fw-normal">(tal como estão — o PK não as renomeia, funde nem renumera)</span></h6>
       ${rp.classes.length ? `<div class="table-responsive" style="max-height:220px"><table class="table table-sm small align-middle"><thead><tr><th>id</th><th>nome</th><th>na origem</th><th class="text-end">anotações</th><th>${x.dataset_id ? 'no dataset' : ''}</th></tr></thead>
         <tbody>${rp.classes.map(clsRow).join('')}</tbody></table></div>` : '<div class="ai-meta">Sem classes (só imagens).</div>'}

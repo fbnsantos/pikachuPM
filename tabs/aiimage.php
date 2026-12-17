@@ -74,6 +74,11 @@ $aiCoreV = @filemtime($aiDir . 'core.js') ?: 1;
 .ai-dot.on { background:#198754; box-shadow:0 0 0 3px rgba(25,135,84,.2); }
 .ai-dot.off { background:#adb5bd; }
 .ai-dot.wait { background:#ffc107; }
+.ai-chart-box { border:1px solid #e9ecef; border-radius:6px; padding:6px 8px; background:#fff; }
+.ai-chart { width:100%; height:auto; display:block; cursor:crosshair; }
+.ai-tick { font-size:9px; fill:#6c757d; }
+.ai-tip { position:fixed; z-index:2000; background:#fff; border:1px solid #dee2e6; border-radius:4px; padding:3px 7px; font-size:12px; pointer-events:none; box-shadow:0 2px 6px rgba(0,0,0,.12); }
+.ai-charts { display:grid; grid-template-columns:repeat(auto-fill,minmax(230px,1fr)); gap:8px; }
 .ai-bar { height:6px; background:#e9ecef; border-radius:3px; overflow:hidden; }
 .ai-bar > div { height:100%; background:#0d6efd; }
 .ai-bar > div.warn { background:#fd7e14; }

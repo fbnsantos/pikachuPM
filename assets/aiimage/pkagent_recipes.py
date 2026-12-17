@@ -1009,6 +1009,16 @@ def receive(offers, pubkey):
             boot.log("Instalação %d recusada: %s" % (iid, e))
 
 
+def _log_tail(path, lim):
+    try:
+        with open(path, "rb") as f:
+            f.seek(0, 2)
+            f.seek(max(0, f.tell() - lim))
+            return f.read().decode("utf-8", "replace")
+    except OSError:
+        return ""
+
+
 def report():
     """Estado das operações ainda não confirmadas pelo PK (pequeno enquanto correm; registo completo no fim)."""
     out = []
@@ -1036,17 +1046,10 @@ def report():
             e["status"] = {"done": "done", "failed": "failed", "lost": "failed"}.get(st, "running")
             e["progress"] = job.get("progress")
             e["started"], e["ended"] = job.get("started"), job.get("ended")
-            log = ""
-            try:
-                with open(pkagent_tasks.jpath(rec["jid"], "log"), "rb") as f:
-                    f.seek(0, 2)
-                    size = f.tell()
-                    lim = 60000 if e["status"] != "running" else 3000
-                    f.seek(max(0, size - lim))
-                    log = f.read().decode("utf-8", "replace")
-            except OSError:
-                pass
-            e["log"] = log
+            if pkagent_tasks.LOG_INC["on"]:   # só o que o PK ainda não tem (offsets de bytes)
+                e["logs"] = pkagent_tasks.log_chunks("inst:%s" % rec["id"], {"out": pkagent_tasks.jpath(rec["jid"], "log")}, e["status"] != "running")
+            else:
+                e["log"] = _log_tail(pkagent_tasks.jpath(rec["jid"], "log"), 60000 if e["status"] != "running" else 3000)
             if e["status"] != "running":
                 try:
                     with open(pkagent_tasks.jpath(rec["jid"], "result.json")) as f:

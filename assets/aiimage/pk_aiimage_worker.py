@@ -18,6 +18,8 @@ Uso (caminho estável: ~/.local/share/pk-aiimage/current/pk_aiimage_worker.py):
       os parâmetros são validados pelo esquema do plugin; os recursos declarados pelo plugin são reservados e
       o trabalho só arranca se couberem nos livres
   pk_aiimage_worker.py models [list] | models add NOME VERSÃO FICHEIRO… [--framework X]
+  pk_aiimage_worker.py services [--allow docker] [--deny docker]
+      serviços que o PK pode pedir para reiniciar (o agente pode sempre; os do sistema só se autorizados AQUI)
 """
 import argparse
 import json
@@ -153,6 +155,22 @@ def cmd_plugin(a):
         print(jid)
 
 
+def cmd_services(a):
+    import pkagent_services
+    cfg = boot.load_config() or {}
+    cur = [s for s in cfg.get("allow_services") or [] if s in pkagent_services.SERVICES and s != "agent"]
+    for s in a.allow + a.deny:
+        if s not in pkagent_services.SERVICES or s == "agent":
+            raise SystemExit("serviço desconhecido: %s (conhecidos: %s)" % (s, ", ".join(k for k in pkagent_services.SERVICES if k != "agent")))
+    if a.allow or a.deny:
+        cur = [s for s in dict.fromkeys(cur + a.allow) if s not in a.deny]
+        cfg["allow_services"] = cur
+        boot.save_config(cfg)
+        print("Guardado em %s (o agente usa-o no próximo arranque)." % boot.CONFIG_FILE)
+    for s, d in pkagent_services.SERVICES.items():
+        print("%-22s %s" % (s, "autorizado" if s == "agent" or s in cur else "não autorizado"))
+
+
 def cmd_models(a):
     if a.mop == "add":
         try:
@@ -211,8 +229,11 @@ def main():
     ma.add_argument("files", nargs="+")
     ma.add_argument("--framework")
     ma.add_argument("--notes")
+    sv = sub.add_parser("services")
+    sv.add_argument("--allow", action="append", default=[])
+    sv.add_argument("--deny", action="append", default=[])
     a = ap.parse_args()
-    fn = {"run": cmd_run, "list": cmd_list, "logs": cmd_logs, "stop": cmd_stop, "result": cmd_result, "recover": cmd_recover,
+    fn = {"services": cmd_services, "run": cmd_run, "list": cmd_list, "logs": cmd_logs, "stop": cmd_stop, "result": cmd_result, "recover": cmd_recover,
           "plugins": cmd_plugins, "plugin": cmd_plugin, "models": cmd_models}.get(a.op)
     if not fn:
         return ap.print_help()

@@ -318,6 +318,7 @@
   function refsHtml(refs) {
     return refs?.length ? refs.map(r => `<div><span class="badge bg-light text-dark border">${esc(r.kind)}</span> <code>${esc(r.ref)}</code>${r.name ? ' ' + esc(r.name) : ''}</div>`).join('') : '<span class="ai-meta">—</span>';
   }
+  let logKeep = {};
   async function view(uuid) {
     clearTimeout(timer);
     let j;
@@ -365,10 +366,18 @@
           <td>${when(r.started_at)}${r.ended_at ? ' → ' + when(r.ended_at) : ''}</td><td class="ai-meta">${esc(r.detail || '')}${r.local_id ? ` <code>${esc(r.local_id)}</code>` : ''}</td></tr>`).join('')}</tbody></table></div>` : ''}
       ${j.result ? `<div class="fw-semibold small">Resultado</div><pre class="small bg-light border p-2" style="max-height:200px;overflow:auto">${esc(JSON.stringify(j.result, null, 1))}</pre>` : ''}
       ${!live && j.progress?.metrics ? `<div class="mb-2 small">Últimas métricas: ${metricsHtml(j.progress)}</div>` : ''}
-      <div class="fw-semibold small">Log${live ? ' <span class="ai-meta">(últimas linhas; completo no fim)</span>' : ''} <span class="ai-meta">— stdout e, depois de «── stderr ──», o stderr</span></div>
-      <pre class="small bg-light border p-2" style="max-height:320px;overflow:auto;white-space:pre-wrap">${esc(j.log || (live ? '(ainda sem saída)' : '(sem log)'))}</pre>`);
-    const pre = body.querySelectorAll('pre');
-    pre[pre.length - 1].scrollTop = 1e9;
+      <div class="d-flex align-items-center"><span class="fw-semibold small">Log</span>
+        <div class="btn-group btn-group-sm ms-2" role="group">${j.log_inc ? '<button class="btn btn-outline-secondary active" data-log="out">stdout</button><button class="btn btn-outline-secondary" data-log="err">stderr</button>' : ''}</div>
+        <span class="ai-meta small ms-2">${j.log_inc ? 'incremental: só o texto novo, enquanto corre' : 'stdout e, depois de «── stderr ──», o stderr'}</span></div>
+      <div id="jvLog"></div>`);
+    const showLog = stream => {
+      const box = body.querySelector('#jvLog');
+      if (!j.log_inc && j.log) { box.innerHTML = `<pre class="small bg-light border p-2" style="max-height:320px;overflow:auto;white-space:pre-wrap">${esc(j.log)}</pre>`; return; }
+      logKeep = A.keepLog(logKeep, j.uuid + ':' + stream, box, el => A.logView(el, from => A.api('job_log', null, {uuid: j.uuid, stream, from})));
+      body.querySelectorAll('[data-log]').forEach(x => x.classList.toggle('active', x.dataset.log === stream));
+    };
+    showLog(logKeep.key === j.uuid + ':err' ? 'err' : 'out');
+    body.querySelectorAll('[data-log]').forEach(b => b.onclick = () => showLog(b.dataset.log));
     const pr = body.querySelector('#jvPrio');
     if (pr) pr.onchange = async () => { try { await A.api('job_priority', {uuid: j.uuid, priority: +pr.value}); await A.refresh(); } catch (e) { alert(e.message); } };
     body.onclick = async ev => {

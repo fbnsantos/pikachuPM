@@ -339,7 +339,7 @@ function ai_build_package_manifest(array $meta, array $files): string {
 }
 // ── Verificações obrigatórias (release/pacote só é criada, testada, aprovada ou instalada se todas passarem) ──
 const AI_STABLE_SECS = 10;   // ficheiros alterados há menos do que isto contam como "em edição"
-const AI_REQUIRED = ['pk_aiimage_agent.py', 'pk_aiimage_worker.py', 'pkagent_comm.py', 'pkagent_updates.py', 'pkagent_install.py', 'pkagent_tasks.py', 'pkagent_recipes.py', 'pkagent_djobs.py', 'pkagent_executor.py', 'pkagent_runner.py'];
+const AI_REQUIRED = ['pk_aiimage_agent.py', 'pk_aiimage_worker.py', 'pkagent_comm.py', 'pkagent_updates.py', 'pkagent_install.py', 'pkagent_tasks.py', 'pkagent_recipes.py', 'pkagent_djobs.py', 'pkagent_executor.py', 'pkagent_runner.py', 'pkagent_services.py'];
 function ai_check(array &$out, string $id, bool $ok, string $detail): bool {
     $out[] = ['check' => $id, 'ok' => $ok, 'detail' => mb_substr($detail, 0, 300)];
     return $ok;
@@ -597,7 +597,7 @@ try {
 
 // ── Schema ───────────────────────────────────────────────────────
 // Só corre quando AI_SCHEMA muda (sobe-o ao alterar tabelas/colunas abaixo); o normal é uma consulta por pedido.
-const AI_SCHEMA = '8';
+const AI_SCHEMA = '9';
 $aiSchemaOk = false;
 try { $aiSchemaOk = $pdo->query("SELECT v FROM aiimg_settings WHERE k='schema'")->fetchColumn() === AI_SCHEMA; } catch (PDOException $e) {}
 if (!$aiSchemaOk) {
@@ -800,6 +800,59 @@ foreach ([   // escalonador (schema 8)
     $st->execute([$col]);
     if (!$st->fetchColumn()) $pdo->exec("ALTER TABLE aiimg_jobs ADD COLUMN `$col` $def");
 }
+foreach (['aiimg_jobs' => ['log_ack' => 'BIGINT NULL', 'log_total' => 'BIGINT NULL', 'err_log' => 'MEDIUMTEXT NULL', 'err_ack' => 'BIGINT NULL', 'err_total' => 'BIGINT NULL'],
+          'aiimg_installs' => ['log_ack' => 'BIGINT NULL', 'log_total' => 'BIGINT NULL']] as $tbl => $cols)   // registos incrementais (schema 9)
+    foreach ($cols as $col => $def) {
+        $st = $pdo->prepare("SELECT 1 FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=? AND COLUMN_NAME=?");
+        $st->execute([$tbl, $col]);
+        if (!$st->fetchColumn()) $pdo->exec("ALTER TABLE $tbl ADD COLUMN `$col` $def");
+    }
+// métricas agregadas: res 0 = baldes de 5 min (2 dias), 1 = de 1 h (90 dias); gpu -1 = o servidor (CPU, RAM, disco)
+$pdo->exec("CREATE TABLE IF NOT EXISTS aiimg_metrics (
+    server_id INT NOT NULL,
+    res TINYINT NOT NULL,
+    bucket INT UNSIGNED NOT NULL,
+    gpu TINYINT NOT NULL,
+    n SMALLINT UNSIGNED NOT NULL DEFAULT 0,
+    util_sum FLOAT NOT NULL DEFAULT 0,
+    util_max FLOAT NULL,
+    mem_used_max INT NULL,
+    mem_total INT NULL,
+    temp_max FLOAT NULL,
+    disk_free_min INT UNSIGNED NULL,
+    procs_max SMALLINT UNSIGNED NOT NULL DEFAULT 0,
+    PRIMARY KEY (server_id, res, bucket, gpu),
+    INDEX idx_res (res, bucket)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
+$pdo->exec("CREATE TABLE IF NOT EXISTS aiimg_alerts (
+    id INT AUTO_INCREMENT PRIMARY KEY,
+    open_key VARCHAR(80) NULL,
+    akey VARCHAR(80) NOT NULL,
+    server_id INT NULL,
+    kind VARCHAR(20) NOT NULL,
+    severity ENUM('warning','critical') NOT NULL,
+    message VARCHAR(255) NOT NULL,
+    first_at DATETIME NOT NULL,
+    last_at DATETIME NOT NULL,
+    resolved_at DATETIME NULL,
+    ack_by INT NULL,
+    ack_at DATETIME NULL,
+    UNIQUE KEY uk_open (open_key),
+    INDEX idx_res (resolved_at)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci");
+$pdo->exec("CREATE TABLE IF NOT EXISTS aiimg_service_actions (
+    id INT AUTO_INCREMENT PRIMARY KEY,
+    server_id INT NOT NULL,
+    service VARCHAR(40) NOT NULL,
+    force_restart TINYINT(1) NOT NULL DEFAULT 0,
+    status ENUM('queued','sent','done','failed','refused','unknown') NOT NULL DEFAULT 'queued',
+    requested_by INT NOT NULL,
+    requested_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    sent_at DATETIME NULL,
+    ended_at DATETIME NULL,
+    detail VARCHAR(300) NULL,
+    INDEX idx_srv (server_id, status)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci");
 $pdo->exec("CREATE TABLE IF NOT EXISTS aiimg_job_runs (
     run_id CHAR(32) PRIMARY KEY,
     job_id INT NOT NULL,
@@ -979,10 +1032,14 @@ function ai_norm_metrics($m): ?array {
                         array_slice(array_values($m['gpus']), 0, 16)) : null,
         'python'  => ai_ver($m['python'] ?? null),
         'uptime'  => ai_n($m['uptime'] ?? null, 0),
+        'cpu_temp'=> ai_n($m['cpu_temp'] ?? null, -40, 150),
+        'gpu_procs' => is_array($m['gpu_procs'] ?? null) ? array_values(array_filter(array_map(fn($p) => is_array($p) ? ['pid' => (int)ai_n($p['pid'] ?? 0, 0),
+                        'name' => ai_s($p['name'] ?? '', 60), 'mem' => ai_n($p['mem'] ?? null, 0), 'gpu' => isset($p['gpu']) && is_numeric($p['gpu']) ? (int)$p['gpu'] : null] : null,
+                        array_slice(array_values($m['gpu_procs']), 0, 30)))) : null,
     ];
 }
-const AI_FEATURES = ['packages', 'plugins', 'delta', 'inventory', 'maintenance', 'reserve', 'recipes', 'jobs'];
-const AI_SLOW = ['packages', 'plugins', 'storage', 'models', 'install'];   // + inventory (coluna própria)
+const AI_FEATURES = ['packages', 'plugins', 'delta', 'inventory', 'maintenance', 'reserve', 'recipes', 'jobs', 'executor', 'log_inc', 'services'];
+const AI_SLOW = ['packages', 'plugins', 'storage', 'models', 'install', 'services'];   // + inventory (coluna própria)
 function ai_norm_reserve($r): ?array {
     if (!is_array($r) || !$r) return null;
     $g = is_array($r['gpus'] ?? null) ? array_values(array_unique(array_map('intval', array_filter(array_slice($r['gpus'], 0, 64), fn($x) => is_numeric($x) && $x >= 0 && $x < 64)))) : [];
@@ -1082,6 +1139,9 @@ function ai_norm_runtime(array $in): array {
         'busy' => ['busy' => !empty($b['busy']), 'jobs' => (int)ai_n($b['jobs'] ?? 0, 0), 'gpu_procs' => (int)ai_n($b['gpu_procs'] ?? 0, 0),
                    'per_gpu' => $perGpu ?: null, 'reserved' => is_array($b['reserved'] ?? null) ? (ai_norm_reserve($b['reserved']) ?? []) + ['jobs' => (int)ai_n($b['reserved']['jobs'] ?? 0, 0)] : null],
         'jobs' => $jobs,
+        'services' => is_array($in['services'] ?? null) ? array_values(array_filter(array_map(fn($x) => is_array($x) && isset(AI_SERVICES[$x['id'] ?? ''])
+                        ? ['id' => $x['id'], 'title' => AI_SERVICES[$x['id']], 'allowed' => !empty($x['allowed']), 'state' => ai_s($x['state'] ?? '', 20, '/[^a-z\-]/')] : null,
+                        array_slice($in['services'], 0, 10)))) : null,
         'release' => ['current' => ai_ver($r['current'] ?? null), 'previous' => ai_ver($r['previous'] ?? null), 'pending' => ai_ver($r['pending'] ?? null),
                       'deferred' => ai_ver($r['deferred'] ?? null),
                       'failed' => array_values(array_filter(array_map('ai_ver', array_slice(is_array($r['failed'] ?? null) ? $r['failed'] : [], 0, 20))))],
@@ -1388,6 +1448,253 @@ function ai_job_match(array $job, array $srv): ?string {
     if (!empty($req['tags']) && array_diff($req['tags'], array_map('mb_strtolower', $srv['tags'] ?? []))) return 'etiquetas em falta: ' . implode(', ', array_diff($req['tags'], array_map('mb_strtolower', $srv['tags'] ?? [])));
     return null;
 }
+// ── Supervisão (schema 9): métricas agregadas, alertas, registos incrementais, serviços ─────────────────────────
+// Custo baixo no PK: cada heartbeat faz UM upsert multi-linha das métricas (balde de 5 min por servidor e GPU, somas e
+// máximos — nunca uma linha por amostra) e UMA leitura dos alertas abertos desse servidor; o resto (offline, tarefas
+// interrompidas, instalações falhadas, agregação horária e retenção) corre no máximo uma vez por minuto / 10 min,
+// disparado por quem chegar primeiro (heartbeat ou página), com um "compare-and-set" em aiimg_settings.
+const AI_MON_DEFAULTS = [
+    'offline_on' => 1, 'offline_min' => 5,                // servidor sem heartbeat há N min (fora de manutenção)
+    'disk_on' => 1, 'disk_pct' => 10, 'disk_gb' => 20,    // espaço livre abaixo de N % ou de N GB
+    'gpu_temp_on' => 1, 'gpu_temp_c' => 85,               // temperatura de uma GPU ≥ N °C (crítico a +10)
+    'cpu_temp_on' => 1, 'cpu_temp_c' => 90,
+    'install_on' => 1,                                    // instalação falhada (até ser repetida com sucesso ou 7 dias)
+    'job_on' => 1,                                        // tarefa interrompida
+    'm5_days' => 2, 'h1_days' => 90, 'alerts_days' => 30, // retenção: baldes de 5 min, de 1 h, alertas resolvidos
+];
+const AI_MON_LIMITS = ['offline_min' => [1, 1440], 'disk_pct' => [1, 50], 'disk_gb' => [0, 10000], 'gpu_temp_c' => [50, 110], 'cpu_temp_c' => [50, 110],
+                       'm5_days' => [1, 14], 'h1_days' => [7, 730], 'alerts_days' => [1, 365]];
+const AI_LOG_KEEP = 262144;   // caracteres guardados por registo (os mais recentes)
+const AI_SERVICES = ['agent' => 'Agente PK', 'docker' => 'Docker', 'containerd' => 'containerd', 'nvidia-persistenced' => 'NVIDIA Persistence Daemon'];
+function ai_mon_config($json): array {
+    $in = is_array($json) ? $json : (json_decode((string)$json, true) ?: []);
+    $c = AI_MON_DEFAULTS;
+    foreach ($c as $k => $v) {
+        if (!isset($in[$k]) || !is_numeric($in[$k]) && !is_bool($in[$k])) continue;
+        if (substr($k, -3) === '_on') { $c[$k] = $in[$k] ? 1 : 0; continue; }
+        [$lo, $hi] = AI_MON_LIMITS[$k];
+        $c[$k] = max($lo, min($hi, (int)$in[$k]));
+    }
+    return $c;
+}
+// Linhas de métricas de um heartbeat: gpu = -1 (o servidor) e 0..n (cada GPU)
+function ai_metric_rows(array $m, int $jobsRunning): array {
+    $rows = [];
+    $mem = $m['mem'] ?? null;
+    $disk = $m['disk'] ?? null;
+    $rows[] = ['gpu' => -1, 'util' => $m['cpu_pct'] ?? null,
+               'mem_used' => $mem && $mem['total'] ? (int)round(($mem['total'] - $mem['available']) / 1048576) : null,
+               'mem_total' => $mem && $mem['total'] ? (int)round($mem['total'] / 1048576) : null,
+               'temp' => $m['cpu_temp'] ?? null, 'disk_free' => $disk && $disk['total'] ? (int)round($disk['free'] / 1048576) : null, 'procs' => $jobsRunning];
+    $per = [];
+    foreach ((array)($m['gpu_procs'] ?? []) as $p) if (isset($p['gpu'])) $per[(int)$p['gpu']] = ($per[(int)$p['gpu']] ?? 0) + 1;
+    foreach (array_values((array)($m['gpus'] ?? [])) as $i => $g) {
+        if (!is_array($g) || $i > 63) continue;
+        $rows[] = ['gpu' => $i, 'util' => $g['util'] ?? null, 'mem_used' => isset($g['mem_used']) ? (int)$g['mem_used'] : null,
+                   'mem_total' => isset($g['mem_total']) ? (int)$g['mem_total'] : null, 'temp' => $g['temp'] ?? null, 'disk_free' => null, 'procs' => $per[$i] ?? 0];
+    }
+    return $rows;
+}
+function ai_metrics_record(PDO $pdo, int $sid, array $m, int $jobsRunning, int $now): void {
+    $rows = ai_metric_rows($m, $jobsRunning);
+    $b = intdiv($now, 300) * 300;
+    $sql = [];
+    $v = [];
+    foreach ($rows as $r) {
+        $sql[] = '(?,0,?,?,?,?,?,?,?,?,?,?)';
+        array_push($v, $sid, $b, $r['gpu'], $r['util'] === null ? 0 : 1, (float)($r['util'] ?? 0), $r['util'], $r['mem_used'], $r['mem_total'], $r['temp'], $r['disk_free'], $r['procs']);
+    }
+    $pdo->prepare("INSERT INTO aiimg_metrics (server_id, res, bucket, gpu, n, util_sum, util_max, mem_used_max, mem_total, temp_max, disk_free_min, procs_max) VALUES "
+                  . implode(',', $sql) . " ON DUPLICATE KEY UPDATE n=n+VALUES(n), util_sum=util_sum+VALUES(util_sum),
+                  util_max=GREATEST(COALESCE(util_max, VALUES(util_max)), COALESCE(VALUES(util_max), util_max)),
+                  mem_used_max=GREATEST(COALESCE(mem_used_max, VALUES(mem_used_max)), COALESCE(VALUES(mem_used_max), mem_used_max)),
+                  mem_total=COALESCE(VALUES(mem_total), mem_total),
+                  temp_max=GREATEST(COALESCE(temp_max, VALUES(temp_max)), COALESCE(VALUES(temp_max), temp_max)),
+                  disk_free_min=LEAST(COALESCE(disk_free_min, VALUES(disk_free_min)), COALESCE(VALUES(disk_free_min), disk_free_min)),
+                  procs_max=GREATEST(procs_max, VALUES(procs_max))")->execute($v);
+}
+// Agregação horária (baldes de 5 min completos → 1 h) e retenção. Idempotente: refaz a hora inteira.
+function ai_metrics_rollup(PDO $pdo, array $cfg, int $now): void {
+    $to = intdiv($now, 3600) * 3600;
+    $from = (int)ai_setting($pdo, 'metrics_rolled_to', '0');
+    if (!$from) $from = (int)$pdo->query("SELECT COALESCE(MIN(bucket), 0) FROM aiimg_metrics WHERE res=0")->fetchColumn();
+    $from = intdiv(max($from, $now - 7 * 86400), 3600) * 3600;
+    if ($from < $to) {
+        $pdo->prepare("INSERT INTO aiimg_metrics (server_id, res, bucket, gpu, n, util_sum, util_max, mem_used_max, mem_total, temp_max, disk_free_min, procs_max)
+                       SELECT server_id, 1, bucket DIV 3600 * 3600 AS h, gpu, SUM(n), SUM(util_sum), MAX(util_max), MAX(mem_used_max), MAX(mem_total), MAX(temp_max),
+                              MIN(disk_free_min), MAX(procs_max) FROM aiimg_metrics WHERE res=0 AND bucket >= ? AND bucket < ? GROUP BY server_id, h, gpu
+                       ON DUPLICATE KEY UPDATE n=VALUES(n), util_sum=VALUES(util_sum), util_max=VALUES(util_max), mem_used_max=VALUES(mem_used_max),
+                              mem_total=VALUES(mem_total), temp_max=VALUES(temp_max), disk_free_min=VALUES(disk_free_min), procs_max=VALUES(procs_max)")->execute([$from, $to]);
+        ai_set_setting($pdo, 'metrics_rolled_to', (string)$to);
+    }
+    $pdo->prepare("DELETE FROM aiimg_metrics WHERE res=0 AND bucket < ?")->execute([$now - $cfg['m5_days'] * 86400]);
+    $pdo->prepare("DELETE FROM aiimg_metrics WHERE res=1 AND bucket < ?")->execute([$now - $cfg['h1_days'] * 86400]);
+    $pdo->prepare("DELETE FROM aiimg_metrics WHERE server_id NOT IN (SELECT id FROM aiimg_servers)")->execute();
+    $pdo->prepare("DELETE FROM aiimg_alerts WHERE open_key IS NULL AND resolved_at < NOW() - INTERVAL ? DAY")->execute([$cfg['alerts_days']]);
+    $pdo->prepare("DELETE FROM aiimg_service_actions WHERE requested_at < NOW() - INTERVAL 30 DAY")->execute();
+}
+// Série para os gráficos: 6h/24h com baldes de 5 min, 7d/30d/90d com baldes de 1 h
+const AI_METRIC_RANGES = ['6h' => [0, 21600], '24h' => [0, 86400], '7d' => [1, 604800], '30d' => [1, 2592000], '90d' => [1, 7776000]];
+function ai_metric_points(array $rows): array {
+    $out = [];
+    foreach ($rows as $r) {
+        $out[(string)(int)$r['gpu']][] = ['t' => (int)$r['bucket'], 'util' => (int)$r['n'] ? round($r['util_sum'] / $r['n'], 1) : null,
+            'util_max' => $r['util_max'] === null ? null : (float)$r['util_max'], 'mem' => $r['mem_used_max'] === null ? null : (int)$r['mem_used_max'],
+            'mem_total' => $r['mem_total'] === null ? null : (int)$r['mem_total'], 'temp' => $r['temp_max'] === null ? null : (float)$r['temp_max'],
+            'disk_free' => $r['disk_free_min'] === null ? null : (int)$r['disk_free_min'], 'procs' => (int)$r['procs_max']];
+    }
+    return $out;
+}
+
+// ── alertas ──
+// Condições de um servidor a partir das métricas do heartbeat. $open = chaves já abertas (histerese: um alerta
+// aberto só fecha 5 °C abaixo do limite / 2 pontos acima do espaço mínimo, para não piscar).
+function ai_alert_server(array $m, int $sid, string $name, array $cfg, array $open): array {
+    $a = [];
+    $d = $m['disk'] ?? null;
+    if ($cfg['disk_on'] && $d && !empty($d['total'])) {
+        $k = "srv:$sid:disk";
+        $pct = $d['free'] / $d['total'] * 100;
+        $gb = $d['free'] / 1073741824;
+        $hy = isset($open[$k]) ? 2 : 0;
+        if ($pct < $cfg['disk_pct'] + $hy || ($cfg['disk_gb'] && $gb < $cfg['disk_gb'] + $hy))
+            $a[$k] = ['disk', ($pct < $cfg['disk_pct'] / 2 || ($cfg['disk_gb'] && $gb < $cfg['disk_gb'] / 2)) ? 'critical' : 'warning',
+                      sprintf('%s: pouco espaço em disco — %.1f GB livres (%.0f %%)', $name, $gb, $pct)];
+    }
+    if ($cfg['gpu_temp_on'])
+        foreach (array_values((array)($m['gpus'] ?? [])) as $i => $g) {
+            $t = $g['temp'] ?? null;
+            $k = "srv:$sid:gpu$i";
+            if ($t !== null && $t >= $cfg['gpu_temp_c'] - (isset($open[$k]) ? 5 : 0))
+                $a[$k] = ['gpu_temp', $t >= $cfg['gpu_temp_c'] + 10 ? 'critical' : 'warning', sprintf('%s: GPU %d a %d °C (limite %d °C)', $name, $i, $t, $cfg['gpu_temp_c'])];
+        }
+    $t = $m['cpu_temp'] ?? null;
+    $k = "srv:$sid:cpu";
+    if ($cfg['cpu_temp_on'] && $t !== null && $t >= $cfg['cpu_temp_c'] - (isset($open[$k]) ? 5 : 0))
+        $a[$k] = ['cpu_temp', $t >= $cfg['cpu_temp_c'] + 10 ? 'critical' : 'warning', sprintf('%s: CPU a %d °C (limite %d °C)', $name, $t, $cfg['cpu_temp_c'])];
+    return $a;
+}
+// Sincroniza os alertas abertos com o prefixo dado: abre os novos, actualiza a gravidade, resolve os que passaram.
+// Escreve só quando algo muda (um alerta que continua igual não custa uma escrita por heartbeat).
+function ai_alerts_open(PDO $pdo, string $prefix): array {
+    $st = $pdo->prepare("SELECT id, open_key, severity FROM aiimg_alerts WHERE open_key LIKE ?");
+    $st->execute([addcslashes($prefix, '%_\\') . '%']);
+    return array_column($st->fetchAll(), null, 'open_key');
+}
+function ai_alerts_sync(PDO $pdo, string $prefix, array $active, ?int $sid = null, ?array $open = null): array {
+    $open = $open ?? ai_alerts_open($pdo, $prefix);
+    $new = [];
+    foreach ($active as $k => [$kind, $sev, $msg, $srv]) {
+        if (!isset($open[$k])) {
+            $pdo->prepare("INSERT IGNORE INTO aiimg_alerts (open_key, akey, server_id, kind, severity, message, first_at, last_at) VALUES (?,?,?,?,?,?,NOW(),NOW())")
+                ->execute([$k, $k, $srv ?? $sid, $kind, $sev, ai_str($msg, 255)]);
+            $new[] = $k;
+        } elseif ($open[$k]['severity'] !== $sev) {
+            $pdo->prepare("UPDATE aiimg_alerts SET severity=?, message=?, last_at=NOW(), ack_by=IF(?='critical', NULL, ack_by) WHERE id=?")
+                ->execute([$sev, ai_str($msg, 255), $sev, $open[$k]['id']]);   // piorou → volta a aparecer
+        }
+    }
+    foreach (array_diff_key($open, $active) as $o)
+        $pdo->prepare("UPDATE aiimg_alerts SET open_key=NULL, resolved_at=NOW() WHERE id=?")->execute([$o['id']]);
+    return $new;
+}
+function ai_alert_public(array $a, array $names): array {
+    return ['id' => (int)$a['id'], 'key' => $a['akey'], 'server_id' => $a['server_id'] ? (int)$a['server_id'] : null, 'server' => $a['server'] ?? null,
+            'kind' => $a['kind'], 'severity' => $a['severity'], 'message' => $a['message'], 'first_at' => $a['first_at'], 'last_at' => $a['last_at'],
+            'open' => $a['open_key'] !== null, 'resolved_at' => $a['resolved_at'], 'ack_by' => $a['ack_by'] ? ($names[(int)$a['ack_by']] ?? '') : null, 'ack_at' => $a['ack_at']];
+}
+// No máximo uma vez a cada $every s (entre todos os pedidos): true para quem ganhou a vez
+function ai_mon_turn(PDO $pdo, string $k, int $every, int $now): bool {
+    $pdo->prepare("INSERT IGNORE INTO aiimg_settings (k, v) VALUES (?, '0')")->execute([$k]);
+    $u = $pdo->prepare("UPDATE aiimg_settings SET v=? WHERE k=? AND CAST(v AS UNSIGNED) <= ?");
+    $u->execute([(string)$now, $k, $now - $every]);
+    return $u->rowCount() > 0;
+}
+// Varrimento (≤ 1/min): servidores offline, tarefas interrompidas, instalações falhadas; agregação (≤ 1/10 min)
+function ai_mon_sweep(PDO $pdo, int $now): void {
+    if (!ai_mon_turn($pdo, 'mon_sweep_at', 60, $now)) return;
+    $cfg = ai_mon_config(ai_setting($pdo, 'mon_config'));
+    $a = [];
+    if ($cfg['offline_on']) {
+        $st = $pdo->prepare("SELECT id, name, TIMESTAMPDIFF(MINUTE, last_seen, NOW()) AS m FROM aiimg_servers
+                             WHERE token_hash IS NOT NULL AND maintenance=0 AND last_seen IS NOT NULL AND last_seen < NOW() - INTERVAL ? MINUTE");
+        $st->execute([$cfg['offline_min']]);
+        foreach ($st->fetchAll() as $r)
+            $a['off:' . $r['id']] = ['offline', (int)$r['m'] >= 60 ? 'critical' : 'warning', $r['name'] . ': sem comunicação com o PK', (int)$r['id']];
+    }
+    ai_alerts_sync($pdo, 'off:', $a);
+    $a = [];
+    if ($cfg['job_on'])
+        foreach ($pdo->query("SELECT uuid, name, server_id, error FROM aiimg_jobs WHERE status='interrupted' LIMIT 200")->fetchAll() as $j)
+            $a['job:' . $j['uuid']] = ['job_interrupted', 'warning', 'Tarefa interrompida: ' . $j['name'] . ($j['error'] ? ' — ' . $j['error'] : ''), $j['server_id'] ? (int)$j['server_id'] : null];
+    ai_alerts_sync($pdo, 'job:', $a);
+    $a = [];
+    if ($cfg['install_on'])
+        foreach ($pdo->query("SELECT i.id, i.server_id, i.rid, i.mode, i.error, s.name FROM aiimg_installs i JOIN aiimg_servers s ON s.id=i.server_id
+                              WHERE i.status='failed' AND i.ended_at > NOW() - INTERVAL 7 DAY AND i.mode IN ('apply','recover','verify')
+                              AND NOT EXISTS (SELECT 1 FROM aiimg_installs d WHERE d.server_id=i.server_id AND d.rid=i.rid AND d.status='done' AND d.mode<>'dry_run' AND d.id > i.id)
+                              LIMIT 200")->fetchAll() as $i)
+            $a['inst:' . $i['id']] = ['install_failed', 'warning', "{$i['name']}: falhou {$i['rid']} ({$i['mode']})" . ($i['error'] ? ' — ' . $i['error'] : ''), (int)$i['server_id']];
+    ai_alerts_sync($pdo, 'inst:', $a);
+    // pedidos de serviço sem resposta
+    $pdo->exec("UPDATE aiimg_service_actions SET status='unknown', ended_at=NOW(), detail='o agente não respondeu em 15 min'
+                WHERE status='sent' AND sent_at < NOW() - INTERVAL 15 MINUTE");
+    if (ai_mon_turn($pdo, 'metrics_rollup_at', 600, $now)) ai_metrics_rollup($pdo, $cfg, $now);
+}
+
+// ── registos incrementais ──
+// Um pedaço do agente: {off, len (bytes do ficheiro), text}. $have = até onde o PK tem o ficheiro (null = nada).
+// Devolve [texto a acrescentar ao que está guardado, novo $have] ou null (nada de novo: pedaço repetido).
+function ai_log_merge(?int $have, $c, bool $dropProgress): ?array {
+    if (!is_array($c) || !is_string($c['text'] ?? null)) return null;
+    $off = $c['off'] ?? null;
+    $len = $c['len'] ?? null;
+    if (!is_int($off) || !is_int($len) || $off < 0 || $len < 0 || $len > 4194304) return null;
+    $have = $have ?? 0;
+    $text = $c['text'];
+    if ($off + $len <= $have) return null;   // já o tem (a resposta com o ack perdeu-se)
+    $pre = '';
+    if ($off > $have) $pre = ($have ? "\n" : '') . '[… ' . round(($off - $have) / 1024) . " KB do registo não transferidos …]\n";
+    elseif ($off < $have) $text = (string)substr($text, $have - $off);   // sobreposição: o agente reenviou de trás
+    $text = str_replace("\0", '', mb_scrub($text, 'UTF-8'));
+    if ($dropProgress) $text = preg_replace('/^##pk-progress [^\n]*(\n|$)/m', '', $text);
+    return [$pre . $text, $off + $len];
+}
+// Colunas SQL para juntar um pedaço: $col (log | err_log) com $col_total (posição no texto guardado) e $col_ack
+function ai_log_sql(string $col, string $pfx, array $merged, array &$cols, array &$vals): void {
+    [$text, $have] = $merged;
+    $cols[] = "{$pfx}_ack=?"; $vals[] = $have;
+    if ($text === '') return;
+    // o 1.º pedaço substitui o fim "antigo" (o agente ainda não sabia do log_inc); a ordem do SET importa: $col antes de _total
+    $cols[] = "$col=IF({$pfx}_total IS NULL, RIGHT(?, " . AI_LOG_KEEP . "), RIGHT(CONCAT(COALESCE($col, ''), ?), " . AI_LOG_KEEP . "))"; $vals[] = $text; $vals[] = $text;
+    $cols[] = "{$pfx}_total=COALESCE({$pfx}_total, 0)+?"; $vals[] = strlen($text);
+}
+// Leitura incremental para o browser: posições no texto guardado (bytes). Devolve só o que vem depois de $from.
+function ai_log_read(PDO $pdo, string $table, string $col, string $pfx, int $id, int $from): array {
+    $st = $pdo->prepare("SELECT {$pfx}_total AS total, LENGTH($col) AS n, IF({$pfx}_total IS NULL, $col, NULL) AS legacy,
+                         SUBSTRING(CAST($col AS BINARY), GREATEST(1, ? - (COALESCE({$pfx}_total, 0) - COALESCE(LENGTH($col), 0)) + 1), 131072) AS part
+                         FROM $table WHERE id=?");
+    $st->execute([$from, $id]);
+    $r = $st->fetch();
+    if (!$r) return ['total' => 0, 'base' => 0, 'text' => ''];
+    if ($r['total'] === null) return ['legacy' => true, 'total' => 0, 'base' => 0, 'text' => mb_scrub((string)$r['legacy'], 'UTF-8')];   // agentes antigos: o fim, substituído a cada relatório
+    $total = (int)$r['total'];
+    $base = $total - (int)$r['n'];
+    if ($from > $total) return ['reset' => true, 'total' => 0, 'base' => $base, 'text' => ''];   // o registo foi reposto: o browser recomeça
+    $part = ai_utf8_cut((string)$r['part']);
+    $start = max($from, $base);
+    return ['total' => $start + strlen($part), 'base' => $base, 'gap' => $from < $base, 'text' => mb_scrub($part, 'UTF-8'), 'more' => $start + strlen($part) < $total];
+}
+// Tira do fim os bytes de um carácter UTF-8 incompleto (corte a meio de um pedaço)
+function ai_utf8_cut(string $s): string {
+    for ($k = 1; $k <= min(4, strlen($s)); $k++) {
+        $b = ord($s[strlen($s) - $k]);
+        if ($b < 0x80) return $s;
+        if ($b >= 0xC0) { $n = $b < 0xE0 ? 2 : ($b < 0xF0 ? 3 : 4); return $k >= $n ? $s : substr($s, 0, -$k); }
+    }
+    return $s;
+}
+
 // ── Escalonador leve (PK) ──────────────────────────────────────────────────────────────────────────────
 // Visão global: em cada heartbeat o PK planeia TODAS as tarefas em fila contra o último estado de todos os
 // servidores (ai_sched_plan) e reserva cada uma para o melhor servidor; a reserva desconta CPUs, memória, disco e
@@ -1451,7 +1758,7 @@ function ai_sched_server_view(array $s, array $rt, array $m, array $cap, int $pe
     $free = array_values(array_unique(array_map('intval', array_filter(array_slice(is_array($cap['free_gpus'] ?? null) ? $cap['free_gpus'] : [], 0, 64), 'is_numeric'))));
     $cv = ai_sched_cache_view(ai_sched_norm_cached($rt['storage']['cached'] ?? null));
     foreach ((array)($rt['models']['items'] ?? []) as $mo) if (!empty($mo['name'])) $cv['models'][$mo['name']][] = (string)($mo['version'] ?? '');
-    $disk = $rt['storage']['disk']['free'] ?? ($m['disk']['free'] ?? null);
+    $disk = $rt['storage']['disk']['free'] ?? ($m['disk']['free'] ?? null);   // pasta de dados do agente (arredondado a 256 MiB)
     $max = (int)ai_n($cap['max'] ?? 0, 0, 64);
     $run = (int)ai_n($cap['running'] ?? 0, 0, 1000) + $pending;
     return ['id' => (int)$s['id'], 'name' => (string)($s['name'] ?? ''), 'owner_id' => (int)$s['owner_id'], 'maintenance' => !empty($s['maintenance']),
@@ -1918,7 +2225,7 @@ if (str_starts_with($action, 'agent_')) {
     // Installation Manager: relatórios das operações e o próximo pedido aprovado (um de cada vez por servidor)
     if (in_array('recipes', $feat, true) && empty($in['status_only'])) {
         $res['install_ack'] = [];
-        $get = $pdo->prepare("SELECT * FROM aiimg_installs WHERE id=? AND server_id=?");
+        $get = $pdo->prepare("SELECT id, status, mode, rid, version, log_ack FROM aiimg_installs WHERE id=? AND server_id=?");
         foreach (array_slice(is_array($in['installs'] ?? null) ? $in['installs'] : [], 0, 20) as $r) {
             if (!is_array($r) || !($iid = (int)($r['id'] ?? 0))) continue;
             $get->execute([$iid, $sid]);
@@ -1929,6 +2236,14 @@ if (str_starts_with($action, 'agent_')) {
             $pg = is_array($r['progress'] ?? null) ? ['pct' => ai_n($r['progress']['pct'] ?? null, 0, 100), 'msg' => ai_s($r['progress']['msg'] ?? '', 120)] : null;
             $log = is_string($r['log'] ?? null) ? mb_substr($r['log'], -60000) : null;
             $fin = $st !== 'running';
+            $lc = $lv = [];
+            if (is_array($r['logs'] ?? null)) {   // log_inc: só o que falta
+                $log = null;
+                $have = $row['log_ack'] === null ? null : (int)$row['log_ack'];
+                if ($mg = ai_log_merge($have, $r['logs']['out'] ?? null, false)) { ai_log_sql('log', 'log', $mg, $lc, $lv); $have = $mg[1]; }
+                if ($have !== null) $res['log_ack']["inst:$iid"] = ['out' => $have];
+                if ($lc) $pdo->prepare("UPDATE aiimg_installs SET " . implode(', ', $lc) . " WHERE id=?")->execute(array_merge($lv, [$iid]));
+            }
             $result = $fin && is_array($r['result'] ?? null) ? ai_clean_json(ai_norm_tree($r['result']), 200000) : null;
             $err = $fin && $st === 'failed' ? ai_str(is_array($r['result'] ?? null) ? ($r['result']['error'] ?? 'falhou') : 'falhou', 500) : null;
             $pdo->prepare("UPDATE aiimg_installs SET status=?, progress_json=COALESCE(?, progress_json), log=COALESCE(?, log), result_json=COALESCE(?, result_json),
@@ -1965,10 +2280,45 @@ if (str_starts_with($action, 'agent_')) {
     // Job Manager distribuído: reconciliação dos relatórios, cancelamentos e atribuições (só agentes 2.4+)
     if (in_array('jobs', $feat, true) && empty($in['status_only'])) {
         ai_jobs_expire($pdo);
-        $res += ai_jobs_poll($pdo, $s, $in, $runtime ? (json_decode($runtime, true) ?: []) : ($s['runtime_json'] ? (json_decode($s['runtime_json'], true) ?: []) : []));
+        $jp = ai_jobs_poll($pdo, $s, $in, $runtime ? (json_decode($runtime, true) ?: []) : ($s['runtime_json'] ? (json_decode($s['runtime_json'], true) ?: []) : []));
+        if (isset($jp['log_ack'])) { $res['log_ack'] = ($res['log_ack'] ?? []) + $jp['log_ack']; unset($jp['log_ack']); }
+        $res += $jp;
         if (!empty($res['sched_fast'])) $res['interval'] = min($res['interval'], 5);   // baixa latência das tarefas interactivas (agente 2.5+: mínimo 5 s)
         unset($res['sched_fast']);
     }
+    // Supervisão: métricas agregadas (1 upsert), alertas deste servidor, serviços, registos incrementais
+    if (empty($in['status_only'])) {
+        $now = time();
+        $nm = ai_norm_metrics($in['metrics'] ?? null);
+        if ($nm) {
+            $running = count(array_filter((array)($in['jobs'] ?? []), fn($j) => is_array($j) && ($j['status'] ?? '') === 'running'));
+            ai_metrics_record($pdo, $sid, $nm, $running, $now);
+            $mc = ai_mon_config(ai_setting($pdo, 'mon_config'));
+            $open = ai_alerts_open($pdo, "srv:$sid:");
+            $act = [];
+            foreach (ai_alert_server($nm, $sid, (string)$s['name'], $mc, $open) as $k => [$kind, $sev, $msg]) $act[$k] = [$kind, $sev, $msg, $sid];
+            ai_alerts_sync($pdo, "srv:$sid:", $act, $sid, $open);
+        }
+        if (in_array('services', $feat, true)) {
+            $done = [];
+            $up = $pdo->prepare("UPDATE aiimg_service_actions SET status=?, detail=?, ended_at=NOW() WHERE id=? AND server_id=? AND status IN ('queued','sent')");
+            foreach (array_slice(is_array($in['service_results'] ?? null) ? $in['service_results'] : [], 0, 20) as $x) {
+                if (!is_array($x) || !($id = (int)($x['id'] ?? 0))) continue;
+                $st = in_array($x['status'] ?? '', ['done', 'failed', 'refused'], true) ? $x['status'] : 'failed';
+                $up->execute([$st, ai_str($x['detail'] ?? '', 300), $id, $sid]);
+                if ($up->rowCount()) ai_history($pdo, $sid, 'service', null, null, ai_str("reinício de " . ($x['service'] ?? '?') . ": $st — " . ($x['detail'] ?? ''), 255));
+                $done[] = $id;
+            }
+            if ($done) $res['service_ack'] = $done;
+            $q = $pdo->prepare("SELECT id, service, force_restart FROM aiimg_service_actions WHERE server_id=? AND status IN ('queued','sent') ORDER BY id LIMIT 5");
+            $q->execute([$sid]);
+            foreach ($q->fetchAll() as $a) $res['service_actions'][] = ['id' => (int)$a['id'], 'service' => $a['service'], 'force' => (bool)(int)$a['force_restart']];
+            if (!empty($res['service_actions']))
+                $pdo->prepare("UPDATE aiimg_service_actions SET status='sent', sent_at=COALESCE(sent_at, NOW()) WHERE server_id=? AND status='queued'")->execute([$sid]);
+        }
+        ai_mon_sweep($pdo, $now);
+    }
+    if (in_array('log_inc', $feat, true)) $res['log_inc'] = 1;
     ai_pk_tick();
     ai_json($res);
 }
@@ -2209,7 +2559,16 @@ function ai_job_apply(PDO $pdo, int $sid, ?array $job, ?array $run, array $r, ar
     foreach ($d['set'] as $k => $v) { $cols[] = "$k=?"; $vals[] = $v; }
     $pg = ai_norm_progress($r['progress'] ?? null);   // pct, msg, step/total, eta, métricas
     if ($pg) { $cols[] = 'progress_json=?'; $vals[] = json_encode($pg, JSON_UNESCAPED_UNICODE); }
-    if (is_string($r['log'] ?? null)) { $cols[] = 'log=?'; $vals[] = mb_substr($r['log'], -60000); }
+    if (is_array($r['logs'] ?? null)) {   // agente com log_inc: só o que falta, por offsets; o PK confirma até onde tem
+        $ack = [];
+        foreach (['out' => ['log', 'log', true], 'err' => ['err_log', 'err', false]] as $stream => [$col, $pfx, $drop]) {
+            $have = isset($job["{$pfx}_ack"]) ? (int)$job["{$pfx}_ack"] : null;
+            $mg = isset($r['logs'][$stream]) ? ai_log_merge($have, $r['logs'][$stream], $drop) : null;
+            if ($mg) { ai_log_sql($col, $pfx, $mg, $cols, $vals); $have = $mg[1]; }
+            if ($have !== null) $ack[$stream] = $have;
+        }
+        if ($ack) $out['log_ack']["job:$rid"] = $ack;
+    } elseif (is_string($r['log'] ?? null)) { $cols[] = 'log=?'; $vals[] = mb_substr($r['log'], -60000); }   // agentes antigos: o fim, substituído
     if ($fin && is_array($r['result'] ?? null) && ($res = ai_clean_json(ai_norm_tree($r['result']), 200000)) !== null) { $cols[] = 'result_json=?'; $vals[] = $res; }
     if (isset($r['exit_code']) && is_numeric($r['exit_code'])) { $cols[] = 'exit_code=?'; $vals[] = (int)$r['exit_code']; }
     if (is_array($r['gpus'] ?? null) && !$fin && ($g = array_values(array_unique(array_map('intval', array_filter(array_slice($r['gpus'], 0, 16), fn($x) => is_numeric($x) && $x >= 0 && $x < 64)))))) {
@@ -2236,7 +2595,7 @@ function ai_jobs_poll(PDO $pdo, array $s, array $in, array $rt): array {
     $reps = [];
     foreach (array_slice(is_array($in['djobs'] ?? null) ? array_values($in['djobs']) : [], 0, 50) as $r)
         if (is_array($r) && preg_match(AI_JOB_RUN, (string)($r['run_id'] ?? ''))) $reps[$r['run_id']] = $r;
-    $gJob = $pdo->prepare("SELECT * FROM aiimg_jobs WHERE uuid=?");
+    $gJob = $pdo->prepare("SELECT " . AI_JOB_COLS . ", log_ack, err_ack FROM aiimg_jobs WHERE uuid=?");   // sem os registos (até 256 KB cada)
     $gRun = $pdo->prepare("SELECT * FROM aiimg_job_runs WHERE run_id=?");
     foreach ($reps as $rid => $r) {
         $gJob->execute([(string)($r['uuid'] ?? '')]);
@@ -2244,7 +2603,7 @@ function ai_jobs_poll(PDO $pdo, array $s, array $in, array $rt): array {
         ai_job_apply($pdo, $sid, $gJob->fetch() ?: null, $gRun->fetch() ?: null, $r, $out, $stats);
     }
     // execuções actuais deste servidor que o agente não reportou
-    $q = $pdo->prepare("SELECT * FROM aiimg_jobs WHERE server_id=? AND status IN ('assigned','running') AND run_id IS NOT NULL");
+    $q = $pdo->prepare("SELECT " . AI_JOB_COLS . ", log_ack, err_ack FROM aiimg_jobs WHERE server_id=? AND status IN ('assigned','running') AND run_id IS NOT NULL");
     $q->execute([$sid]);
     $pending = 0;
     foreach ($q->fetchAll() as $j) {
@@ -2421,6 +2780,7 @@ switch ($action) {
         $disk = ai_disk_version();
         $last = ai_last_events($pdo);
         ai_jobs_expire($pdo);
+        ai_mon_sweep($pdo, time());   // offline / interrompidas / instalações falhadas (no máximo 1×/min)
         $owners = array_map('intval', array_column($rows, 'owner_id', 'id'));
         $jobs = array_map(fn($j) => ai_job_public($j, $names, $uid, $isAdmin, $owners),
                           $pdo->query("SELECT " . AI_JOB_COLS . " FROM aiimg_jobs WHERE status IN ('queued','assigned','running','interrupted') OR id > (SELECT COALESCE(MAX(id), 0) - 300 FROM aiimg_jobs) ORDER BY id DESC LIMIT 500")->fetchAll());
@@ -2433,6 +2793,12 @@ switch ($action) {
                  'recipes' => ai_recipes_public($pdo, $names), 'disk_recipes' => ai_disk_recipes($pdo), 'install_state' => (object)ai_install_state($pdo),
                  'installs' => array_map(fn($i) => ai_install_public($i, $names), $pdo->query("SELECT " . AI_INSTALL_COLS . " FROM aiimg_installs ORDER BY id DESC LIMIT 150")->fetchAll()),
                  'jobs' => $jobs, 'job_lease' => AI_JOB_LEASE, 'sched' => ai_sched_config(ai_setting($pdo, 'sched_config')),
+                 'mon_config' => ai_mon_config(ai_setting($pdo, 'mon_config')),
+                 'alerts' => array_map(fn($a) => ai_alert_public($a, $names), $pdo->query("SELECT a.*, s.name AS server FROM aiimg_alerts a LEFT JOIN aiimg_servers s ON s.id=a.server_id
+                              WHERE a.open_key IS NOT NULL ORDER BY a.severity='warning', a.first_at DESC LIMIT 100")->fetchAll()),
+                 'service_actions' => array_map(fn($x) => ['id' => (int)$x['id'], 'server_id' => (int)$x['server_id'], 'service' => $x['service'], 'status' => $x['status'],
+                              'requested_by' => $names[(int)$x['requested_by']] ?? '', 'requested_at' => $x['requested_at'], 'ended_at' => $x['ended_at'], 'detail' => $x['detail']],
+                              $pdo->query("SELECT * FROM aiimg_service_actions WHERE requested_at > NOW() - INTERVAL 1 DAY OR status IN ('queued','sent') ORDER BY id DESC LIMIT 50")->fetchAll()),
                  'pk_cpu' => ai_pk_stats(), 'is_admin' => $isAdmin]);
     }
     case 'pk_cpu':
@@ -2654,11 +3020,77 @@ switch ($action) {
     case 'install_get': {
         $i = ai_install_row($pdo, (int)($_GET['id'] ?? 0));
         ai_server($pdo, (int)$i['server_id'], $uid, $isAdmin, false);
-        ai_json(['install' => ai_install_public($i, ai_names($pdo)) + ['log' => (string)$i['log'], 'result' => $i['result_json'] ? json_decode($i['result_json'], true) : null]]);
+        ai_json(['install' => ai_install_public($i, ai_names($pdo)) + ['log' => $i['log_total'] === null ? (string)$i['log'] : null, 'log_inc' => $i['log_total'] !== null, 'result' => $i['result_json'] ? json_decode($i['result_json'], true) : null]]);
     }
 
     // ── servidores ──
     // ── Job Manager distribuído ──
+    // ── Supervisão ──
+    case 'monitor': {   // alertas (abertos + resolvidos nas últimas 48 h) e configuração
+        ai_mon_sweep($pdo, time());
+        $names = ai_names($pdo);
+        $al = $pdo->query("SELECT a.*, s.name AS server FROM aiimg_alerts a LEFT JOIN aiimg_servers s ON s.id=a.server_id
+                           WHERE a.open_key IS NOT NULL OR a.resolved_at > NOW() - INTERVAL 48 HOUR ORDER BY a.open_key IS NULL, a.severity='warning', a.first_at DESC LIMIT 300")->fetchAll();
+        ai_json(['alerts' => array_map(fn($a) => ai_alert_public($a, $names), $al), 'config' => ai_mon_config(ai_setting($pdo, 'mon_config')),
+                 'defaults' => AI_MON_DEFAULTS, 'is_admin' => $isAdmin]);
+    }
+    case 'monitor_config': {
+        if ($method !== 'POST') ai_err(405, 'POST');
+        ai_need_admin($isAdmin);
+        $c = ai_mon_config(ai_body()['config'] ?? []);
+        ai_set_setting($pdo, 'mon_config', json_encode($c));
+        ai_set_setting($pdo, 'mon_sweep_at', '0');   // reavalia já
+        ai_json(['ok' => true, 'config' => $c]);
+    }
+    case 'alert_ack': {   // "visto": deixa de contar como novo; continua aberto até a condição passar
+        if ($method !== 'POST') ai_err(405, 'POST');
+        $in = ai_body();
+        $st = $pdo->prepare("SELECT id, server_id FROM aiimg_alerts WHERE id=? AND open_key IS NOT NULL");
+        $st->execute([(int)($in['id'] ?? 0)]);
+        $a = $st->fetch();
+        if (!$a) ai_err(404, 'Alerta não encontrado ou já resolvido');
+        if ($a['server_id']) ai_server($pdo, (int)$a['server_id'], $uid, $isAdmin); else ai_need_admin($isAdmin);
+        $pdo->prepare("UPDATE aiimg_alerts SET ack_by=?, ack_at=NOW() WHERE id=?")->execute([$uid, $a['id']]);
+        ai_json(['ok' => true]);
+    }
+    case 'metrics': {   // série de um servidor: ?server_id=&range=6h|24h|7d|30d|90d
+        $s = ai_server($pdo, (int)($_GET['server_id'] ?? 0), $uid, $isAdmin, false);
+        $rg = AI_METRIC_RANGES[$_GET['range'] ?? '24h'] ?? AI_METRIC_RANGES['24h'];
+        $st = $pdo->prepare("SELECT bucket, gpu, n, util_sum, util_max, mem_used_max, mem_total, temp_max, disk_free_min, procs_max FROM aiimg_metrics
+                             WHERE server_id=? AND res=? AND bucket >= ? ORDER BY gpu, bucket");
+        $st->execute([$s['id'], $rg[0], time() - $rg[1]]);
+        ai_json(['server_id' => (int)$s['id'], 'res' => $rg[0] ? 3600 : 300, 'from' => time() - $rg[1], 'series' => (object)ai_metric_points($st->fetchAll())]);
+    }
+    case 'job_log': {   // incremental: ?uuid=&stream=out|err&from=<posição> → só o texto novo
+        $j = ai_job_row($pdo, (string)($_GET['uuid'] ?? ''), $uid, $isAdmin);
+        $err = ($_GET['stream'] ?? 'out') === 'err';
+        $r = ai_log_read($pdo, 'aiimg_jobs', $err ? 'err_log' : 'log', $err ? 'err' : 'log', (int)$j['id'], max(0, (int)($_GET['from'] ?? 0)));
+        ai_json($r + ['live' => in_array($j['status'], ['assigned', 'running'], true)]);
+    }
+    case 'install_log': {
+        $i = ai_install_row($pdo, (int)($_GET['id'] ?? 0));
+        ai_server($pdo, (int)$i['server_id'], $uid, $isAdmin, false);
+        $r = ai_log_read($pdo, 'aiimg_installs', 'log', 'log', (int)$i['id'], max(0, (int)($_GET['from'] ?? 0)));
+        ai_json($r + ['live' => in_array($i['status'], ['queued', 'sent', 'running'], true)]);
+    }
+    case 'service_request': {   // reiniciar um serviço autorizado pelo próprio servidor (o agente valida de novo)
+        if ($method !== 'POST') ai_err(405, 'POST');
+        $in = ai_body();
+        $s = ai_server($pdo, (int)($in['server_id'] ?? 0), $uid, $isAdmin);
+        $svc = (string)($in['service'] ?? '');
+        if (!isset(AI_SERVICES[$svc])) ai_err(422, 'Serviço desconhecido');
+        if ($svc !== 'agent') ai_need_admin($isAdmin);   // serviços do sistema: só administradores
+        $rt = $s['runtime_json'] ? (json_decode($s['runtime_json'], true) ?: []) : [];
+        $known = array_column($rt['services'] ?? [], null, 'id');
+        if (empty($known[$svc]['allowed'])) ai_err(409, 'Este servidor não autoriza reiniciar ' . AI_SERVICES[$svc] . ' (no servidor: agent.json → allow_services).');
+        $st = $pdo->prepare("SELECT 1 FROM aiimg_service_actions WHERE server_id=? AND service=? AND status IN ('queued','sent')");
+        $st->execute([$s['id'], $svc]);
+        if ($st->fetchColumn()) ai_err(409, 'Já há um pedido pendente para este serviço.');
+        $pdo->prepare("INSERT INTO aiimg_service_actions (server_id, service, force_restart, requested_by) VALUES (?,?,?,?)")
+            ->execute([$s['id'], $svc, (int)(!empty($in['force']) && $svc === 'docker'), $uid]);
+        ai_history($pdo, (int)$s['id'], 'service', null, null, ai_str('reinício de ' . AI_SERVICES[$svc] . ' pedido por ' . (ai_names($pdo)[$uid] ?? "user$uid"), 255));
+        ai_json(['ok' => true, 'id' => (int)$pdo->lastInsertId()]);
+    }
     case 'sched_config': {   // configuração do escalonador (limites de concorrência, reservas para interactivas…)
         if ($method === 'POST') {
             ai_need_admin($isAdmin);
@@ -2785,7 +3217,8 @@ switch ($action) {
         $owners = $pdo->query("SELECT id, owner_id FROM aiimg_servers")->fetchAll(PDO::FETCH_KEY_PAIR);
         $owners = array_map('intval', $owners);
         $out = ai_job_public($j, ai_names($pdo), $uid, $isAdmin, $owners);
-        $out['log'] = $j['log'];
+        $out['log'] = $j['log_total'] === null ? $j['log'] : null;   // incremental: job_log (agentes antigos: o fim, aqui)
+        $out['log_inc'] = $j['log_total'] !== null || $j['err_total'] !== null;
         $out['result'] = $j['result_json'] ? json_decode($j['result_json'], true) : null;
         $st = $pdo->prepare("SELECT * FROM aiimg_job_runs WHERE job_id=? ORDER BY assigned_at, attempt");
         $st->execute([$j['id']]);

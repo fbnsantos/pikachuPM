@@ -14,6 +14,8 @@ echo "== Job Manager (validação, correspondência, reconciliação) =="
 php tests/aiimage/test_jobs.php || rc=1
 echo "== escalonador (plano global, reservas, categorias, preempção) =="
 php tests/aiimage/test_sched.php || rc=1
+echo "== supervisão (métricas, alertas, registos incrementais) =="
+php tests/aiimage/test_monitor.php || rc=1
 echo "== executor genérico (pacote pkdemo, processos reais) =="
 python3 -I tests/aiimage/test_executor.py || rc=1
 echo "== Installation Manager (receitas reais, ferramentas de sistema simuladas) =="

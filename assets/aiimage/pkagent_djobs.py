@@ -191,7 +191,11 @@ def report():
         if r.get("gpus"):
             e["gpus"] = r["gpus"]   # as GPUs que o agente usou (o escalonador do PK conta-as como ocupadas)
         if r.get("local_id") and r["status"] != "rejected":
-            e["log"] = job_log(r["local_id"], LOG_FINAL if fin else LOG_RUNNING)
+            if pkagent_tasks.LOG_INC["on"]:   # só o que o PK ainda não tem (stdout e stderr separados, por offsets)
+                e["logs"] = pkagent_tasks.log_chunks("job:" + r["run_id"], {"out": pkagent_tasks.jpath(r["local_id"], "log"),
+                                                                          "err": pkagent_tasks.jpath(r["local_id"], "err")}, fin)
+            else:
+                e["log"] = job_log(r["local_id"], LOG_FINAL if fin else LOG_RUNNING)
             if fin:
                 e["result"] = _result(r)
         out.append(e)

@@ -18,6 +18,7 @@ de saúde e rollback, e o carregamento dos módulos. Tudo o resto está em módu
   pkagent_plugins.py   plugins de processamento (vêm nos pacotes; correm como trabalhos)
   pkagent_executor.py  executor genérico: parâmetros validados, python / venv / docker, recursos e limites
   pkagent_runner.py    corre o plugin dentro do processo do trabalho (só biblioteca padrão)
+  pkagent_services.py  reinício de serviços autorizados (agente; docker/containerd/nvidia-persistenced só se autorizados)
   pk_aiimage_worker.py linha de comandos para trabalhos, plugins e modelos
 
 O instalador descarregado do PK é este ficheiro com os módulos embebidos (BUNDLE); no 1.º arranque são
@@ -63,7 +64,7 @@ RUN_AS = "__PK_RUN_AS__"
 RELEASE_PUBKEY = "__PK_PUBKEY__"      # chave pública Ed25519 (base64) das releases; fixada no agent.json
 BUNDLE = "__PK_BUNDLE__"              # módulos embebidos (base64 de JSON {nome: base64}); vazio numa release
 
-VERSION = "2.5.0"                     # tem de mudar em cada release (o PK recusa versões repetidas)
+VERSION = "2.6.0"                     # tem de mudar em cada release (o PK recusa versões repetidas)
 REQUIRES_PYTHON = "3.6"
 REQUIRES_PLATFORM = "linux"
 REQUIRES_FREE_MB = 50

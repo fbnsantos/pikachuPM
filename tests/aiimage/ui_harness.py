@@ -52,10 +52,13 @@ MOCK = {
             last_error={"at": "2026-12-16 09:00:00", "type": "rollback", "version": "1.9.9", "detail": "2.0.0-rc sem confirmação em 300 s"},
             metrics={"cpu_pct": 37.5, "load": [3.1, 2.4, 1.9], "cores": 16, "mem": {"total": 68719476736, "available": 30000000000},
                      "disk": {"free": 400e9, "total": 1000e9}, "python": "3.12.3",
-                     "gpus": [{"name": "NVIDIA RTX 4090", "util": 88, "mem_used": 20000, "mem_total": 24564, "temp": 71, "power_w": 380}, {"name": "NVIDIA RTX 4090", "util": 0, "mem_used": 300, "mem_total": 24564, "temp": 35, "power_w": 22}]},
+                     "gpus": [{"name": "NVIDIA RTX 4090", "util": 88, "mem_used": 20000, "mem_total": 24564, "temp": 87, "power_w": 380}, {"name": "NVIDIA RTX 4090", "util": 0, "mem_used": 300, "mem_total": 24564, "temp": 35, "power_w": 22}],
+                     "cpu_temp": 64, "gpu_procs": [{"pid": 4242, "name": "python3", "mem": 19500, "gpu": 0}, {"pid": 990, "name": "Xorg", "mem": 300, "gpu": 1}]},
             runtime={"busy": {"busy": True, "jobs": 2, "gpu_procs": 1, "per_gpu": {"0": {"procs": 1, "mem": 20000}},
                               "reserved": {"gpus": [0], "cpus": 16, "mem_mb": 65536, "vram_mb": 20480, "jobs": 1}},
-                     "features": ["packages", "plugins", "delta", "inventory", "maintenance", "reserve", "recipes", "jobs"],
+                     "features": ["packages", "plugins", "delta", "inventory", "maintenance", "reserve", "recipes", "jobs", "log_inc", "services"],
+                     "services": [{"id": "agent", "title": "Agente PK", "allowed": True, "state": "active"}, {"id": "docker", "title": "Docker", "allowed": True, "state": "active"},
+                                  {"id": "containerd", "title": "containerd", "allowed": False, "state": None}],
                      "packages": {"imgtools": {"version": "1.0.0", "active": True, "failed": []}},
                      "plugins": [{"id": "imgtools.image_stats", "version": "1.0.0", "kind": "infer", "description": "Conta imagens por formato"}] + PKDEMO,
                      "install": {"mode": "system", "kill_mode": "control-group", "systemd": True},
@@ -152,6 +155,21 @@ MOCK["jobs"] = [
     _J(id=3, uuid="2c3d4e5f-6a7b-4c8d-9e0f-1a2b3c4d5e6f", name="avaliação", status="failed", error="o plugin terminou com o código 1", attempts=3, failures=3, max_attempts=3, ended_at="2026-12-17 08:00:00", can_manage=False),
 ]
 MOCK["job_lease"] = 300
+MOCK["mon_config"] = {"offline_on": 1, "offline_min": 5, "disk_on": 1, "disk_pct": 10, "disk_gb": 20, "gpu_temp_on": 1, "gpu_temp_c": 85, "cpu_temp_on": 1, "cpu_temp_c": 90,
+                      "install_on": 1, "job_on": 1, "m5_days": 2, "h1_days": 90, "alerts_days": 30}
+MOCK["alerts"] = [{"id": 1, "key": "srv:1:gpu0", "server_id": 1, "server": "gpu-01", "kind": "gpu_temp", "severity": "warning", "message": "gpu-01: GPU 0 a 87 °C (limite 85 °C)",
+                   "first_at": "2026-12-17 09:40:00", "last_at": "2026-12-17 09:40:00", "open": True, "resolved_at": None, "ack_by": None, "ack_at": None},
+                  {"id": 2, "key": "off:2", "server_id": 2, "server": "cpu-02", "kind": "offline", "severity": "critical", "message": "cpu-02: sem comunicação com o PK",
+                   "first_at": "2026-12-17 08:00:00", "last_at": "2026-12-17 08:00:00", "open": True, "resolved_at": None, "ack_by": "admin", "ack_at": "2026-12-17 08:05:00"},
+                  {"id": 3, "key": "job:8a7b6c5d", "server_id": 1, "server": "gpu-01", "kind": "job_interrupted", "severity": "warning", "message": "Tarefa interrompida: treino yolo — sem notícias",
+                   "first_at": "2026-12-17 09:10:00", "last_at": "2026-12-17 09:10:00", "open": True, "resolved_at": None, "ack_by": None, "ack_at": None}]
+MOCK["service_actions"] = [{"id": 5, "server_id": 1, "service": "agent", "status": "done", "requested_by": "admin", "requested_at": "2026-12-17 09:00:00", "ended_at": "2026-12-17 09:00:20", "detail": "agente reiniciado (pid 4321)"}]
+import math
+_t0 = int(time.time()) // 300 * 300
+SERIES = {"-1": [{"t": _t0 - i * 300, "util": round(40 + 30 * math.sin(i / 8), 1), "util_max": 90, "mem": 30000 + i * 40, "mem_total": 65536, "temp": 55 + (i % 7),
+                  "disk_free": 400000 - i * 50, "procs": 2} for i in range(288, -1, -1) if not 100 < i < 110],
+          "0": [{"t": _t0 - i * 300, "util": round(70 + 25 * math.sin(i / 5), 1), "util_max": 99, "mem": 18000 + (i % 30) * 50, "mem_total": 24564, "temp": 70 + (i % 18), "disk_free": None, "procs": 1}
+                for i in range(288, -1, -1)]}
 MOCK["sched"] = {"limits": {"interactive": 0, "batch": 4, "training": 0}, "per_user": {"interactive": 4, "batch": 0, "training": 2},
                  "per_server": {"interactive": 0, "batch": 0, "training": 1}, "reserve_gpus": 0, "preempt_after": 30,
                  "handoff": {"interactive": 10, "batch": 90, "training": 180}, "aging_min": 15, "stale_s": 120}
@@ -167,18 +185,23 @@ html = """<!doctype html><html><head><meta charset="utf-8"><title>AI Image (simu
 <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/bootstrap-icons@1.11.3/font/bootstrap-icons.min.css">
 <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.0/dist/js/bootstrap.bundle.min.js"></script>
 <script>
-window.__calls = []; const MOCK = %s, HIST = %s, INST = %s, JOBS = %s;
+window.__calls = []; const MOCK = %s, HIST = %s, INST = %s, JOBS = %s, SERIES = %s;
 window.fetch = async (url, opt) => { window.__calls.push([url, opt && opt.body]);
   const a = new URL(url, location.href).searchParams.get('action');
   const q = new URL(url, location.href).searchParams;
   const body = a === 'list' ? MOCK : a === 'history' ? HIST : a === 'install_get' ? {install: INST[q.get('id')]} : a === 'install_create' ? {ok: true, id: 8, status: 'queued'}
     : a === 'sched_config' && !(opt && opt.body) ? {config: MOCK.sched, categories: ['interactive', 'batch', 'training']}
     : a === 'sched_config' ? {ok: true, config: JSON.parse(opt.body).config}
-    : a === 'job_get' ? {job: JOBS[q.get('uuid')]} : a === 'job_create' ? {ok: true, uuid: '3f1c2b9a-7d4e-4a1b-9c2d-1e2f3a4b5c6d', id: 8} : {ok: true};
+    : a === 'metrics' ? {server_id: 1, res: 300, from: Math.floor(Date.now() / 1000) - 86400, series: SERIES}
+    : a === 'job_log' || a === 'install_log' ? (() => { const all = (q.get('stream') === 'err' ? 'aviso: memória\\n'.repeat(3) : 'linha de saída\\n'.repeat(40)); const from = +q.get('from');
+        window.__logs = (window.__logs || 0) + 1; const chunk = from === 0 ? all : (window.__logs %% 2 ? 'linha nova ' + window.__logs + '\\n' : '');
+        window.__tot = (from === 0 ? 0 : from) + new TextEncoder().encode(chunk).length; return {total: window.__tot, base: 0, text: chunk, live: true}; })()
+    : a === 'monitor' ? {config: MOCK.mon_config, alerts: MOCK.alerts, is_admin: true}
+    : a === 'job_get' ? {job: Object.assign({log_inc: true, log: null}, JOBS[q.get('uuid')])} : a === 'job_create' ? {ok: true, uuid: '3f1c2b9a-7d4e-4a1b-9c2d-1e2f3a4b5c6d', id: 8} : {ok: true};
   return {ok: true, status: 200, json: async () => body}; };
 window.onerror = (m, s, l) => { document.title = 'ERR ' + m + ' @' + l; };
 </script></head><body><header style="background:#ffcc00;padding:10px">Cabeçalho do PK (simulado)</header><main style="padding:20px">%s</main></body></html>
-""" % (json.dumps(MOCK), json.dumps(HIST), json.dumps(INST), json.dumps(JOBS), tab)
+""" % (json.dumps(MOCK), json.dumps(HIST), json.dumps(INST), json.dumps(JOBS), json.dumps(SERIES), tab)
 
 root = tempfile.mkdtemp(prefix="aiimg-ui-")
 shutil.copytree(os.path.join(REPO, "assets", "aiimage", "app"), os.path.join(root, "assets", "aiimage", "app"))

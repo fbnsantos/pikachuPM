@@ -75,8 +75,15 @@ DJTEST = {"package.json": json.dumps({"name": "djtest", "version": "1.0.0", "des
 def slow(params, ctx):
     n = float(params.get("secs", 5))
     t0 = time.time()
+    k = 0
     while time.time() - t0 < n:
         ctx.progress(100.0 * (time.time() - t0) / n, "a trabalhar")
+        for _ in range(int(params.get("chatty", 0))):   # muita saída (registos incrementais)
+            k += 1
+            print("linha %06d çãé " % k + "x" * 60, flush=True)
+            if k % 10 == 0:
+                import sys
+                print("aviso %d" % k, file=sys.stderr, flush=True)
         open(os.path.join(ctx.workdir, "checkpoint.txt"), "w").write(str(time.time()))
         time.sleep(0.5)
     return {"ok": True, "uuid": ctx.uuid, "run_id": ctx.run_id, "inputs": ctx.inputs, "outputs": ctx.outputs,
@@ -128,7 +135,7 @@ ok(all(upd.re.match(upd.FLAT_NAME, n) for n in AGENT_FILES), "nomes dos ficheiro
 # ── PK simulado (contrato de agent_poll / agent_release_file / agent_update / agent_package_file) ──
 S = {}
 PUB = None
-SLOW = ("packages", "plugins", "storage", "models", "install", "inventory")
+SLOW = ("packages", "plugins", "storage", "models", "install", "inventory", "services")
 
 
 def reset():
@@ -136,7 +143,8 @@ def reset():
     S.update(target=None, failed=None, history=[], proto=None, release_sha=None, clear=None, rel={}, body={},
              pkgs={}, clear_pkg=False, slow={}, dig={}, raw=[], maint=None, refresh=False,
              inst_offer=[], inst_rep={}, inst_seen=[],
-             dj_rep={}, dj_seen=[], dj_bodies=[], job_offers=[], job_cancel=[], job_abort=[], down=False)
+             dj_rep={}, dj_seen=[], dj_bodies=[], job_offers=[], job_cancel=[], job_abort=[], down=False,
+             log_inc=False, logs={}, log_sent=0, drop_ack=0, svc_actions=[], svc_results={}, services=None)
 
 
 def fill(t):
@@ -224,9 +232,40 @@ class H(http.server.BaseHTTPRequestHandler):
             fin = [r["run_id"] for r in b.get("djobs") or [] if r["status"] not in ("accepted", "running")]
             if fin:
                 res["job_ack"] = fin
+            if S["log_inc"]:   # registos incrementais: junta por offsets e confirma até onde tem
+                res["log_inc"] = 1
+                acks = {}
+                for r in b.get("djobs") or []:
+                    for st, c in (r.get("logs") or {}).items():
+                        L = S["logs"].setdefault((r["run_id"], st), {"have": 0, "text": "", "dups": 0})
+                        S["log_sent"] += len(c["text"].encode())
+                        if c["off"] + c["len"] <= L["have"]:
+                            L["dups"] += 1
+                        elif c["off"] <= L["have"]:
+                            L["text"] += c["text"].encode()[L["have"] - c["off"]:].decode()
+                            L["have"] = c["off"] + c["len"]
+                        else:
+                            L["text"] += "[lacuna]"
+                            L["have"] = c["off"] + c["len"]
+                        acks.setdefault("job:" + r["run_id"], {})[st] = L["have"]
+                if S["drop_ack"] > 0 and acks:   # resposta "perdida": o agente reenvia de trás
+                    S["drop_ack"] -= 1
+                elif acks:
+                    res["log_ack"] = acks
             for k in ("job_offers", "job_cancel", "job_abort"):
                 if S[k]:
                     res[k], S[k] = S[k], []
+        if "services" in feats and not b.get("status_only"):
+            if "services" in b:   # parte lenta: só vem quando muda
+                S["services"] = b["services"]
+            done = []
+            for r in b.get("service_results") or []:
+                S["svc_results"][r["id"]] = r
+                done.append(r["id"])
+            if done:
+                res["service_ack"] = done
+            if S["svc_actions"]:
+                res["service_actions"], S["svc_actions"] = S["svc_actions"], []
         if S["clear"]:
             res["clear_failed"], S["clear"] = S["clear"], None
         if t and t["version"] != S["failed"]:
@@ -560,6 +599,41 @@ try:
         except (OSError, TypeError):
             pass
     E.wait(lambda: djrep(o8["run_id"]).get("status") == "interrupted", 40, "processo morto sem registar o fim → interrupted")
+    # registos incrementais (PK com log_inc): pedaços por offsets, confirmação, reenvio sem duplicar
+    S["log_inc"], S["drop_ack"] = True, 2
+    o10 = offer("djtest.slow", {"secs": 12, "chatty": 80})
+    E.wait(lambda: djrep(o10["run_id"]).get("status") == "completed", 60, "tarefa com muita saída concluída (log_inc)")
+    lid = djrep(o10["run_id"])["local_id"]
+    raw_out = open(os.path.join(E.inst, "jobs", lid + ".log"), encoding="utf-8").read()
+    raw_err = open(os.path.join(E.inst, "jobs", lid + ".err"), encoding="utf-8").read()
+    got_out = "".join(l for l in S["logs"].get((o10["run_id"], "out"), {}).get("text", "").splitlines(True) if not l.startswith("##pk-progress "))
+    want_out = "".join(l for l in raw_out.splitlines(True) if not l.startswith("##pk-progress "))
+    ok(len(raw_out) > 100000 and got_out == want_out, "stdout reconstruído pelos pedaços = ficheiro (%d KB, sem lacunas nem duplicados)" % (len(raw_out) // 1024))
+    ok(S["logs"].get((o10["run_id"], "err"), {}).get("text") == raw_err and "aviso 10" in raw_err, "stderr separado e completo")
+    ok("log" not in djrep(o10["run_id"]), "com log_inc não envia o fim completo em cada relatório")
+    sent = S["log_sent"]
+    ok(sent < 1.6 * len((raw_out + raw_err).encode()), "bytes enviados ≈ tamanho do registo (%d KB para %d KB; 2 acks perdidos)" % (sent // 1024, len((raw_out + raw_err).encode()) // 1024))
+
+    # serviços: só os autorizados no servidor; o agente reinicia-se e os trabalhos continuam
+    E.wait(lambda: S["services"] is not None, 30, "o agente reporta os serviços")
+    sv = {x["id"]: x for x in S["services"] or []}
+    ok(sv.get("agent", {}).get("allowed") and not sv.get("docker", {}).get("allowed"), "agente autorizado; docker não (agent.json sem allow_services)")
+    S["svc_actions"] = [{"id": 1, "service": "docker"}, {"id": 2, "service": "rm -rf /"}]
+    E.wait(lambda: 1 in S["svc_results"] and 2 in S["svc_results"], 30, "pedidos de serviço respondidos")
+    ok(S["svc_results"][1]["status"] == "refused" and "não autorizado" in S["svc_results"][1]["detail"] and S["svc_results"][2]["status"] == "refused",
+       "docker não autorizado e serviço desconhecido → recusados")
+    o11 = offer("djtest.slow", {"secs": 60})
+    E.wait(lambda: djrep(o11["run_id"]).get("status") == "running", 30, "trabalho a correr antes do reinício do agente")
+    S["svc_actions"] = [{"id": 3, "service": "agent"}]
+    E.wait(lambda: S["svc_results"].get(3, {}).get("status") == "done", 60, "reinício do agente pedido pelo PK → feito (agente novo reporta)")
+    ok(djrep(o11["run_id"]).get("status") == "running", "o trabalho continua depois do reinício do agente")
+    S["svc_actions"] = [{"id": 3, "service": "agent"}]   # resposta perdida: o mesmo pedido outra vez
+    time.sleep(15)
+    ok(open(E.logp).read().count("Reinício do agente pedido pelo PK") == 1, "pedido repetido não reinicia outra vez")
+    S["job_cancel"] = [{"uuid": o11["uuid"], "run_id": o11["run_id"]}]
+    E.wait(lambda: djrep(o11["run_id"]).get("status") == "cancelled", 40, "trabalho parado")
+    S["log_inc"] = False
+
     S["maint"] = {"on": True, "note": "teste"}
     E.wait(lambda: S["body"].get("maintenance") is True, 30, "manutenção activada")
     o9 = offer("djtest.slow", {"secs": 1})

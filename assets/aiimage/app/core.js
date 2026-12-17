@@ -77,6 +77,82 @@
       if (def && def.onData) def.onData(A.data);
       return A.data;
     },
+    // ── supervisão ──
+    // Gráfico de linha de UMA série (pequenos múltiplos: um por métrica). pts = [{t, v}], v null = sem dados (falha
+    // na linha). opts: {label, unit, max, limit (linha de referência), fmt}. Tooltip com cursor (ver chartHover).
+    lineChart(pts, opts) {
+      const W = 300, H = 90, L = 30, R = 6, T = 8, B = 16, o = opts || {};
+      const vals = pts.map(p => p.v).filter(v => v != null);
+      if (!vals.length) return `<div class="ai-chart-box"><div class="ai-meta small">${A.esc(o.label)}</div><div class="ai-meta small py-4 text-center">sem dados</div></div>`;
+      const max = o.max || Math.max(1, ...vals, o.limit || 0) * 1.1, t0 = o.from || pts[0].t, t1 = o.to || pts[pts.length - 1].t || t0 + 1;
+      const x = t => L + (W - L - R) * (t - t0) / Math.max(1, t1 - t0), y = v => T + (H - T - B) * (1 - Math.min(v, max) / max);
+      const fmt = o.fmt || (v => (Math.round(v * 10) / 10) + (o.unit || ''));
+      let d = '', pen = false;
+      pts.forEach((p, i) => { if (p.v == null || (i && p.t - pts[i - 1].t > (o.gap || 900))) pen = false;
+        if (p.v != null) { d += (pen ? 'L' : 'M') + x(p.t).toFixed(1) + ' ' + y(p.v).toFixed(1); pen = true; } });
+      const tick = v => `<line x1="${L}" x2="${W - R}" y1="${y(v)}" y2="${y(v)}" stroke="#e7e7e7" stroke-width="1"/><text x="${L - 4}" y="${y(v) + 3}" text-anchor="end" class="ai-tick">${A.esc(fmt(v))}</text>`;
+      const tl = ts => new Date(ts * 1000).toLocaleString('pt-PT', t1 - t0 > 172800 ? {day: '2-digit', month: '2-digit'} : t1 - t0 > 43200 ? {day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit'} : {hour: '2-digit', minute: '2-digit'});
+      const last = [...pts].reverse().find(p => p.v != null);
+      return `<div class="ai-chart-box"><div class="d-flex small"><span class="ai-meta">${A.esc(o.label)}</span><b class="ms-auto">${last ? A.esc(fmt(last.v)) : ''}</b></div>
+        <svg class="ai-chart" viewBox="0 0 ${W} ${H}" data-pts='${A.esc(JSON.stringify(pts.map(p => [p.t, p.v])))}' data-x="${L},${W - R},${t0},${t1}" data-unit="${A.esc(o.unit || '')}" role="img" aria-label="${A.esc(o.label)}">
+          ${tick(0)}${tick(max / 2)}
+          ${o.limit ? `<line x1="${L}" x2="${W - R}" y1="${y(o.limit)}" y2="${y(o.limit)}" stroke="#c4314b" stroke-width="1" stroke-dasharray="3 3"/><text x="${W - R}" y="${y(o.limit) - 2}" text-anchor="end" class="ai-tick">limite</text>` : ''}
+          <path d="${d}" fill="none" stroke="#257de0" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>
+          <text x="${L}" y="${H - 3}" class="ai-tick">${tl(t0)}</text><text x="${W - R}" y="${H - 3}" text-anchor="end" class="ai-tick">${tl(t1)}</text>
+          <line class="ai-xhair" x1="0" x2="0" y1="${T}" y2="${H - B}" stroke="#898989" stroke-width="1" visibility="hidden"/>
+          <circle class="ai-xdot" r="4" fill="#257de0" stroke="#fff" stroke-width="2" visibility="hidden"/>
+          <rect x="${L}" y="0" width="${W - L - R}" height="${H}" fill="transparent"/></svg></div>`;
+    },
+    // Visualizador de registo incremental: só pede o texto novo (from = posição já recebida); actualiza a cada 3 s
+    // enquanto o trabalho corre e o elemento existir. fetch(from) → {total, base, text, gap, legacy, reset, more, live}.
+    logView(box, fetch) {
+      let from = 0, stop = false, dead = false, t = null;
+      box.innerHTML = '<pre class="ai-log small bg-light border p-2 mb-0" style="max-height:360px;overflow:auto;white-space:pre-wrap"></pre><div class="ai-meta small ai-log-st"></div>';
+      const pre = box.querySelector('pre'), st = box.querySelector('.ai-log-st');
+      const tick = async () => {
+        if (stop || !document.body.contains(box)) { dead = true; return; }
+        let r;
+        try { r = await fetch(from); } catch (e) { st.textContent = 'erro: ' + e.message; t = setTimeout(tick, 10000); return; }
+        const atEnd = pre.scrollTop + pre.clientHeight >= pre.scrollHeight - 20;
+        if (r.legacy) { pre.textContent = r.text || '(vazio)'; st.textContent = 'agente sem registos incrementais: mostra o fim, enviado a cada heartbeat'; }
+        else {
+          if (r.reset) { pre.textContent = ''; from = 0; return tick(); }
+          if (r.gap && from === 0 && r.base > 0) pre.textContent = '[… ' + Math.round(r.base / 1024) + ' KB mais antigos já não estão guardados no PK …]\n';
+          else if (r.gap) pre.textContent += '\n[… parte do registo já não está guardada no PK …]\n';
+          if (r.text) pre.textContent += r.text;
+          from = r.total;
+          if (!pre.textContent) pre.textContent = '(vazio)';
+          else if (pre.textContent.startsWith('(vazio)') && r.text) pre.textContent = pre.textContent.slice(7);
+          st.textContent = `${Math.round(from / 1024)} KB recebidos${r.live ? ' · a acompanhar (só o texto novo)' : ''}`;
+        }
+        if (atEnd) pre.scrollTop = pre.scrollHeight;
+        if (r.more) t = setTimeout(tick, 50);
+        else if (r.live && !document.hidden) t = setTimeout(tick, 3000);
+        else if (r.live) t = setTimeout(tick, 15000);
+      };
+      tick();
+      return {stop() { stop = true; clearTimeout(t); }, get alive() { return !stop && !dead; }};
+    },
+    // Mantém o mesmo visor de registo quando a janela de detalhe é redesenhada (a cada 3 s): continua de onde ia.
+    keepLog(keep, key, slot, make) {
+      if (keep.key === key && keep.lv?.alive) {
+        const pre = keep.box.querySelector('pre'), top = pre?.scrollTop;
+        slot.replaceWith(keep.box);
+        if (pre) pre.scrollTop = top;
+        return keep;
+      }
+      keep.lv?.stop();
+      return {key, box: slot, lv: make(slot)};
+    },
+    SEV: {critical: ['danger', 'crítico', 'exclamation-octagon'], warning: ['warning text-dark', 'aviso', 'exclamation-triangle']},
+    alertsHtml(list, opts) {
+      const o = opts || {};
+      if (!list.length) return `<div class="ai-meta small">${o.empty || 'Sem alertas.'}</div>`;
+      return list.map(a => { const [c, t, i] = A.SEV[a.severity] || A.SEV.warning; return `<div class="d-flex align-items-start gap-2 small py-1 border-bottom${a.ack_at || !a.open ? ' opacity-75' : ''}">
+        <span class="badge bg-${c}"><i class="bi bi-${i}"></i> ${t}</span>
+        <div class="flex-grow-1">${A.esc(a.message)}<div class="ai-meta">desde ${A.esc(a.first_at)}${a.open ? '' : ' · resolvido ' + A.esc(a.resolved_at)}${a.ack_by ? ' · visto por ' + A.esc(a.ack_by) : ''}</div></div>
+        ${a.open && !a.ack_at && o.ack !== false ? `<button class="btn btn-sm btn-outline-secondary py-0" data-alert-ack="${a.id}" title="Marcar como visto (continua aberto até a condição passar)"><i class="bi bi-check2"></i></button>` : ''}</div>`; }).join('');
+    },
     cmdBlock(label, cmd) {
       return `<div class="small fw-semibold mt-2">${label}</div>
         <div class="ai-cmd"><code>${A.esc(cmd)}</code><button class="btn btn-sm btn-outline-secondary" data-copy="${A.esc(cmd)}" title="Copiar"><i class="bi bi-clipboard"></i></button></div>`;
@@ -146,6 +222,36 @@
     if (cp && cp.closest('#aiimg, #aiModal')) {
       navigator.clipboard?.writeText(cp.dataset.copy).then(() => { cp.innerHTML = '<i class="bi bi-check2"></i>'; setTimeout(() => cp.innerHTML = '<i class="bi bi-clipboard"></i>', 1500); });
     }
+  });
+
+  // tooltip dos gráficos (A.lineChart): cursor vertical + valor do ponto mais próximo
+  document.addEventListener('mousemove', ev => {
+    const svg = ev.target.closest && ev.target.closest('svg.ai-chart');
+    document.querySelectorAll('svg.ai-chart.hov').forEach(g => { if (g !== svg) { g.classList.remove('hov'); g.querySelectorAll('.ai-xhair,.ai-xdot').forEach(e => e.setAttribute('visibility', 'hidden')); } });
+    let tip = document.getElementById('aiTip');
+    if (!svg) { if (tip) tip.style.display = 'none'; return; }
+    const pts = JSON.parse(svg.dataset.pts || '[]'), [L, Rx, t0, t1] = svg.dataset.x.split(',').map(Number);
+    const box = svg.getBoundingClientRect(), vb = svg.viewBox.baseVal, px = (ev.clientX - box.left) * vb.width / box.width;
+    const tt = t0 + (px - L) / (Rx - L) * (t1 - t0);
+    let best = null;
+    pts.forEach(p => { if (p[1] != null && (!best || Math.abs(p[0] - tt) < Math.abs(best[0] - tt))) best = p; });
+    if (!best) return;
+    const xx = L + (Rx - L) * (best[0] - t0) / Math.max(1, t1 - t0), path = svg.querySelector('path');
+    const ys = path.getAttribute('d').match(/[ML]([\d.]+) ([\d.]+)/g) || [];
+    const seg = ys.map(s => s.slice(1).split(' ').map(Number)).reduce((a, b) => Math.abs(b[0] - xx) < Math.abs(a[0] - xx) ? b : a, [xx, 0]);
+    svg.classList.add('hov');
+    svg.querySelector('.ai-xhair').setAttribute('x1', xx); svg.querySelector('.ai-xhair').setAttribute('x2', xx); svg.querySelector('.ai-xhair').setAttribute('visibility', 'visible');
+    const dot = svg.querySelector('.ai-xdot'); dot.setAttribute('cx', seg[0]); dot.setAttribute('cy', seg[1]); dot.setAttribute('visibility', 'visible');
+    if (!tip) { tip = document.createElement('div'); tip.id = 'aiTip'; tip.className = 'ai-tip'; document.body.appendChild(tip); }
+    tip.innerHTML = `<b>${A.esc((Math.round(best[1] * 10) / 10) + svg.dataset.unit)}</b><div class="ai-meta">${new Date(best[0] * 1000).toLocaleString('pt-PT')}</div>`;
+    tip.style.display = 'block'; tip.style.left = (ev.clientX + 12) + 'px'; tip.style.top = (ev.clientY + 12) + 'px';
+  });
+  // "visto" num alerta (Overview, Servers)
+  document.addEventListener('click', async ev => {
+    const b = ev.target.closest && ev.target.closest('[data-alert-ack]');
+    if (!b) return;
+    b.disabled = true;
+    try { await A.api('alert_ack', {id: +b.dataset.alertAck}); await A.refresh(); } catch (e) { alert(e.message); b.disabled = false; }
   });
 
   route();

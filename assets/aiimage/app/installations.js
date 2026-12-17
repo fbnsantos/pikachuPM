@@ -215,6 +215,7 @@
       ${res.notes?.length ? `<div class="alert alert-info small py-1">${res.notes.map(esc).join('<br>')}</div>` : ''}
       ${res.mode === 'dry_run' && res.ok ? `<div class="small mb-2">${res.would_change?.length ? 'Alteraria: <b>' + res.would_change.map(esc).join(', ') + '</b>' : '<b>Nada a fazer</b>: já está instalado.'}</div>` : ''}`;
   }
+  let logKeep = {};
   async function view(id) {
     clearTimeout(timer);
     let i;
@@ -241,10 +242,11 @@
       ${i.mode === 'apply' && ['done', 'failed'].includes(i.status) && i.result?.changed && s?.can_manage ? `<div class="mb-2"><button class="btn btn-outline-warning btn-sm" data-a="recover">Pedir recuperação (desfazer)</button>
         <span class="ai-meta">desfaz, pela ordem inversa, o que esta instalação registou e a receita autoriza; precisa de aprovação</span></div>` : ''}
       <div class="fw-semibold small">Log</div>
-      <pre class="small bg-light border p-2" style="max-height:360px;overflow:auto;white-space:pre-wrap">${esc(i.log || (ACTIVE.includes(i.status) ? '(ainda sem saída)' : '(sem log)'))}</pre>
+      <div id="aiInstLog"></div>
       <div class="small" id="aiViewMsg"></div>`);
-    const pre = body.querySelector('pre');
-    pre.scrollTop = pre.scrollHeight;
+    // registo incremental: só o texto novo, a cada 3 s enquanto corre (agentes antigos: o fim, guardado no PK)
+    if (i.log_inc || !i.log) logKeep = A.keepLog(logKeep, 'inst:' + i.id, body.querySelector('#aiInstLog'), el => A.logView(el, from => A.api('install_log', null, {id: i.id, from})));
+    else body.querySelector('#aiInstLog').innerHTML = `<pre class="small bg-light border p-2" style="max-height:360px;overflow:auto;white-space:pre-wrap">${esc(i.log)}</pre>`;
     const cb = body.querySelector('#aiConfirm');
     if (cb) cb.onchange = () => { body.querySelector('[data-a="approve"]').disabled = !cb.checked; };
     body.onclick = async ev => {

@@ -59,7 +59,8 @@ def usage(force=False):
 def report():
     try:
         du = shutil.disk_usage(boot.INSTALL_DIR if os.path.isdir(boot.INSTALL_DIR) else boot.HOME)
-        disk = {"total": du.total, "free": du.free}
+        # arredondado a 256 MiB: esta parte só vai ao PK quando o digest muda (o valor exacto vai em metrics.disk)
+        disk = {"total": du.total, "free": du.free // (256 << 20) * (256 << 20)}
     except OSError:
         disk = None
     return {"disk": disk, "areas": usage(), "scanned_at": int(_cache["at"]), "cached": cached_keys()}

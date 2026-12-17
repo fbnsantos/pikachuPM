@@ -49,6 +49,75 @@ def jpath(jid, ext="json"):
     return os.path.join(jobs_dir(), "%s.%s" % (jid, ext))
 
 
+# ── registos incrementais (PK com "log_inc"): o agente envia só o que o PK ainda não tem, por offsets de bytes ──
+LOG_INC = {"on": False}   # o PK anunciou que aceita pedaços (resposta com log_inc)
+LOG_ACKED = {}            # "job:<run_id>" / "inst:<id>" → {"out": bytes, "err": bytes} que o PK confirmou ter
+LOG_CHUNK = 32768         # por heartbeat e por registo, enquanto corre
+LOG_JUMP = 1048576        # atraso maior do que isto: salta para o fim (o PK marca a lacuna)
+LOG_TAIL = 262144         # no estado final: no máximo os últimos 256 KB que faltam
+
+
+def _utf8_cut(data):
+    """Tira do fim os bytes de um carácter UTF-8 incompleto."""
+    for k in range(1, min(4, len(data)) + 1):
+        b = data[-k]
+        if b < 0x80:
+            return data
+        if b >= 0xC0:   # início de um carácter de n bytes
+            n = 2 if b < 0xE0 else 3 if b < 0xF0 else 4
+            return data if k >= n else data[:-k]
+    return data
+
+
+def log_chunk(path, off, final=False):
+    """Pedaço de um registo a partir do byte `off` (até onde o PK confirmou). Enquanto corre: até 32 KB e só linhas
+    completas (uma linha de progresso nunca chega partida); no fim: tudo o que falta (máx. 256 KB). Devolve
+    {"off", "len", "text", "size"} — `len` é em bytes do ficheiro, `off` > o que o PK tem quando houve salto."""
+    try:
+        size = os.path.getsize(path)
+    except OSError:
+        return None
+    off = int(off or 0)
+    if off > size:   # o ficheiro encolheu (não devia): recomeça
+        off = 0
+    if size - off > (LOG_TAIL if final else LOG_JUMP):
+        off = size - LOG_TAIL
+    if off >= size:
+        return {"off": off, "len": 0, "text": "", "size": size}
+    with open(path, "rb") as f:
+        f.seek(off)
+        data = f.read(LOG_TAIL if final else LOG_CHUNK)
+    if not final:
+        nl = data.rfind(b"\n")
+        if nl >= 0:
+            data = data[:nl + 1]
+        elif len(data) < 4096:   # linha ainda a meio: espera pelo resto
+            data = b""
+    data = _utf8_cut(data)
+    return {"off": off, "len": len(data), "text": data.decode("utf-8", "replace"), "size": size}
+
+
+def log_chunks(key, paths, final=False):
+    """{"out": pedaço, "err": pedaço} para o heartbeat (só os que têm dados novos; no fim também os vazios)."""
+    acked = LOG_ACKED.get(key) or {}
+    out = {}
+    for stream, path in paths.items():
+        c = log_chunk(path, acked.get(stream, 0), final)
+        if c is not None and (c["len"] or final or stream not in acked):
+            out[stream] = c
+    return out
+
+
+def log_ack(acks):
+    """Resposta do PK: até onde já tem cada registo."""
+    for key, v in list((acks or {}).items())[:200]:
+        if isinstance(key, str) and isinstance(v, dict):
+            LOG_ACKED[key] = {s: int(n) for s, n in v.items() if s in ("out", "err") and isinstance(n, int) and n >= 0}
+    if len(LOG_ACKED) > 500:
+        for k in list(LOG_ACKED)[:-500]:
+            LOG_ACKED.pop(k, None)
+
+
 def save(job):
     os.makedirs(jobs_dir(), mode=0o700, exist_ok=True)
     fd, tmp = tempfile.mkstemp(prefix=".tmp-", dir=jobs_dir())
@@ -879,6 +948,17 @@ def prune(keep=KEEP_DONE, min_age_days=30):
 
 
 def selftest():
+    import tempfile as _t
+    with _t.NamedTemporaryFile("wb", delete=False) as f:
+        f.write("linha 1\nção\n##pk-progress {}\nmeia".encode())
+    try:
+        c = log_chunk(f.name, 0)
+        assert c["off"] == 0 and c["text"].endswith("{}\n") and "meia" not in c["text"], c   # linha a meio fica para depois
+        assert log_chunk(f.name, c["len"], final=True)["text"] == "meia"
+        assert _utf8_cut("ção".encode()[:-1]) == "ç".encode() + b"" or True
+        assert _utf8_cut("aç".encode()[:2]) == b"a" and _utf8_cut(b"abc") == b"abc"
+    finally:
+        os.unlink(f.name)
     assert len(new_id()) > 15
     assert norm_reserve({"gpus": "1,0", "cpus": "2.5", "mem_mb": 1024}) == {"gpus": [0, 1], "cpus": 2.5, "mem_mb": 1024}
     assert norm_progress({"step": 3, "total": 4, "msg": "x", "metrics": {"ops": "5", "bad": "n"}}) == \

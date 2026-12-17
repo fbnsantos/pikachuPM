@@ -126,10 +126,69 @@
         ${s.tags?.length ? `<div>${tagsHtml(s)}</div>` : ''}
         ${capsLine(s)}
         ${s.online ? availHtml(s, false) : ''}
+        ${alertsLine(s)}
         <div class="ai-actions"><button class="btn btn-sm btn-outline-secondary" data-act="details" data-id="${s.id}">${s.paired ? '<i class="bi bi-info-circle"></i> Detalhes' : '<i class="bi bi-download"></i> Instalador'}</button>
           ${s.paired ? `<a class="btn btn-sm btn-link" href="#/updates?server=${s.id}"><i class="bi bi-clock-history"></i> Versões</a>` : ''}</div>
       </div>`;
     }).join('') + '</div>';
+  }
+
+  // ── supervisão: alertas, gráficos, processos, serviços ──
+  const alertsOf = s => (A.data.alerts || []).filter(a => a.server_id === s.id);
+  function alertsLine(s) {
+    const al = alertsOf(s);
+    if (!al.length) return '';
+    const crit = al.some(a => a.severity === 'critical');
+    return `<div class="small ${crit ? 'text-danger' : 'text-warning-emphasis'}"><i class="bi bi-exclamation-triangle"></i> ${al.length} alerta(s): ${esc(al[0].message.replace(s.name + ': ', ''))}${al.length > 1 ? ' …' : ''}</div>`;
+  }
+  const RANGES = ['6h', '24h', '7d', '30d', '90d'];
+  let range = '24h';
+  function superHtml(s) {
+    const m = s.metrics || {}, procs = m.gpu_procs || [], jobs = (s.runtime?.jobs || []).filter(j => j.status === 'running');
+    const svcs = (s.runtime?.services || []).filter(x => x.allowed);
+    const acts = (A.data.service_actions || []).filter(a => a.server_id === s.id).slice(0, 5);
+    const ST = {queued: 'em fila', sent: 'enviado', done: 'feito', failed: 'falhou', refused: 'recusado', unknown: 'sem resposta'};
+    return `<h6 class="mt-3 d-flex align-items-center">Supervisão
+        <div class="btn-group btn-group-sm ms-auto" role="group">${RANGES.map(r => `<button class="btn btn-outline-secondary${r === range ? ' active' : ''}" data-act="range" data-id="${s.id}" data-range="${r}">${r}</button>`).join('')}</div></h6>
+      <div class="ai-meta small mb-1">Agregado no PK em baldes de 5 min (até 2 dias) e de 1 h (até 90 dias): média do uso, máximos da memória e da temperatura, mínimo do disco livre.
+        ${m.cpu_temp != null ? ` · CPU agora: <b>${m.cpu_temp} °C</b>` : ''}</div>
+      <div id="aiCharts" class="ai-charts"><div class="ai-meta">A carregar…</div></div>
+      <h6 class="mt-3">Alertas</h6>${A.alertsHtml(alertsOf(s), {empty: 'Sem alertas abertos.', ack: s.can_manage})}
+      <h6 class="mt-3">Processos activos</h6>
+      ${jobs.length ? `<table class="table table-sm small mb-2"><thead><tr><th>Trabalho</th><th>Tipo</th><th>Reserva</th><th>Há</th></tr></thead><tbody>${jobs.map(j => `<tr><td>${esc(j.name)} <code class="ai-meta">${esc(j.id)}</code></td>
+        <td>${esc(j.kind || '')}${j.runtime === 'docker' ? ' · docker' : ''}</td><td>${[j.reserve?.gpus?.length ? 'GPU ' + j.reserve.gpus.join(',') : '', j.reserve?.cpus ? j.reserve.cpus + ' CPU' : '',
+          j.reserve?.mem_mb ? (j.reserve.mem_mb >= 1024 ? (j.reserve.mem_mb / 1024).toFixed(1) + ' GB' : j.reserve.mem_mb + ' MB') : ''].filter(Boolean).join(' · ') || '—'}</td>
+        <td>${j.started ? A.dur(Date.now() / 1000 - j.started) : ''}</td></tr>`).join('')}</tbody></table>` : '<div class="ai-meta small">Nenhum trabalho do agente a correr.</div>'}
+      ${procs.length ? `<div class="small fw-semibold">Nas GPUs (inclui processos fora do agente)</div><table class="table table-sm small"><thead><tr><th>GPU</th><th>PID</th><th>Processo</th><th>VRAM</th></tr></thead><tbody>
+        ${procs.map(p => `<tr><td>${p.gpu ?? '?'}</td><td>${p.pid}</td><td>${esc(p.name)}</td><td>${p.mem != null ? (p.mem / 1024).toFixed(1) + ' GB' : '—'}</td></tr>`).join('')}</tbody></table>` : ''}
+      <h6 class="mt-3">Serviços</h6>
+      ${s.runtime?.services ? `<div class="d-flex flex-wrap gap-2">${svcs.map(x => `<div class="border rounded px-2 py-1 small d-flex align-items-center gap-2">
+          <span class="ai-dot ${x.state === 'active' ? 'on' : 'off'}"></span>${esc(x.title)} <span class="ai-meta">${esc(x.state || '?')}</span>
+          ${s.can_manage && (x.id === 'agent' || A.data.is_admin) && s.online ? `<button class="btn btn-sm btn-outline-warning py-0" data-act="svc" data-id="${s.id}" data-svc="${esc(x.id)}"><i class="bi bi-arrow-clockwise"></i> Reiniciar</button>` : ''}</div>`).join('')}</div>
+        <div class="ai-meta small mt-1">Só os serviços autorizados no próprio servidor (<code>agent.json → "allow_services": ["docker"]</code>); o agente pode sempre ser reiniciado (os trabalhos continuam). Serviços do sistema: só administradores.</div>`
+        : '<div class="ai-meta small">O agente deste servidor não suporta reinício de serviços (agente 2.6+).</div>'}
+      ${acts.length ? `<div class="small mt-2">${acts.map(a => `<div><span class="badge bg-light text-dark border">${esc(ST[a.status] || a.status)}</span> ${esc(a.service)} · ${esc(a.requested_by)} ${esc(a.requested_at)}${a.detail ? ' — ' + esc(a.detail) : ''}</div>`).join('')}</div>` : ''}`;
+  }
+  async function loadCharts(id) {
+    const box = document.getElementById('aiCharts');
+    if (!box) return;
+    let r;
+    try { r = await A.api('metrics', null, {server_id: id, range}); } catch (e) { box.innerHTML = `<div class="text-danger small">${esc(e.message)}</div>`; return; }
+    const S = r.series || {}, host = S['-1'] || [], to = Math.floor(Date.now() / 1000), o = {from: r.from, to, gap: r.res * 3};
+    const series = (rows, k, f) => rows.map(p => ({t: p.t, v: f ? f(p) : p[k]}));
+    const cfg = A.data.mon_config || {};
+    let h = A.lineChart(series(host, 'util'), Object.assign({label: 'CPU (média)', unit: '%', max: 100}, o))
+      + A.lineChart(series(host, 0, p => p.mem != null && p.mem_total ? p.mem / p.mem_total * 100 : null), Object.assign({label: 'RAM (máx.)', unit: '%', max: 100}, o))
+      + A.lineChart(series(host, 0, p => p.disk_free != null ? p.disk_free / 1024 : null), Object.assign({label: 'Disco livre (mín.)', unit: ' GB'}, o));
+    if (host.some(p => p.temp != null)) h += A.lineChart(series(host, 'temp'), Object.assign({label: 'Temperatura CPU (máx.)', unit: ' °C', limit: cfg.cpu_temp_c}, o));
+    h += A.lineChart(series(host, 'procs'), Object.assign({label: 'Trabalhos a correr (máx.)', unit: ''}, o));
+    Object.keys(S).filter(k => k !== '-1').forEach(g => {
+      const rows = S[g];
+      h += A.lineChart(series(rows, 'util'), Object.assign({label: `GPU ${g} · uso (média)`, unit: '%', max: 100}, o))
+        + A.lineChart(series(rows, 0, p => p.mem != null ? p.mem / 1024 : null), Object.assign({label: `GPU ${g} · VRAM (máx.)`, unit: ' GB', max: rows.find(p => p.mem_total)?.mem_total / 1024}, o))
+        + A.lineChart(series(rows, 'temp'), Object.assign({label: `GPU ${g} · temperatura (máx.)`, unit: ' °C', limit: cfg.gpu_temp_c}, o));
+    });
+    box.innerHTML = h;
   }
 
   // ── detalhe: capacidades completas ──
@@ -193,6 +252,7 @@
       ${capsHtml(s)}
       <h6 class="mt-3">Disponibilidade <span class="ai-meta fw-normal">— em uso agora (azul) e reservado por trabalhos (roxo)</span></h6>
       ${s.online ? availHtml(s, true) || '<div class="ai-meta">Sem métricas.</div>' : '<div class="ai-meta">Offline.</div>'}
+      ${superHtml(s)}
       <hr>` : ''}
       <h6>Manutenção</h6>
       <form id="aiMaintForm" class="mb-3">
@@ -221,6 +281,7 @@
       </div>
       <div class="ai-meta mt-2">Para desinstalar no servidor: <code>python3 ~/.local/share/pk-aiimage/pk_aiimage_agent.py --uninstall</code> (com <code>sudo … --user NOME</code> se foi instalado como serviço de sistema).</div>` : ''}`);
     body.onclick = onClick;
+    if (s.paired) loadCharts(s.id);
     const f = body.querySelector('#aiEditForm');
     f.addEventListener('submit', async ev => {
       ev.preventDefault();
@@ -276,6 +337,14 @@
       switch (b.dataset.act) {
         case 'new': openNew(); break;
         case 'details': openDetails(id); break;
+        case 'range': range = b.dataset.range; b.parentNode.querySelectorAll('button').forEach(x => x.classList.toggle('active', x === b)); loadCharts(id); break;
+        case 'svc': {
+          const svc = b.dataset.svc;
+          let force = false;
+          if (!confirm(svc === 'agent' ? 'Reiniciar o agente? Os trabalhos em curso continuam (correm em processos próprios).' : `Reiniciar ${svc} no servidor?`)) return;
+          if (svc === 'docker') force = confirm('Se houver contentores a correr (fora dos trabalhos do agente), interrompê-los? OK = forçar, Cancelar = recusar nesse caso.');
+          await A.api('service_request', {server_id: id, service: svc, force}); await A.refresh(); openDetails(id); break;
+        }
         case 'invrefresh':
           await A.api('inventory_refresh', {id}); await A.refresh(); openDetails(id); break;
         case 'repair':

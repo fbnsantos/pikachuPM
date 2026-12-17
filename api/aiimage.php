@@ -2971,6 +2971,15 @@ switch ($action) {
         $pdo->prepare("UPDATE aiimg_releases SET status='retired' WHERE id=?")->execute([$r['id']]);
         ai_json(['ok' => true]);
     }
+    case 'release_reactivate': {   // retirada → rascunho (o conteúdo assinado não muda; volta a precisar de teste/aprovação)
+        $POST(); ai_need_admin($isAdmin);
+        $r = ai_release($pdo, (int)($in['id'] ?? 0));
+        if ($r['status'] !== 'retired') ai_err(409, 'Só releases retiradas podem ser reactivadas');
+        if ($p = ai_release_problem($pdo, $r)) ai_err(409, "A release v{$r['version']} não pode ser reactivada: $p");
+        $pdo->prepare("UPDATE aiimg_releases SET status='draft', test_ok=NULL, test_result=NULL, canary_server_id=NULL, urgent=0, approved_by=NULL, approved_at=NULL WHERE id=? AND status='retired'")
+            ->execute([$r['id']]);
+        ai_json(['ok' => true]);
+    }
     // ── pacotes (admins) ──
     case 'package_create': {
         $POST(); ai_need_admin($isAdmin);
@@ -2998,6 +3007,7 @@ switch ($action) {
         ai_json(['ok' => true, 'id' => $pid, 'name' => $name, 'version' => $ver]);
     }
     case 'package_approve':
+    case 'package_reactivate':
     case 'package_retire': {
         $POST(); ai_need_admin($isAdmin);
         $st = $pdo->prepare("SELECT * FROM aiimg_packages WHERE id=?");
@@ -3014,6 +3024,9 @@ switch ($action) {
             foreach ($st->fetchAll() as $f) $pf[$f['name']] = $f['content'];
             if ($e = ai_stored_problem($p['manifest'], $p['signature'], $pf)) ai_err(409, "O pacote não pode ser aprovado: $e");
             $pdo->prepare("UPDATE aiimg_packages SET status='approved', approved_by=?, approved_at=NOW() WHERE id=?")->execute([$uid, $p['id']]);
+        } elseif ($action === 'package_reactivate') {   // retirado → rascunho (volta a precisar de aprovação)
+            if ($p['status'] !== 'retired') ai_err(409, 'Só pacotes retirados podem ser reactivados');
+            $pdo->prepare("UPDATE aiimg_packages SET status='draft', approved_by=NULL, approved_at=NULL WHERE id=? AND status='retired'")->execute([$p['id']]);
         } else {
             $pdo->prepare("UPDATE aiimg_packages SET status='retired' WHERE id=?")->execute([$p['id']]);
         }

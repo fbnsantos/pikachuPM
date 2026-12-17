@@ -486,7 +486,7 @@ try:
     ok(not [i for i in S["inst_seen"][n:] if i in (901, 902)], "depois do ack o agente deixa de reportar as operações")
 
     # pacotes + plugins
-    S["pkgs"] = {"imgtools": mkpkg()}
+    S["pkgs"] = {"imgtools": mkpkg("1.0.0")}
     E.wait(lambda: (S["body"].get("packages") or {}).get("imgtools", {}).get("active"), 40, "pacote imgtools instalado (sem reiniciar o agente)")
     ok(("pkginstalled", "1.0.0") in types() and E.state()["current"] == "2.90.5", "evento pkginstalled; release não mudou")
     E.wait(lambda: [p["id"] for p in S["body"].get("plugins", [])] == ["imgtools.image_stats"], 20, "plugin imgtools.image_stats reportado ao PK")

@@ -123,7 +123,8 @@
           <td class="small">${Object.entries(p.requires || {}).map(([k, v]) => `${esc(k)} ${esc(Array.isArray(v) ? v.join(' ') : v)}`).join('<br>')}</td>
           <td class="small">${esc(p.created_at)}<div class="ai-meta">${esc(p.created_by)}</div></td>
           <td class="text-end text-nowrap">${admin ? (p.status === 'draft' ? `<button class="btn btn-sm btn-success" data-act="pkgapprove" data-id="${p.id}"><i class="bi bi-check2"></i> Aprovar</button> ` : '')
-            + (p.status !== 'retired' ? `<button class="btn btn-sm btn-outline-dark" data-act="pkgretire" data-id="${p.id}">Retirar</button>` : '') : ''}</td></tr>`; }).join('')}
+            + (p.status !== 'retired' ? `<button class="btn btn-sm btn-outline-dark" data-act="pkgretire" data-id="${p.id}">Retirar</button>`
+              : `<button class="btn btn-sm btn-outline-primary" data-act="pkgreactivate" data-id="${p.id}" title="Volta a rascunho: aprovar de novo"><i class="bi bi-arrow-counterclockwise"></i> Reactivar</button>`) : ''}</td></tr>`; }).join('')}
         </tbody></table></div>` : `<div class="ai-meta mb-2">Sem pacotes. Um pacote é uma pasta <code>assets/aiimage/packages/&lt;nome&gt;/</code> com <code>package.json</code> (ver AIIMAGE_ARCHITECTURE.md).</div>`}`;
   }
   function actions(r, paired) {
@@ -134,6 +135,7 @@
       out.push(`<button class="btn btn-sm btn-success" data-act="approve" data-id="${r.id}" data-ok="${r.test_ok ? 1 : 0}"><i class="bi bi-check2"></i> Aprovar</button>`);
     }
     if (r.status !== 'retired') out.push(`<button class="btn btn-sm btn-outline-dark" data-act="retire" data-id="${r.id}" title="Os servidores voltam à aprovada anterior">Retirar</button>`);
+    else out.push(`<button class="btn btn-sm btn-outline-primary" data-act="reactivate" data-id="${r.id}" title="Volta a rascunho: testar e aprovar de novo"><i class="bi bi-arrow-counterclockwise"></i> Reactivar</button>`);
     return out.join(' ');
   }
 
@@ -190,6 +192,12 @@
         case 'retire':
           if (!confirm('Retirar esta release? Os servidores que a têm voltam à release aprovada anterior.')) return;
           await A.api('release_retire', {id}); break;
+        case 'reactivate':
+          if (!confirm('Reactivar esta release? Volta a rascunho (o mesmo conteúdo assinado): depois testa-a num servidor ou aprova-a para voltar a ser distribuída.')) return;
+          await A.api('release_reactivate', {id}); break;
+        case 'pkgreactivate':
+          if (!confirm('Reactivar este pacote? Volta a rascunho: depois aprova-o para voltar a ser instalado nos servidores.')) return;
+          await A.api('package_reactivate', {id}); break;
         case 'history': history(id); return;
         case 'retry': await A.api('retry_update', {id}); break;
         case 'retrypkg': await A.api('retry_update', {id, packages: true}); break;

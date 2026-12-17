@@ -224,12 +224,14 @@ try:
     ok(len(man["files"]) >= 10 and all(__import__("re").match(upd.FLAT_NAME, f["name"]) for f in man["files"]),
        "release com bootstrap + módulos (%d ficheiros, nomes aceites pela 2.0)" % len(man["files"]))
 
-    # pacotes
+    # pacotes (a versão do imgtools é a do disco)
+    IV = json.load(open(os.path.join(REPO, "assets", "aiimage", "packages", "imgtools", "package.json")))["version"]
+    IV2 = ".".join(IV.split(".")[:-1] + [str(int(IV.split(".")[-1]) + 1)])
     beatP = dict(beat, version=V, features=["packages", "plugins"], release={"current": V, "current_sha": MSHA})
     ok(call(ana, "package_create", {"name": "imgtools"})[0] == 403, "não-admin não cria pacotes")
     ok(call(admin, "package_create", {"name": "../x"})[0] == 400, "nome de pacote inválido → 400")
     c, j, _ = call(admin, "package_create", {"name": "imgtools", "notes": "1.º"})
-    ok(c == 200 and j["version"] == "1.0.0", "criar pacote imgtools 1.0.0 a partir do disco")
+    ok(c == 200 and j["version"] == IV, "criar pacote imgtools %s a partir do disco" % IV)
     PID = j["id"]
     ok(call(admin, "package_create", {"name": "imgtools"})[0] == 409, "versão de pacote repetida → 409")
     r = ag(TOK, "agent_poll", beatP)[1]
@@ -243,17 +245,17 @@ try:
     pm, psha = upd.verify_signed(po["manifest"], po["signature"], PUB, "pk-aiimage-package", upd.PATH_NAME)
     ok(pm["plugins"]["image_stats"]["function"] == "image_stats", "manifesto do pacote assinado, com plugins")
     for f in pm["files"]:
-        c, data, _ = ag(TOK, "agent_package_file", {"name": "imgtools", "version": "1.0.0", "file": f["name"]})
+        c, data, _ = ag(TOK, "agent_package_file", {"name": "imgtools", "version": IV, "file": f["name"]})
         ok(c == 200 and hashlib.sha256(data).hexdigest() == f["sha256"], "ficheiro do pacote %s confere" % f["name"])
     ok(ag(TOK, "agent_package_file", {"name": "imgtools", "version": "9.9", "file": "imgtools.py"})[0] == 404, "versão inexistente → 404")
-    have = {"imgtools": {"version": "1.0.0", "sha": psha, "active": True, "failed": []}}
-    r = ag(TOK, "agent_poll", dict(beatP, packages=have, plugins=[{"id": "imgtools.image_stats", "version": "1.0.0", "kind": "infer",
+    have = {"imgtools": {"version": IV, "sha": psha, "active": True, "failed": []}}
+    r = ag(TOK, "agent_poll", dict(beatP, packages=have, plugins=[{"id": "imgtools.image_stats", "version": IV, "kind": "infer",
                                                                   "description": "<b>x</b>"}, {"id": "../mau"}]))[1]
     ok(r["packages"] == [], "pacote já instalado → sem oferta")
     rt = srv_of(admin, s1["id"])["runtime"]
     ok(rt["packages"]["imgtools"]["active"] and [p["id"] for p in rt["plugins"]] == ["imgtools.image_stats"]
        and "<" not in rt["plugins"][0]["description"], "pacotes/plugins reportados e normalizados")
-    failedP = {"imgtools": {"version": None, "sha": None, "active": False, "failed": ["1.0.0"]}}
+    failedP = {"imgtools": {"version": None, "sha": None, "active": False, "failed": [IV]}}
     ok(ag(TOK, "agent_poll", dict(beatP, packages=failedP))[1]["packages"] == [], "versão de pacote falhada não é oferecida")
     call(admin, "retry_update", {"id": s1["id"], "packages": True})
     r = ag(TOK, "agent_poll", dict(beatP, packages=failedP))[1]
@@ -261,6 +263,8 @@ try:
     call(admin, "package_retire", {"id": PID})
     r = ag(TOK, "agent_poll", dict(beatP, packages=have))[1]
     ok(r["packages_wanted"] == [] and r["packages"] == [], "pacote retirado → deixa de ser desejado")
+    ok(call(admin, "package_reactivate", {"id": PID})[0] == 200 and call(admin, "package_reactivate", {"id": PID})[0] == 409, "pacote retirado → reactivado (rascunho); repetir → 409")
+    ok(ag(TOK, "agent_poll", dict(beatP, packages=have))[1]["packages_wanted"] == [], "pacote reactivado fica em rascunho: não é oferecido até ser aprovado")
     call(admin, "package_retire", {"id": PID})
     fev = {"id": "b1b2c3d4e5f60708", "at": int(time.time()), "type": "failed", "version": V, "from": "2.0.0", "detail": "x"}
     ag(TOK, "agent_poll", dict(beat, events=[fev]))
@@ -303,9 +307,9 @@ try:
     urllib.request.urlretrieve(s3["installer_url"], instp)
     env = dict(os.environ, HOME=home, PYTHONDONTWRITEBYTECODE="1")
 
-    # (a versão 1.0.0 já existe e está retirada: cria-se uma 1.0.1 no webroot para o agente real a receber)
+    # (a versão do disco já existe e está retirada: cria-se a seguinte no webroot para o agente real a receber)
     pj = os.path.join(W, "assets", "aiimage", "packages", "imgtools", "package.json")
-    pm = json.load(open(pj)); pm["version"] = "1.0.1"; json.dump(pm, open(pj, "w")); f_ = open(pj, "a"); f_.write("\n"); f_.close()
+    pm = json.load(open(pj)); pm["version"] = IV2; json.dump(pm, open(pj, "w")); f_ = open(pj, "a"); f_.write("\n"); f_.close()
     old(pj)
     PID2 = call(admin, "package_create", {"name": "imgtools"})[1]["id"]
     call(admin, "package_approve", {"id": PID2})
@@ -522,6 +526,10 @@ try:
     ok(ag(TOK, "agent_poll", beat)[0] == 401, "token revogado → 401")
     call(admin, "release_retire", {"id": RID})
     ok(srv_of(admin, s2["id"])["target_version"] is None, "release retirada deixa de ser alvo")
+    ok(call(ana, "release_reactivate", {"id": RID})[0] == 403, "não-admin não reactiva releases")
+    ok(call(admin, "release_reactivate", {"id": RID})[0] == 200 and call(admin, "release_reactivate", {"id": RID})[0] == 409, "release retirada → reactivada (rascunho); repetir → 409")
+    ok(srv_of(admin, s2["id"])["target_version"] is None, "reactivada fica em rascunho: não é alvo até ser aprovada")
+    ok(call(admin, "release_approve", {"id": RID, "force": True})[0] == 200, "release reactivada pode voltar a ser aprovada")
 finally:
     if proc:
         proc.send_signal(signal.SIGTERM)

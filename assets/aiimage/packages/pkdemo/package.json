@@ -1,6 +1,6 @@
 {
   "name": "pkdemo",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Tarefas de demonstração do executor (CPU, GPU, ficheiros, execução prolongada). Sem modelos de IA e sem dependências externas.",
   "requires": {"python": "3.6", "agent": "2.5.0", "min_free_mb": 5},
   "plugins": {

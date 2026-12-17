@@ -65,7 +65,7 @@ RUN_AS = "__PK_RUN_AS__"
 RELEASE_PUBKEY = "__PK_PUBKEY__"      # chave pública Ed25519 (base64) das releases; fixada no agent.json
 BUNDLE = "__PK_BUNDLE__"              # módulos embebidos (base64 de JSON {nome: base64}); vazio numa release
 
-VERSION = "2.7.0"                     # tem de mudar em cada release (o PK recusa versões repetidas)
+VERSION = "2.7.1"                     # tem de mudar em cada release (o PK recusa versões repetidas)
 REQUIRES_PYTHON = "3.6"
 REQUIRES_PLATFORM = "linux"
 REQUIRES_FREE_MB = 50

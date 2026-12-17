@@ -103,6 +103,8 @@ O agente (filho) faz `agent_poll` a cada `interval` s (PK: 30; mín. 10, máx. 3
 release_create ──▶ draft ──release_test(servidor)──▶ testing ──release_approve──▶ approved ──release_retire──▶ retired
                     (só o canário a recebe; eventos do canário → test_ok/test_result)   (todos os não suspensos)   (voltam à aprovada anterior)
 ```
+retired ──release_reactivate──▶ draft   (mesmo conteúdo assinado, revalidado; teste e aprovação limpos — testar/aprovar de novo)
+```
 `release_create` exige `VERSION` do ficheiro maior que todas as existentes **e que passem as verificações obrigatórias** (`ai_release_checks`, guardadas em `checks_json` e mostradas em Agent Updates); se alguma falhar responde `422 {error, checks}` e não cria nada:
 
 | Verificação | Recusa |
@@ -152,6 +154,7 @@ O 1.0 não envia `proto`. O PK responde com `update {version, sha256}` (sha256 d
 ### 4.6 Pacotes e plugins (agente 2.1+)
 ```
 assets/aiimage/packages/<nome>/package.json + ficheiros ──package_create──▶ draft ──package_approve──▶ approved ──package_retire──▶ retired
+retired ──package_reactivate──▶ draft   (aprovar de novo para voltar a ser oferecido)
 ```
 - `package.json`: `{"name", "version", "description", "requires": {"python", "agent", "platform", "min_free_mb", "commands"}, "plugins": {"<id>": {"module", "function", "kind": "train|infer", "description"}}}`. Ficheiros: tudo na pasta excepto `package.json`, `__pycache__/`, `*.pyc` e ocultos; até 5 níveis de subpastas.
 - `package_create` (admin) exige versão maior que as existentes desse nome; o manifesto é assinado com a mesma chave das releases.
@@ -454,7 +457,7 @@ Job Manager: botão **Nova tarefa** (tipo = plugins dos servidores com agente 2.
 Ligação ao MinIO (admin: endpoint, endpoint dos agentes, região, access key, secret só de escrita, partes, validade dos URLs, cache, path-style, TLS; Guardar / Testar com os passos / Criar buckets em falta / Remover secret), Capacidade e buckets (discos, ocupado e objectos por bucket, a permissão do utilizador, Recalcular), Ligação dos agentes ao MinIO (acessível/erro, cache local), Explorar (bucket, pastas, SHA-256/nome original/quem do índice, descarregar ≤ 256 MB ou comando do worker, procurar por SHA-256 ou nome), Permissões por bucket (admin: todos + utilizadores × buckets) e Como usar (comandos `store ingest/put/get/ls/cache` e referências das tarefas).
 
 ### 7.0 Agent Updates
-Releases (versão, estado, **verificações** ✓ n/n com o detalhe de cada uma ao passar o rato, teste no canário, notas, acções Testar em…/Aprovar/Retirar), Pacotes (idem) e Servidores: **Instalada** (`release_version`, "sem assinatura" se veio do instalador), **Disponível** (alvo deste servidor; se não houver, a última aprovada com o motivo: suspenso, falhou, incompatível…), **Estado** (actualizado / a actualizar / a verificar / adiada (ocupado) / falhou / suspenso + pacotes), **Última actualização / erro** (`last_ok` / `last_error` de `ai_last_events`: último `healthy|installed|adopted|pkginstalled` e último `failed|rollback|pkgfailed|crash`, a vermelho se for mais recente que o sucesso), Histórico completo, Tentar de novo, Repetir pacotes, Suspender/Retomar.
+Releases (versão, estado, **verificações** ✓ n/n com o detalhe de cada uma ao passar o rato, teste no canário, notas, acções Testar em…/Aprovar/Retirar, e Reactivar nas retiradas), Pacotes (idem) e Servidores: **Instalada** (`release_version`, "sem assinatura" se veio do instalador), **Disponível** (alvo deste servidor; se não houver, a última aprovada com o motivo: suspenso, falhou, incompatível…), **Estado** (actualizado / a actualizar / a verificar / adiada (ocupado) / falhou / suspenso + pacotes), **Última actualização / erro** (`last_ok` / `last_error` de `ai_last_events`: último `healthy|installed|adopted|pkginstalled` e último `failed|rollback|pkgfailed|crash`, a vermelho se for mais recente que o sucesso), Histórico completo, Tentar de novo, Repetir pacotes, Suspender/Retomar.
 
 ### 7.1 Recursos do servidor do PK (Overview)
 `list` (e `pk_cpu`) devolvem `pk_cpu` = `ai_pk_stats()`:

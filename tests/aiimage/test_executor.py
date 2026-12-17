@@ -75,8 +75,8 @@ def install_pkg():
               open(os.path.join(bad, "manifest.json"), "w"))
     os.symlink("1.0.0", pkagent_packages.pdir("badpkg", "current"))
     with pkagent_packages.index_tx() as idx:
-        for n in ("pkdemo", "legacy", "badpkg"):
-            idx[n] = {"version": "1.0.0", "active": True}
+        for n, v in (("pkdemo", meta["version"]), ("legacy", "1.0.0"), ("badpkg", "1.0.0")):
+            idx[n] = {"version": v, "active": True}
 
 
 def job(jid):

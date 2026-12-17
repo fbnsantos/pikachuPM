@@ -19,6 +19,7 @@
     {k: 'vits16', name: 'ViT-S/16 (LVD-1689M)', dims: 384, vram: 2048, d: 'lvd1689m'}, {k: 'vits16plus', name: 'ViT-S+/16 (LVD-1689M)', dims: 384, vram: 2048, d: 'lvd1689m'},
     {k: 'vitb16', name: 'ViT-B/16 (LVD-1689M)', dims: 768, vram: 3072, d: 'lvd1689m'}, {k: 'vitl16', name: 'ViT-L/16 (LVD-1689M)', dims: 1024, vram: 6144, d: 'lvd1689m'},
     {k: 'vith16plus', name: 'ViT-H+/16 (LVD-1689M)', dims: 1280, vram: 10240, d: 'lvd1689m'}, {k: 'vitl16', name: 'ViT-L/16 satélite (SAT-493M)', dims: 1024, vram: 6144, d: 'sat493m', sat: true}];
+  const DINO_HINT = 'Os <code>sha256</code> <code>&lt;sha256&gt;</code> e <code>size: 0</code> são <b>marcadores</b>: o PK só aceita manifestos com os pesos reais. 1) Obtém os ficheiros do modelo aceitando a licença da Meta (Hugging Face ou formulário da Meta) numa pasta do servidor de processamento. 2) Separador Servidores → <b>Importar pesos</b> (envia-os para <code>ai-models</code> e devolve o bloco <code>weights</code>). 3) Cola esse bloco aqui, valida e guarda.';
   function dinoManifest(d) {
     const id = 'dinov3-' + d.k + (d.sat ? '-sat' : ''), repo = `facebook/dinov3-${d.k}-pretrain-${d.d}`, ref = f => `ai-models/models/${id}/1.0/${f}`;
     return {id, version: '1.0', name: 'DINOv3 ' + d.name,
@@ -116,11 +117,43 @@
     return `${D.is_admin ? `<div class="mb-3"><button class="btn btn-sm btn-primary" id="mrNew"><i class="bi bi-plus-lg"></i> Novo modelo</button>
         <div class="btn-group btn-group-sm ms-1"><button class="btn btn-outline-primary dropdown-toggle" data-bs-toggle="dropdown"><i class="bi bi-stars"></i> Novo modelo DINOv3</button>
           <ul class="dropdown-menu">${DINO.map((d, i) => `<li><a class="dropdown-item" href="#" data-dino="${i}">${esc(d.name)} <span class="ai-meta">${d.dims} dim.</span></a></li>`).join('')}</ul></div>
+        <button class="btn btn-sm btn-outline-secondary ms-1" id="mrGuide"><i class="bi bi-signpost-split"></i> Guia passo a passo DINOv3</button>
         <span class="ai-meta ms-2">Aprovar assina o manifesto (imutável); mudanças = versão nova.</span></div>` : '<div class="ai-meta mb-3">Só os administradores definem e aprovam modelos.</div>'}
       ${rows || '<div class="ai-stat ai-meta">Ainda não há modelos registados.</div>'}`;
   }
-  function editor(manifest, title) {
-    const body = A.modal(title, `<div class="ai-meta mb-2">Manifesto JSON. Os pesos têm de estar no MinIO (<code>ai-models/…</code>): num servidor, <b>Importar pesos</b> envia uma pasta local do agente e devolve o bloco <code>weights</code>.</div>
+  // Guia passo a passo para pôr o DINOv3 a funcionar (licença → pesos → pacote/receita → importar → manifesto → aprovar → instalar → usar)
+  function dinoGuide() {
+    const lnk = (u, t) => `<a href="${u}" target="_blank" rel="noopener noreferrer">${t} <i class="bi bi-box-arrow-up-right"></i></a>`;
+    const cmd = c => `<div class="ai-cmd my-1"><code>${esc(c)}</code><button class="btn btn-sm btn-outline-secondary" data-copy="${esc(c)}" title="Copiar"><i class="bi bi-clipboard"></i></button></div>`;
+    const step = (n, t, body) => `<div class="d-flex gap-3 mb-3"><div class="badge rounded-pill bg-primary align-self-start" style="min-width:1.9rem">${n}</div><div class="flex-grow-1"><div class="fw-semibold">${t}</div><div class="small">${body}</div></div></div>`;
+    const mb = A.modal('Guia: pôr o DINOv3 a funcionar', `
+      <div class="ai-meta mb-3">Passo a passo, do zero até à pesquisa visual. Os pesos do DINOv3 têm licença própria da Meta e não são distribuídos pelo PK: tens de os obter tu.</div>
+      ${step(1, 'Aceitar a licença e obter os pesos', `Lê a ${lnk('https://github.com/facebookresearch/dinov3/blob/main/LICENSE.md', 'DINOv3 License')} (confirma se o teu uso é permitido; o texto não fala explicitamente de uso comercial) e pede acesso ao modelo:
+        ${lnk('https://github.com/facebookresearch/dinov3', 'repositório oficial (README com o formulário de download da Meta)')} · ${DINO.filter(d => !d.sat).map(d => lnk('https://huggingface.co/facebook/dinov3-' + d.k + '-pretrain-' + d.d, d.k)).join(' · ')}.<br>No Hugging Face tens de estar autenticado e aceitar as condições na página do modelo.`)}
+      ${step(2, 'Descarregar para o servidor de processamento', `No servidor (com Python e <code>huggingface_hub</code>; ex.: ViT-S/16), numa pasta só para este modelo:${cmd('huggingface-cli login')}${cmd('huggingface-cli download facebook/dinov3-vits16-pretrain-lvd1689m --local-dir ~/dinov3-vits16')}
+        A pasta tem de ter pelo menos <code>config.json</code>, <code>preprocessor_config.json</code> e <code>model.safetensors</code>.`)}
+      ${step(3, 'Instalar o pacote pkdino e a receita dinov3', `Em Agent Updates, cria, aprova e publica o pacote <code>pkdino</code>; depois, em Installations, executa (simulação → aprovação → instalação) a receita <code>dinov3</code> no servidor (instala transformers, FAISS, numpy e UMAP).
+        <div class="mt-1"><a class="btn btn-sm btn-outline-primary" href="#/updates" data-close>Agent Updates</a> <a class="btn btn-sm btn-outline-primary" href="#/installations" data-close>Installations</a></div>`)}
+      ${step(4, 'Importar os pesos para o MinIO', `Envia a pasta do passo 2 para <code>ai-models</code>; o resultado traz o bloco <code>weights</code> (sha256, tamanho, ref).
+        <div class="mt-1"><button class="btn btn-sm btn-outline-primary" data-g="import"><i class="bi bi-cloud-upload"></i> Importar pesos…</button></div>`)}
+      ${step(5, 'Criar o modelo no Registo', `Escolhe a variante (igual à que descarregaste); cola o bloco <code>weights</code> no manifesto, valida e guarda o rascunho.
+        <div class="mt-1 d-flex flex-wrap gap-1">${DINO.map((d, i) => `<button class="btn btn-sm btn-outline-primary" data-g="new" data-i="${i}">${esc(d.name)}</button>`).join('')}</div>`)}
+      ${step(6, 'Aprovar e instalar no servidor', `Um administrador aprova o modelo (aprovar = aceitar a licença; o manifesto fica assinado e imutável). Depois, no separador Servidores, instala/verifica o modelo no servidor e, se quiseres, carrega-o em memória.
+        <div class="mt-1"><button class="btn btn-sm btn-outline-primary" data-g="tab" data-t="servers">Ir para Servidores</button></div>`)}
+      ${step(7, 'Usar no Data Explorer', `Em «Pesquisa visual» calcula embeddings do dataset e cria um índice; depois pesquisa por exemplos, procura duplicados e clusters, ou abre o «Mapa de embeddings».
+        <div class="mt-1"><a class="btn btn-sm btn-primary" href="#/explorer" data-close>Abrir o Data Explorer</a></div>`)}`, 'lg');
+    mb.onclick = ev => {
+      if (ev.target.closest('a[data-close]')) { A.closeModal(); return; }
+      const g = ev.target.closest('[data-g]');
+      if (!g) return;
+      const k = g.dataset.g;
+      if (k === 'import') { A.closeModal(); importDialog(); }
+      else if (k === 'new') { A.closeModal(); editor(dinoManifest(DINO[+g.dataset.i]), 'Novo modelo DINOv3', DINO_HINT); }
+      else if (k === 'tab') { A.closeModal(); tab = g.dataset.t; draw(); }
+    };
+  }
+  function editor(manifest, title, hint) {
+    const body = A.modal(title, `${hint ? `<div class="alert alert-warning small">${hint}</div>` : ''}<div class="ai-meta mb-2">Manifesto JSON. Os pesos têm de estar no MinIO (<code>ai-models/…</code>): num servidor, <b>Importar pesos</b> envia uma pasta local do agente e devolve o bloco <code>weights</code>.</div>
       <textarea id="mrJson" class="form-control font-monospace" rows="22" spellcheck="false">${esc(JSON.stringify(manifest, null, 2))}</textarea>
       <div id="mrVal" class="small mt-2"></div>
       <div class="mt-3 d-flex gap-2"><button class="btn btn-outline-secondary" id="mrValidate">Validar</button><button class="btn btn-primary" id="mrSave">Guardar rascunho</button></div>`, 'lg');
@@ -301,7 +334,7 @@
   // ── eventos ──
   async function onClick(ev) {
     const dn = ev.target.closest('[data-dino]');
-    if (dn) { ev.preventDefault(); return editor(dinoManifest(DINO[+dn.dataset.dino]), 'Novo modelo DINOv3'); }
+    if (dn) { ev.preventDefault(); return editor(dinoManifest(DINO[+dn.dataset.dino]), 'Novo modelo DINOv3', DINO_HINT); }
     const t = ev.target.closest('a[data-tab],button'); if (!t) return;
     if (t.dataset.tab) { ev.preventDefault(); tab = t.dataset.tab; msg = null; if (tab === 'cmds') cmds = null; draw(); if (tab === 'test') testPrepare(); return; }
     const sp = s => s.split('|');
@@ -320,6 +353,7 @@
       }
     if (t.id === 'mrBudgetSave') { try { await A.api('mr_server_set', {server_id: sel, vram_budget_mb: el.querySelector('#mrBudget').value.trim() || null}); msg = {ok: true, t: 'Orçamento guardado (aplica-se no próximo contacto do agente).'}; } catch (e) { msg = {ok: false, t: e.message}; } return load(); }
     if (t.id === 'mrImport') return importDialog();
+    if (t.id === 'mrGuide') return dinoGuide();
     if (t.id === 'tRun') return testRun();
     if (t.dataset.op) {
       const [i, v] = sp(t.dataset.m), op = t.dataset.op;

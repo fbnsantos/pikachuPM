@@ -1,0 +1,21 @@
+{
+  "id": "opencv",
+  "version": "1.0.0",
+  "title": "OpenCV",
+  "description": "OpenCV para Python (rodas oficiais do PyPI). Por omissão a variante headless, sem dependências gráficas.",
+  "requires": {"python": "3.8", "min_free_mb": 500},
+  "depends": [{"recipe": "python-venv", "params": {"venv": "{venv}"}}],
+  "params": {"venv": {"type": "name", "default": "pk-ai"},
+             "package": {"type": "choice", "default": "opencv-python-headless",
+                         "choices": ["opencv-python-headless", "opencv-contrib-python-headless", "opencv-python", "opencv-contrib-python"]}},
+  "privileged": false,
+  "operations": ["pip_install"],
+  "steps": [
+    {"id": "cv", "title": "{package}", "op": "pip_install", "args": {"venv": "{venv}", "packages": ["{package}>=4.8", "numpy>=1.22"]}}
+  ],
+  "verify": [
+    {"title": "pacote", "check": "pip_installed", "args": {"venv": "{venv}", "packages": ["{package}>=4.8"]}},
+    {"title": "import cv2", "check": "python_probe", "args": {"venv": "{venv}", "probe": "cv2"}}
+  ],
+  "recover": {"undo": ["pip_install"], "auto": false}
+}

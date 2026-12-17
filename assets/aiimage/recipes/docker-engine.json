@@ -1,0 +1,27 @@
+{
+  "id": "docker-engine",
+  "version": "1.0.0",
+  "title": "Docker Engine",
+  "description": "Docker CE do repositório oficial (download.docker.com), com containerd e o plugin compose. O utilizador do agente pode ser juntado ao grupo docker.",
+  "requires": {"distro": ["ubuntu", "debian"], "min_free_mb": 2000,
+               "conflicts_dpkg": ["docker.io", "docker-doc", "podman-docker", "containerd", "runc"]},
+  "params": {"add_agent_to_group": {"type": "bool", "default": true}},
+  "privileged": true,
+  "operations": ["apt_install", "apt_repo", "systemd_enable", "group_add"],
+  "steps": [
+    {"id": "prereq", "title": "Pré-requisitos (ca-certificates, curl)", "op": "apt_install", "args": {"packages": ["ca-certificates", "curl"]}},
+    {"id": "repo", "title": "Repositório Docker", "op": "apt_repo", "args": {"repo": "docker"}},
+    {"id": "pkgs", "title": "Pacotes Docker", "op": "apt_install",
+     "args": {"packages": ["docker-ce", "docker-ce-cli", "containerd.io", "docker-buildx-plugin", "docker-compose-plugin"]}},
+    {"id": "service", "title": "Serviço docker activo", "op": "systemd_enable", "args": {"unit": "docker"}},
+    {"id": "group", "title": "Utilizador do agente no grupo docker", "op": "group_add", "args": {"group": "docker"}, "when": "add_agent_to_group"}
+  ],
+  "verify": [
+    {"title": "docker responde", "check": "command", "args": {"tool": "docker", "min_version": "20.10"}},
+    {"title": "docker compose", "check": "command", "args": {"tool": "docker-compose"}},
+    {"title": "serviço activo", "check": "service_active", "args": {"unit": "docker"}},
+    {"title": "pacotes instalados", "check": "dpkg_installed", "args": {"packages": ["docker-ce", "containerd.io"]}}
+  ],
+  "recover": {"undo": ["apt_install", "apt_repo", "group_add"], "auto": false,
+              "notes": "Remove apenas os pacotes que esta instalação adicionou e o repositório que criou. Imagens e volumes em /var/lib/docker não são apagados."}
+}

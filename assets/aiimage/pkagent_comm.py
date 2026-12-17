@@ -20,12 +20,13 @@ import pkagent_models
 import pkagent_monitor
 import pkagent_packages
 import pkagent_plugins
+import pkagent_recipes
 import pkagent_storage
 import pkagent_tasks
 import pkagent_updates
 
-MODULE_VERSION = "2"
-FEATURES = ["delta", "inventory", "maintenance", "reserve"]
+MODULE_VERSION = "3"
+FEATURES = ["delta", "inventory", "maintenance", "reserve", "recipes"]
 SLOW = ("packages", "plugins", "storage", "models", "install", "inventory")
 
 
@@ -62,6 +63,9 @@ class Agent:
                           "previous": st.get("previous"), "pending": (st.get("pending") or {}).get("version"),
                           "failed": sorted(st["failed"].keys()), "deferred": st.get("deferred")},
                  events=st["events"][-50:], maintenance=bool((st.get("maintenance") or {}).get("on")))
+        inst = pkagent_recipes.report()
+        if inst:
+            b["installs"] = inst
         parts, dig = self.slow_parts()
         b["digests"] = dig
         for k, v in parts.items():
@@ -106,6 +110,10 @@ class Agent:
         pkagent_updates.confirm_health()
         if "packages" in r or "packages_wanted" in r:
             pkagent_packages.sync(self.api, r.get("packages") or [], r.get("packages_wanted"), self.cfg.get("release_pubkey"))
+        if r.get("install_ack"):
+            pkagent_recipes.ack(r["install_ack"])
+        if r.get("installs"):
+            pkagent_recipes.receive(r["installs"], self.cfg.get("release_pubkey"))
         if r.get("release"):
             pkagent_updates.handle_offer(self.api, self.cfg, r["release"], busy)
 
@@ -130,6 +138,8 @@ class Agent:
                 self.after(b, r)
                 self.handle(r, busy)
                 pkagent_storage.housekeeping()
+                if pkagent_recipes.running() or b.get("installs"):
+                    interval = min(interval, 5)   # progresso das instalações chega depressa ao PK
             except boot.Revoked as e:
                 boot.log("Acesso revogado pelo PK (%s). Emparelha de novo para voltar a ligar." % e)
                 raise SystemExit(boot.EXIT_REVOKED)
@@ -150,6 +160,6 @@ def status_ping(cfg):
 def selftest():
     """Chamado por pk_aiimage_agent.py --selftest: cada módulo verifica-se a si próprio."""
     for m in (pkagent_updates, pkagent_monitor, pkagent_tasks, pkagent_storage, pkagent_models,
-              pkagent_packages, pkagent_plugins, pkagent_install, pkagent_inventory, pkagent_gpu):
+              pkagent_packages, pkagent_plugins, pkagent_install, pkagent_inventory, pkagent_gpu, pkagent_recipes):
         if hasattr(m, "selftest"):
             m.selftest()

@@ -50,8 +50,7 @@ MOCK = {
                      "gpus": [{"name": "NVIDIA RTX 4090", "util": 88, "mem_used": 20000, "mem_total": 24564, "temp": 71, "power_w": 380}, {"name": "NVIDIA RTX 4090", "util": 0, "mem_used": 300, "mem_total": 24564, "temp": 35, "power_w": 22}]},
             runtime={"busy": {"busy": True, "jobs": 2, "gpu_procs": 1, "per_gpu": {"0": {"procs": 1, "mem": 20000}},
                               "reserved": {"gpus": [0], "cpus": 16, "mem_mb": 65536, "vram_mb": 20480, "jobs": 1}},
-                     "features": ["packages", "plugins", "delta", "inventory", "maintenance", "reserve"],
-                     "features": ["packages", "plugins"],
+                     "features": ["packages", "plugins", "delta", "inventory", "maintenance", "reserve", "recipes"],
                      "packages": {"imgtools": {"version": "1.0.0", "active": True, "failed": []}},
                      "plugins": [{"id": "imgtools.image_stats", "version": "1.0.0", "kind": "infer", "description": "Conta imagens por formato"}],
                      "install": {"mode": "system", "kill_mode": "control-group", "systemd": True},
@@ -87,6 +86,39 @@ MOCK = {
                "net": {"now": {"rx": 2500000, "tx": 180000, "span": 20}, "avg5": {"rx": 900000, "tx": 120000, "span": 300}, "ifaces": ["eth0"]},
                "samples": 20, "at": ts},
 }
+# Installation Manager: as receitas reais do disco, no formato de ai_recipes_public
+def _pub(i, f):
+    r = json.load(open(os.path.join(REPO, "assets", "aiimage", "recipes", f)))
+    return {"id": i, "rid": r["id"], "version": r["version"], "title": r["title"], "status": "active", "sha": "ab" * 32, "description": r.get("description", ""),
+            "privileged": r["privileged"], "operations": r["operations"], "requires": r.get("requires", {}), "params": r.get("params", {}),
+            "depends": [d["recipe"] for d in r.get("depends", [])], "steps": [{"id": x["id"], "title": x.get("title", x["id"]), "op": x["op"]} for x in r["steps"]],
+            "verify": [x.get("title", x["check"]) for x in r["verify"]], "recover": r.get("recover", {}), "checks": CHECKS[:3], "created_at": ts, "created_by": "admin"}
+MOCK["recipes"] = [_pub(i + 1, f) for i, f in enumerate(sorted(os.listdir(os.path.join(REPO, "assets", "aiimage", "recipes"))))]
+MOCK["disk_recipes"] = [{"rid": "opencv", "version": "1.1.0", "title": "OpenCV", "valid": True, "is_new": True, "published": "1.0.0"}]
+MOCK["install_state"] = {"1": {"docker-engine": {"version": "1.0.0", "mode": "apply", "ok": True, "at": ts, "error": None},
+                               "nvidia-container-toolkit": {"version": "1.0.0", "mode": "verify", "ok": False, "at": ts, "error": "runtime nvidia não registado"}}}
+_i = lambda **k: dict({"server_id": 1, "version": "1.0.0", "params": {}, "requested_by": "admin", "requested_at": ts, "approved_by": None, "approved_at": None,
+                       "dry_run_id": None, "recover_of": None, "sent_at": None, "started_at": None, "ended_at": None, "progress": None, "error": None}, **k)
+MOCK["installs"] = [
+    _i(id=7, rid="pytorch-cuda", mode="apply", status="running", params={"venv": "pk-ai", "cuda": "auto"}, approved_by="admin", started_at=ts,
+       progress={"pct": 47.5, "msg": "torch e torchvision (cu124)"}),
+    _i(id=6, rid="nvidia-container-toolkit", mode="apply", status="awaiting", params={"allow_restart": False}, dry_run_id=5, requested_by="ana"),
+    _i(id=5, rid="nvidia-container-toolkit", mode="dry_run", status="done", params={"allow_restart": False}, ended_at=ts),
+    _i(id=4, rid="docker-engine", mode="apply", status="done", params={"add_agent_to_group": True}, approved_by="admin", ended_at=ts),
+    _i(id=3, rid="minio-sdk", mode="apply", status="failed", params={"venv": "pk-ai"}, ended_at=ts, error="dependências em falta: python-venv")]
+_dry = {"ok": True, "mode": "dry_run", "changed": False, "would_change": ["repo", "pkgs", "runtime", "restart"],
+        "requirements": [{"check": "distro", "ok": True, "detail": "ubuntu 24.04"}, {"check": "gpu", "ok": True, "detail": "GPU NVIDIA com driver (CUDA 12.4)"},
+                         {"check": "sudo", "ok": True, "detail": "sudo sem password disponível"}],
+        "deps": [{"recipe": "docker-engine", "ok": True, "detail": "verificada"}],
+        "steps": [{"id": "prereq", "title": "Pré-requisitos (curl, gnupg)", "status": "ok", "detail": "já feito — instalados: curl 8.5.0, gnupg 2.4.4"},
+                  {"id": "repo", "title": "Repositório NVIDIA Container Toolkit", "status": "planned", "detail": "adicionar o repositório nvidia-container-toolkit"},
+                  {"id": "pkgs", "title": "Pacote nvidia-container-toolkit", "status": "planned", "detail": "instalar 4 pacote(s): nvidia-container-toolkit, …"},
+                  {"id": "runtime", "title": "Runtime nvidia no Docker", "status": "planned", "detail": "nvidia-ctk runtime configure --runtime=docker"},
+                  {"id": "restart", "title": "Reiniciar o Docker", "status": "planned", "detail": "systemctl restart docker"}],
+        "verify": [{"check": "command", "title": "nvidia-ctk", "ok": False, "detail": "nvidia-ctk não responde"}], "notes": [], "recovered": []}
+INST = {str(x["id"]): dict(x, log="10:00:01 Receita %s · modo %s\n10:00:02 [ 10%%] requisitos\n" % (x["rid"], x["mode"]),
+                           result=_dry if x["id"] in (5, 6) else None) for x in MOCK["installs"]}
+INST["8"] = dict(INST["5"], id=8, rid="docker-engine", status="running", result=None, ended_at=None, progress={"pct": 30, "msg": "Repositório Docker"})
 HIST = {"history": [{"at": ts, "type": "healthy", "version": "2.0.0", "from_version": "1.0", "detail": "heartbeat e selftest ok"},
                     {"at": ts, "type": "deferred", "version": "2.0.1", "from_version": "2.0.0", "detail": "1 trabalho(s) em curso"}]}
 html = """<!doctype html><html><head><meta charset="utf-8"><title>AI Image (simulado)</title>
@@ -94,14 +126,15 @@ html = """<!doctype html><html><head><meta charset="utf-8"><title>AI Image (simu
 <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/bootstrap-icons@1.11.3/font/bootstrap-icons.min.css">
 <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.0/dist/js/bootstrap.bundle.min.js"></script>
 <script>
-window.__calls = []; const MOCK = %s, HIST = %s;
+window.__calls = []; const MOCK = %s, HIST = %s, INST = %s;
 window.fetch = async (url, opt) => { window.__calls.push([url, opt && opt.body]);
   const a = new URL(url, location.href).searchParams.get('action');
-  const body = a === 'list' ? MOCK : a === 'history' ? HIST : {ok: true};
+  const q = new URL(url, location.href).searchParams;
+  const body = a === 'list' ? MOCK : a === 'history' ? HIST : a === 'install_get' ? {install: INST[q.get('id')]} : a === 'install_create' ? {ok: true, id: 8, status: 'queued'} : {ok: true};
   return {ok: true, status: 200, json: async () => body}; };
 window.onerror = (m, s, l) => { document.title = 'ERR ' + m + ' @' + l; };
 </script></head><body><header style="background:#ffcc00;padding:10px">Cabeçalho do PK (simulado)</header><main style="padding:20px">%s</main></body></html>
-""" % (json.dumps(MOCK), json.dumps(HIST), tab)
+""" % (json.dumps(MOCK), json.dumps(HIST), json.dumps(INST), tab)
 
 root = tempfile.mkdtemp(prefix="aiimg-ui-")
 shutil.copytree(os.path.join(REPO, "assets", "aiimage", "app"), os.path.join(root, "assets", "aiimage", "app"))

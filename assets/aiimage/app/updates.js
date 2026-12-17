@@ -6,9 +6,10 @@
   const EV = {installed: 'instalada', healthy: 'saudável', rollback: 'rollback', failed: 'falhou', deferred: 'adiada', adopted: 'registada',
               paired: 'emparelhado', test: 'em teste', paused: 'suspenso', resumed: 'retomado', retry: 'nova tentativa', revoked: 'revogado', crash: 'terminou',
               pkginstalled: 'pacote instalado', pkgfailed: 'pacote falhou', pkgremoved: 'pacote desactivado',
-              maintenance: 'manutenção', maint_off: 'fim da manutenção'};
+              maintenance: 'manutenção', maint_off: 'fim da manutenção',
+              install: 'receita ok', installfail: 'receita falhou', instreq: 'instalação pedida', instok: 'instalação aprovada'};
   const EVC = {healthy: 'success', rollback: 'danger', failed: 'danger', deferred: 'warning', installed: 'info', crash: 'danger',
-               pkginstalled: 'info', pkgfailed: 'danger', pkgremoved: 'secondary'};
+               pkginstalled: 'info', pkgfailed: 'danger', pkgremoved: 'secondary', install: 'success', installfail: 'danger', instreq: 'warning', instok: 'info'};
   const PST = {draft: ['secondary', 'rascunho'], approved: ['success', 'aprovado'], retired: ['dark', 'retirado']};
 
   function srvState(s) {

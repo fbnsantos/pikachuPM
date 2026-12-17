@@ -9,7 +9,7 @@ Arquitectura e contratos: [AIIMAGE_ARCHITECTURE.md](AIIMAGE_ARCHITECTURE.md). Es
 - [x] Navegação por hash sem recarregar o PK, secção mantida após refresh, carregamento a pedido dos módulos
 - [x] **Overview** — servidores (online/offline/por emparelhar), GPUs (uso, VRAM), trabalhos, estado dos agentes, CPU 1/5/15 min e memória do servidor do PK
 - [x] **Servers** — emparelhamento (instalador de uso único), monitorização (CPU, load, memória, disco, GPUs NVIDIA, ocupação), editar, re-emparelhar, revogar, remover
-- [x] **Installations** — versão do agente, release, assinatura, sistema, Python e utilizador por servidor; estrutura de ficheiros
+- [x] **Installations** — Installation Manager (receitas, estado por servidor, dry-run, pedidos, aprovação, progresso, logs, recuperação) + versão do agente, release, serviço e pacotes por servidor
 - [x] **Jobs** — trabalhos do worker reportados pelos servidores (em curso e recentes)
 - [x] **Agent Updates** — releases assinadas, teste num servidor, aprovação (normal/urgente), retirar, pausa global e por servidor, "Tentar de novo", histórico por servidor
 - [x] Placeholders "Em desenvolvimento" para os outros módulos
@@ -28,6 +28,7 @@ Arquitectura e contratos: [AIIMAGE_ARCHITECTURE.md](AIIMAGE_ARCHITECTURE.md). Es
 - [x] Recursos físicos / disponíveis / reservados por tarefas (`--gpus/--cpus/--mem/--vram`)
 - [x] Heartbeat delta (partes lentas e inventário só quando mudam)
 - [x] Servers: capacidades, disponibilidade, estado; descrição, tags, filtro, modo de manutenção
+- [x] **Installation Manager** (2.3): receitas versionadas e assinadas (requisitos, parâmetros, dependências, operações autorizadas, verificações, recuperação) para Docker Engine, NVIDIA Container Toolkit, ambiente virtual Python, PyTorch com CUDA, OpenCV, Transformers e MinIO SDK; dry-run, progresso, logs, aprovação de um admin, verificação após instalação, idempotentes; sem shell nem drivers NVIDIA/kernel
 - [x] Actualização adiada durante treino/inferência; modo urgente sem terminar processos
 - [x] Supervisor / agente de comunicação / worker separados
 - [x] **Agente modular (2.1)**: bootstrap pequeno (emparelhamento, supervisor, rollback) + módulos `pkagent_comm`, `updates`, `monitor`, `install`, `tasks`, `storage`, `models`, `packages`, `plugins`; instalador continua a ser um só ficheiro (módulos embebidos); compatível com agentes 1.0 e 2.0 instalados
@@ -57,13 +58,14 @@ Arquitectura e contratos: [AIIMAGE_ARCHITECTURE.md](AIIMAGE_ARCHITECTURE.md). Es
 
 ### Próximos passos técnicos
 1. **Lançar trabalhos e plugins a partir do PK** (base de Training/Pipelines): fila no PK entregue no heartbeat → `pkagent_plugins.run()` / `pkagent_tasks.launch()` (já existem e já correm à parte); escolher o servidor pelo inventário e pelos recursos livres/reservados, respeitando a manutenção; saída e resultados por blocos para o PK.
-2. **Pacotes**: teste num servidor (canário) antes de aprovar, como nas releases; dependências entre pacotes; mostrar o resultado dos plugins no PK.
-3. **Modelos**: sincronizar o registo local com o Storage (S3) do PK.
-4. **Assinatura fora do PK**: chave privada offline; o PK só guarda o manifesto e a assinatura (riscos 1 e 2 da arquitectura).
-5. **Rotação de chave**: manifesto com `next_pubkey` assinado pela chave actual.
-6. Mostrar na UI quando o polling falha (sessão expirada, PK sem BD).
-7. Juntar o emparelhamento comum de Shell remota / MQTT & WebRTC / AI Image numa biblioteca.
-8. Remover as colunas antigas da 1.0 quando não houver agentes 1.0.
+2. **Installation Manager**: fixar versões exactas por receita (lockfile), receitas para outros sistemas (RHEL/dnf), escolher a receita a partir do inventário (sugerir o que falta), aplicar a vários servidores de uma vez.
+3. **Pacotes**: teste num servidor (canário) antes de aprovar, como nas releases; dependências entre pacotes; mostrar o resultado dos plugins no PK.
+4. **Modelos**: sincronizar o registo local com o Storage (S3) do PK.
+5. **Assinatura fora do PK**: chave privada offline; o PK só guarda o manifesto e a assinatura (riscos 1 e 2 da arquitectura).
+6. **Rotação de chave**: manifesto com `next_pubkey` assinado pela chave actual.
+7. Mostrar na UI quando o polling falha (sessão expirada, PK sem BD).
+8. Juntar o emparelhamento comum de Shell remota / MQTT & WebRTC / AI Image numa biblioteca.
+9. Remover as colunas antigas da 1.0 quando não houver agentes 1.0.
 
 ## Precisa de validação num servidor real
 
@@ -77,6 +79,7 @@ Nada disto foi testado fora de WSL com PK simulado:
 - [ ] Serviço de sistema reinstalado com `sudo … --install --user …` (KillMode=process) e um treino longo a sobreviver a `systemctl restart pk-aiimage-agent`.
 - [ ] NVML num servidor com GPU NVIDIA real (e no WSL com GPU): comparar o inventário/métricas com o `nvidia-smi`; confirmar que já não corre `nvidia-smi` a cada heartbeat.
 - [ ] Inventário num servidor com Docker + NVIDIA Container Toolkit (grupo `docker` e sem ele) e com conda.
+- [ ] **Installation Manager num Ubuntu/Debian real** (testado só com ferramentas simuladas): Docker Engine e NVIDIA Container Toolkit com `sudo -n` configurado (e sem ele), repositórios e chaves reais, `apt-get -s` real a confirmar que a guarda dos drivers não dá falsos positivos, PyTorch real de `download.pytorch.org` (tamanho/tempo; a variante escolhida pela versão CUDA do driver), OpenCV/Transformers/MinIO num venv criado com `python3-venv`, recuperação do NVIDIA Container Toolkit (daemon.json reposto). Também `recipe_publish` no PK real (validação com python3).
 - [ ] "Criar release" no PK real: confirmar que o `--selftest` corre (python3 e `proc_open` disponíveis para o PHP; senão aparece "não executado") e que demora < 30 s.
 - [ ] Criar/aprovar o pacote `imgtools` no PK real (pastas `assets/aiimage/packages/` legíveis pelo PHP, tamanho em `aiimg_package_files`) e correr o plugin num servidor com imagens reais.
 - [ ] `nvidia-smi` em máquinas reais: várias GPUs, MIG, drivers sem `temperature.gpu`, processos de outros utilizadores em `--query-compute-apps`, máquinas sem GPU.

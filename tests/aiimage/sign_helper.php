@@ -4,6 +4,7 @@
 // php sign_helper.php <api/aiimage.php> bundle <dir>           → {bundle}: módulos embebidos como no instalador
 // php sign_helper.php <api/aiimage.php> package <dir> <nome>   → manifesto + assinatura como em package_create (<dir>/packages/<nome>)
 // php sign_helper.php <api/aiimage.php> raw < texto            → assina o texto tal como está
+// php sign_helper.php <api/aiimage.php> recipe <assets> <f>    → verificações + manifesto assinado de uma receita
 // Chave: variável de ambiente SK (base64 de 64 bytes).
 if (PHP_SAPI !== 'cli') { http_response_code(404); exit; }   // só para testes na linha de comandos
 define('PK_AIIMAGE_SIGNING_KEY', getenv('SK'));
@@ -28,6 +29,12 @@ switch ($argv[2]) {
         [$meta, $files] = ai_disk_package($argv[4]);
         $manifest = ai_build_package_manifest($meta, $files);
         $out['files'] = array_map('base64_encode', $files);
+        break;
+    case 'recipe':   // php sign_helper.php <api> recipe <assets> <receita.json> → verificações + manifesto como em recipe_publish
+        $text = file_get_contents($argv[4]);
+        $out['checks'] = ai_recipe_checks($text, null);
+        $out['failed'] = ai_checks_failed($out['checks']);
+        $manifest = ai_build_recipe_manifest(json_decode($text, true) ?: []);
         break;
     default:
         $files = ai_agent_files();

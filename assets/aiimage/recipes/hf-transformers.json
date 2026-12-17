@@ -1,0 +1,20 @@
+{
+  "id": "hf-transformers",
+  "version": "1.0.0",
+  "title": "Hugging Face Transformers",
+  "description": "transformers, huggingface_hub, safetensors e accelerate. Para usar GPU instala antes a receita PyTorch com CUDA no mesmo ambiente.",
+  "requires": {"python": "3.9", "min_free_mb": 1500},
+  "depends": [{"recipe": "python-venv", "params": {"venv": "{venv}"}}],
+  "params": {"venv": {"type": "name", "default": "pk-ai"}},
+  "privileged": false,
+  "operations": ["pip_install"],
+  "steps": [
+    {"id": "hf", "title": "transformers e huggingface_hub", "op": "pip_install",
+     "args": {"venv": "{venv}", "packages": ["transformers>=4.40,<6", "huggingface_hub>=0.23", "safetensors>=0.4", "accelerate>=0.30"]}}
+  ],
+  "verify": [
+    {"title": "pacotes", "check": "pip_installed", "args": {"venv": "{venv}", "packages": ["transformers>=4.40", "huggingface_hub>=0.23"]}},
+    {"title": "import transformers", "check": "python_probe", "args": {"venv": "{venv}", "probe": "transformers"}}
+  ],
+  "recover": {"undo": ["pip_install"], "auto": false}
+}

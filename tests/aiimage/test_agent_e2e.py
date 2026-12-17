@@ -100,7 +100,8 @@ SLOW = ("packages", "plugins", "storage", "models", "install", "inventory")
 def reset():
     S.clear()
     S.update(target=None, failed=None, history=[], proto=None, release_sha=None, clear=None, rel={}, body={},
-             pkgs={}, clear_pkg=False, slow={}, dig={}, raw=[], maint=None, refresh=False)
+             pkgs={}, clear_pkg=False, slow={}, dig={}, raw=[], maint=None, refresh=False,
+             inst_offer=[], inst_rep={}, inst_seen=[])
 
 
 def fill(t):
@@ -169,6 +170,15 @@ class H(http.server.BaseHTTPRequestHandler):
             res["maintenance"] = S["maint"]
         if S["refresh"] and "inventory" in feats:
             res["inventory_refresh"], S["refresh"] = True, False
+        if "recipes" in feats and not b.get("status_only"):   # Installation Manager: relatórios → ack; próximo pedido
+            for r in b.get("installs") or []:
+                S["inst_rep"][r["id"]] = r
+                S["inst_seen"].append(r["id"])
+            fin = [r["id"] for r in b.get("installs") or [] if r["status"] != "running"]
+            if fin:
+                res["install_ack"] = fin
+            if S["inst_offer"]:
+                res["installs"], S["inst_offer"] = S["inst_offer"], []
         if S["clear"]:
             res["clear_failed"], S["clear"] = S["clear"], None
         if t and t["version"] != S["failed"]:
@@ -367,6 +377,26 @@ try:
     S["maint"] = {"on": False, "note": ""}
     E.wait(lambda: not (E.state().get("maintenance") or {}).get("on"), 30, "fim da manutenção chega ao agente")
     E.wait(lambda: not (S["body"].get("busy") or {}).get("reserved", {}).get("jobs"), 30, "trabalho terminado → reserva libertada")
+
+    # Installation Manager pelo heartbeat: pedido assinado → trabalho "install" → relatório → ack
+    rec = json.loads(php(HERE + "/sign_helper.php", API, "recipe", ASSETS + "/", os.path.join(ASSETS, "recipes", "python-venv.json")))
+    ok(not rec["failed"], "receita python-venv assinada pelo PK")
+    ok("recipes" in S["body"].get("features", []), "agente anuncia a feature recipes")
+    S["inst_offer"] = [{"id": 901, "mode": "dry_run", "recipe": rec["manifest"], "signature": rec["signature"], "deps": [], "params": {"venv": "e2e"}},
+                       {"id": 902, "mode": "dry_run", "recipe": rec["manifest"] + " ", "signature": rec["signature"], "deps": [], "params": {}}]
+    E.wait(lambda: (S["inst_rep"].get(901) or {}).get("status") in ("done", "failed"), 60, "dry-run pedido pelo PK corre e é reportado")
+    r9 = S["inst_rep"].get(901) or {}
+    res9 = r9.get("result") or {}
+    ok(res9.get("mode") == "dry_run" and res9.get("steps") and res9.get("params", {}).get("venv") == "e2e" and "Receita python-venv" in r9.get("log", ""),
+       "relatório com passos, parâmetros e log")
+    ok(not os.path.exists(os.path.join(E.inst, "data", "envs", "e2e")), "dry-run pelo heartbeat não criou o ambiente")
+    ok(any(json.load(open(os.path.join(E.inst, "jobs", f))).get("install_id") == 901 and json.load(open(os.path.join(E.inst, "jobs", f))).get("kind") == "install"
+           for f in os.listdir(os.path.join(E.inst, "jobs")) if f.endswith(".json") and f.count(".") == 1), "corre como trabalho do tipo install")
+    E.wait(lambda: (S["inst_rep"].get(902) or {}).get("status") == "failed", 30, "pedido com manifesto alterado → recusado e reportado")
+    ok("assinatura" in json.dumps(S["inst_rep"][902].get("result")), "motivo: assinatura")
+    n = len(S["inst_seen"])
+    time.sleep(12)
+    ok(not [i for i in S["inst_seen"][n:] if i in (901, 902)], "depois do ack o agente deixa de reportar as operações")
 
     # pacotes + plugins
     S["pkgs"] = {"imgtools": mkpkg()}

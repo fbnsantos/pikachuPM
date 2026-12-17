@@ -1,0 +1,26 @@
+{
+  "id": "nvidia-container-toolkit",
+  "version": "1.0.0",
+  "title": "NVIDIA Container Toolkit",
+  "description": "Permite usar as GPUs dentro de contentores Docker (--gpus all). Não instala nem actualiza o driver NVIDIA: o driver tem de estar instalado.",
+  "requires": {"distro": ["ubuntu", "debian"], "gpu": true, "min_free_mb": 500},
+  "depends": [{"recipe": "docker-engine"}],
+  "params": {"allow_restart": {"type": "bool", "default": false}},
+  "privileged": true,
+  "operations": ["apt_install", "apt_repo", "nvidia_ctk_runtime", "service_restart"],
+  "steps": [
+    {"id": "prereq", "title": "Pré-requisitos (curl, gnupg)", "op": "apt_install", "args": {"packages": ["curl", "gnupg"]}},
+    {"id": "repo", "title": "Repositório NVIDIA Container Toolkit", "op": "apt_repo", "args": {"repo": "nvidia-container-toolkit"}},
+    {"id": "pkgs", "title": "Pacote nvidia-container-toolkit", "op": "apt_install", "args": {"packages": ["nvidia-container-toolkit"]}},
+    {"id": "runtime", "title": "Runtime nvidia no Docker", "op": "nvidia_ctk_runtime", "args": {"engine": "docker"}},
+    {"id": "restart", "title": "Reiniciar o Docker", "op": "service_restart", "args": {"unit": "docker", "allow_running_containers": "{allow_restart}"},
+     "only_if_changed": ["runtime"]}
+  ],
+  "verify": [
+    {"title": "nvidia-ctk", "check": "command", "args": {"tool": "nvidia-ctk", "min_version": "1.14"}},
+    {"title": "runtime nvidia registado", "check": "docker_runtime", "args": {"name": "nvidia"}},
+    {"title": "pacote instalado", "check": "dpkg_installed", "args": {"packages": ["nvidia-container-toolkit"]}}
+  ],
+  "recover": {"undo": ["nvidia_ctk_runtime", "apt_install", "apt_repo"], "auto": true,
+              "notes": "Repõe /etc/docker/daemon.json como estava antes e remove o pacote e o repositório adicionados. Reinicia o Docker à mão depois."}
+}

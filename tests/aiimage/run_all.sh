@@ -4,12 +4,14 @@ cd "$(dirname "$0")/../.." || exit 1
 rc=0
 echo "== lint =="
 php -l api/aiimage.php >/dev/null && php -l tabs/aiimage.php >/dev/null || rc=1
-python3 -c "import ast,sys; [ast.parse(open(f).read(), f) for f in sys.argv[1:]]" assets/aiimage/*.py assets/aiimage/packages/*/*.py tests/aiimage/*.py || rc=1
+python3 -c "import ast,sys; [ast.parse(open(f).read(), f) for f in sys.argv[1:]]" assets/aiimage/*.py assets/aiimage/packages/*/*.py tests/aiimage/*.py tests/aiimage/fixtures/fake_sys.py || rc=1
 PYTHONDONTWRITEBYTECODE=1 python3 assets/aiimage/pk_aiimage_agent.py --selftest >/dev/null || rc=1
 echo "== recursos do servidor do PK (/proc simulado) =="
 php tests/aiimage/test_pk_stats.php || rc=1
 echo "== verificações obrigatórias das releases/pacotes =="
 php tests/aiimage/test_release_checks.php || rc=1
+echo "== Installation Manager (receitas reais, ferramentas de sistema simuladas) =="
+python3 -I tests/aiimage/test_recipes.py || rc=1
 echo "== agente (PK simulado, ~4 min) =="
 python3 -I tests/aiimage/test_agent_e2e.py || rc=1
 echo "== API real + MySQL =="

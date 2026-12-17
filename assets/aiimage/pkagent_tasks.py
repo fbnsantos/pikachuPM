@@ -17,7 +17,7 @@ import time
 
 import pk_aiimage_agent as boot
 
-KINDS = ("train", "infer", "plugin", "other")
+KINDS = ("train", "infer", "plugin", "install", "other")
 KEEP_DONE = 200            # registos de trabalhos terminados guardados (os mais recentes)
 
 

@@ -22,6 +22,11 @@
 // "Criar pacote" (versão nova, manifesto assinado com a mesma chave) → aprovado → oferecido a todos os
 // servidores não suspensos; o agente instala em packages/<nome>/<versão>/ sem reiniciar. Retirado → desactivado.
 //
+// Installation Manager (agente 2.3+, feature "recipes"): assets/aiimage/recipes/<id>.json → "Publicar" (versão nova,
+// verificada e assinada, imutável) → dry-run (em fila) → pedido de instalação (exige dry-run ok, aguarda aprovação de um
+// admin) → um pedido de cada vez no heartbeat → o agente executa só operações implementadas em pkagent_recipes.py (sem
+// shell; nunca drivers NVIDIA/kernel) e reporta progresso, log e resultado (install_ack). Ver AIIMAGE_ARCHITECTURE.md §4.9.
+//
 // Autenticação: web só com sessão PHP; POST exige header X-PK-AIImage: 1. Agente: Bearer <token>.
 // Servidores: todos vêem; gerir = dono ou admin. Releases e pausa global: só admins.
 
@@ -333,7 +338,7 @@ function ai_build_package_manifest(array $meta, array $files): string {
 }
 // ── Verificações obrigatórias (release/pacote só é criada, testada, aprovada ou instalada se todas passarem) ──
 const AI_STABLE_SECS = 10;   // ficheiros alterados há menos do que isto contam como "em edição"
-const AI_REQUIRED = ['pk_aiimage_agent.py', 'pk_aiimage_worker.py', 'pkagent_comm.py', 'pkagent_updates.py', 'pkagent_install.py', 'pkagent_tasks.py'];
+const AI_REQUIRED = ['pk_aiimage_agent.py', 'pk_aiimage_worker.py', 'pkagent_comm.py', 'pkagent_updates.py', 'pkagent_install.py', 'pkagent_tasks.py', 'pkagent_recipes.py'];
 function ai_check(array &$out, string $id, bool $ok, string $detail): bool {
     $out[] = ['check' => $id, 'ok' => $ok, 'detail' => mb_substr($detail, 0, 300)];
     return $ok;
@@ -482,6 +487,98 @@ function ai_compat_problem(array $req, ?array $metrics, ?string $agentVersion): 
         return "agente $agentVersion < {$req['agent']}";
     return null;
 }
+// ── Installation Manager: receitas (assets/aiimage/recipes/<id>.json) ──
+// Declarativas: só operações e verificações implementadas em pkagent_recipes.py (sem shell). O PK valida a estrutura
+// aqui (e com pkagent_recipes.py validate, se houver python3), assina-as e guarda cada versão (imutável).
+const AI_RECIPE_PRODUCT = 'pk-aiimage-recipe';
+const AI_RECIPE_ID = '/^[a-z][a-z0-9\-]{1,39}$/';
+const AI_RECIPE_OPS = ['apt_repo' => true, 'apt_install' => true, 'systemd_enable' => true, 'service_restart' => true, 'group_add' => true,
+                       'nvidia_ctk_runtime' => true, 'venv_create' => false, 'pip_install' => false];   // nome → privilegiada
+const AI_RECIPE_CHECKS = ['dpkg_installed', 'dpkg_absent', 'command', 'service_active', 'group_member', 'docker_runtime', 'venv_ok', 'pip_installed', 'python_probe'];
+const AI_RECIPE_MODES = ['dry_run', 'apply', 'verify', 'recover'];
+// nunca: drivers NVIDIA, kernel (o agente volta a filtrar e simula a transacção apt antes de instalar)
+const AI_FORBIDDEN_APT = '/^(linux-(image|headers|modules|generic|signed|kernel|firmware|lowlatency|hwe)|nvidia-(driver|dkms|kernel|headless|utils|compute-utils|firmware|fabricmanager|settings|prime|[0-9])|libnvidia-(gl|compute|extra|decode|encode|fbc|cfg|common|ifr)|cuda-drivers|xserver-xorg-video-nvidia|firmware-nvidia|dkms$)/';
+function ai_recipe_problems($r): array {
+    if (!is_array($r) || !$r || isset($r[0])) return ['a receita tem de ser um objecto JSON'];
+    $e = [];
+    $extra = array_diff(array_keys($r), ['id', 'version', 'title', 'description', 'requires', 'params', 'depends', 'privileged', 'operations', 'steps', 'verify', 'recover', 'notes']);
+    if ($extra) $e[] = 'campos desconhecidos: ' . implode(', ', $extra);
+    if (!preg_match(AI_RECIPE_ID, (string)($r['id'] ?? ''))) $e[] = 'id inválido';
+    if (!preg_match('/^\d+(\.\d+){1,3}$/', (string)($r['version'] ?? ''))) $e[] = 'version inválida';
+    if (!is_string($r['title'] ?? null) || trim($r['title']) === '') $e[] = 'falta title';
+    $ops = is_array($r['operations'] ?? null) ? $r['operations'] : [];
+    $unk = array_filter($ops, fn($o) => !is_string($o) || !array_key_exists($o, AI_RECIPE_OPS));
+    if (!$ops || $unk) $e[] = 'operations: só ' . implode(', ', array_keys(AI_RECIPE_OPS));
+    $priv = (bool)array_filter($ops, fn($o) => is_string($o) && (AI_RECIPE_OPS[$o] ?? false));
+    if ((bool)($r['privileged'] ?? false) !== $priv) $e[] = 'privileged tem de ser ' . ($priv ? 'true' : 'false');
+    $steps = is_array($r['steps'] ?? null) ? $r['steps'] : [];
+    if (!$steps || count($steps) > 30) $e[] = 'steps: 1 a 30 passos';
+    foreach ($steps as $i => $st) {
+        if (!is_array($st) || !in_array($st['op'] ?? null, $ops, true)) { $e[] = 'passo ' . ($i + 1) . ': operação fora de operations'; continue; }
+        foreach ((array)($st['args']['packages'] ?? []) as $pk)
+            if (is_string($pk) && preg_match(AI_FORBIDDEN_APT, $pk)) $e[] = "passo " . ($i + 1) . ": pacote proibido $pk (drivers NVIDIA/kernel)";
+    }
+    $ver = is_array($r['verify'] ?? null) ? $r['verify'] : [];
+    if (!$ver) $e[] = 'verify: pelo menos uma verificação';
+    foreach ($ver as $i => $c) if (!is_array($c) || !in_array($c['check'] ?? null, AI_RECIPE_CHECKS, true)) $e[] = 'verificação ' . ($i + 1) . ': check desconhecido';
+    foreach ((array)($r['recover']['undo'] ?? []) as $o) if (!in_array($o, $ops, true)) $e[] = "recover.undo: $o não está em operations";
+    foreach ((array)($r['depends'] ?? []) as $d) if (!is_array($d) || !preg_match(AI_RECIPE_ID, (string)($d['recipe'] ?? ''))) $e[] = 'depends: [{recipe, params}]';
+    foreach ((array)($r['params'] ?? []) as $k => $pp)
+        if (!preg_match('/^[a-z][a-z0-9_\-]{0,39}$/', (string)$k) || !is_array($pp) || !in_array($pp['type'] ?? null, ['name', 'choice', 'bool', 'python', 'cuda'], true)) $e[] = "parâmetro $k inválido";
+    return $e;
+}
+function ai_build_recipe_manifest(array $r): string {
+    return json_encode(['product' => AI_RECIPE_PRODUCT, 'recipe' => $r], JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
+}
+// Parâmetros de um pedido, validados contra a receita (o agente volta a validar). Devolve [params, erro].
+function ai_recipe_params(array $r, $given): array {
+    $given = is_array($given) ? $given : [];
+    $defs = is_array($r['params'] ?? null) ? $r['params'] : [];
+    if ($x = array_diff(array_keys($given), array_keys($defs))) return [null, 'parâmetros desconhecidos: ' . implode(', ', $x)];
+    $out = [];
+    foreach ($given as $k => $v) {
+        $t = $defs[$k]['type'];
+        if ($t === 'bool') { $out[$k] = (bool)$v; continue; }
+        $v = (string)$v;
+        $ok = match ($t) {
+            'name' => (bool)preg_match('/^[a-z][a-z0-9_\-]{0,39}$/', $v),
+            'choice' => in_array($v, (array)($defs[$k]['choices'] ?? []), true),
+            'python' => (bool)preg_match('/^python3(\.\d{1,2})?$/', $v),
+            'cuda' => in_array($v, ['auto', 'cpu', 'cu118', 'cu121', 'cu124', 'cu126', 'cu128'], true),
+            default => false,
+        };
+        if (!$ok) return [null, "valor inválido para $k"];
+        $out[$k] = $v;
+    }
+    return [$out, null];
+}
+function ai_recipe_checks(string $text, ?string $file = null): array {
+    $out = [];
+    $p = ai_text_problem($file ? basename($file) : 'receita', $text);
+    ai_check($out, 'text', !$p, $p ?? 'texto completo');
+    if ($file !== null) {
+        $pr = ai_stable_problem(dirname($file) . '/', [basename($file)]);
+        ai_check($out, 'stable', !$pr, $pr ?? 'não alterada nos últimos ' . AI_STABLE_SECS . ' s');
+    }
+    $r = json_decode($text, true);
+    $probs = is_array($r) ? ai_recipe_problems($r) : ['JSON inválido'];
+    if ($file !== null && is_array($r) && ($r['id'] ?? '') . '.json' !== basename($file)) $probs[] = 'o id tem de ser igual ao nome do ficheiro';
+    ai_check($out, 'structure', !$probs, $probs ? implode('; ', $probs) : 'estrutura, operações autorizadas, sem drivers/kernel');
+    $py = ai_python();
+    if (!$py) { ai_check($out, 'agent_validate', true, 'não executado: sem python3 no servidor do PK (o agente valida antes de executar)'); return $out; }
+    if (array_filter($out, fn($c) => !$c['ok'])) return $out;
+    $tmp = sys_get_temp_dir() . '/pk-aiimg-recipe-' . bin2hex(random_bytes(6));
+    @mkdir($tmp, 0700, true);
+    file_put_contents("$tmp/r.json", $text);
+    [$code, $log] = ai_run([$py, '-I', '-B', AI_ASSETS . 'pkagent_recipes.py', 'validate', "$tmp/r.json"],
+                           ['HOME' => $tmp, 'PATH' => '/usr/bin:/bin:/usr/local/bin', 'PYTHONDONTWRITEBYTECODE' => '1', 'LANG' => 'C.UTF-8',
+                            'PK_AIIMAGE_CONFIG_DIR' => "$tmp/c", 'PK_AIIMAGE_INSTALL_DIR' => "$tmp/i"], $tmp, 20);
+    ai_rmtree($tmp);
+    $j = json_decode(trim((string)preg_replace('/^.*\n(?=\{)/s', '', $log)), true);
+    $ok = $code === 0 && is_array($j) && !empty($j['ok']);
+    ai_check($out, 'agent_validate', $ok, $ok ? 'validada pelo motor do agente' : ($code === null ? 'validação não terminou' : 'motor do agente: ' . (is_array($j) ? implode('; ', array_slice($j['errors'] ?? [], 0, 6)) : substr(trim($log), -280))));
+    return $out;
+}
 function ai_disk_version(): string {
     return ai_file_const((string)@file_get_contents(AI_ASSETS . AI_ENTRY), 'VERSION', '0');
 }
@@ -498,7 +595,7 @@ try {
 
 // ── Schema ───────────────────────────────────────────────────────
 // Só corre quando AI_SCHEMA muda (sobe-o ao alterar tabelas/colunas abaixo); o normal é uma consulta por pedido.
-const AI_SCHEMA = '5';
+const AI_SCHEMA = '6';
 $aiSchemaOk = false;
 try { $aiSchemaOk = $pdo->query("SELECT v FROM aiimg_settings WHERE k='schema'")->fetchColumn() === AI_SCHEMA; } catch (PDOException $e) {}
 if (!$aiSchemaOk) {
@@ -608,6 +705,45 @@ $pdo->exec("CREATE TABLE IF NOT EXISTS aiimg_package_files (
     content MEDIUMBLOB NOT NULL,
     PRIMARY KEY (package_id, name(190))
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
+$pdo->exec("CREATE TABLE IF NOT EXISTS aiimg_recipes (
+    id INT AUTO_INCREMENT PRIMARY KEY,
+    rid VARCHAR(40) NOT NULL,
+    version VARCHAR(32) NOT NULL,
+    title VARCHAR(120) NOT NULL,
+    manifest MEDIUMTEXT NOT NULL,
+    manifest_sha CHAR(64) NOT NULL,
+    signature VARCHAR(200) NOT NULL,
+    status ENUM('active','retired') NOT NULL DEFAULT 'active',
+    checks_json TEXT NULL,
+    created_by INT NOT NULL,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE KEY uk_recipe (rid, version)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci");
+$pdo->exec("CREATE TABLE IF NOT EXISTS aiimg_installs (
+    id INT AUTO_INCREMENT PRIMARY KEY,
+    server_id INT NOT NULL,
+    recipe_id INT NOT NULL,
+    rid VARCHAR(40) NOT NULL,
+    version VARCHAR(32) NOT NULL,
+    mode ENUM('dry_run','apply','verify','recover') NOT NULL,
+    params_json TEXT NULL,
+    status ENUM('awaiting','queued','sent','running','done','failed','cancelled','rejected') NOT NULL,
+    requested_by INT NOT NULL,
+    requested_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    approved_by INT NULL,
+    approved_at DATETIME NULL,
+    dry_run_id INT NULL,
+    recover_of INT NULL,
+    sent_at DATETIME NULL,
+    started_at DATETIME NULL,
+    ended_at DATETIME NULL,
+    progress_json TEXT NULL,
+    log MEDIUMTEXT NULL,
+    result_json MEDIUMTEXT NULL,
+    error VARCHAR(500) NULL,
+    INDEX idx_srv (server_id, id),
+    INDEX idx_status (status)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci");
 $pdo->exec("CREATE TABLE IF NOT EXISTS aiimg_settings (k VARCHAR(40) PRIMARY KEY, v TEXT NULL) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
 foreach (['aiimg_releases', 'aiimg_packages'] as $tb) {   // resultado das verificações obrigatórias (JSON)
     $st = $pdo->prepare("SELECT 1 FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=? AND COLUMN_NAME='checks_json'");
@@ -773,7 +909,7 @@ function ai_norm_metrics($m): ?array {
         'uptime'  => ai_n($m['uptime'] ?? null, 0),
     ];
 }
-const AI_FEATURES = ['packages', 'plugins', 'delta', 'inventory', 'maintenance', 'reserve'];
+const AI_FEATURES = ['packages', 'plugins', 'delta', 'inventory', 'maintenance', 'reserve', 'recipes'];
 const AI_SLOW = ['packages', 'plugins', 'storage', 'models', 'install'];   // + inventory (coluna própria)
 function ai_norm_reserve($r): ?array {
     if (!is_array($r) || !$r) return null;
@@ -803,7 +939,7 @@ function ai_norm_runtime(array $in): array {
     foreach (array_slice(is_array($in['jobs'] ?? null) ? array_values($in['jobs']) : [], 0, 20) as $j) {
         if (!is_array($j)) continue;
         $jobs[] = ['id' => ai_s($j['id'] ?? '', 40, '/[^\w.\-]/'), 'name' => ai_s($j['name'] ?? '', 80),
-                   'kind' => in_array($j['kind'] ?? '', ['train', 'infer', 'plugin', 'other'], true) ? $j['kind'] : 'other',
+                   'kind' => in_array($j['kind'] ?? '', ['train', 'infer', 'plugin', 'install', 'other'], true) ? $j['kind'] : 'other',
                    'plugin' => is_string($j['plugin'] ?? null) && preg_match('/^[a-z][a-z0-9_]{1,39}\.[A-Za-z_]\w{0,63}$/', $j['plugin']) ? $j['plugin'] : null,
                    'progress' => is_array($j['progress'] ?? null) ? ['pct' => ai_n($j['progress']['pct'] ?? null, 0, 100), 'msg' => ai_s($j['progress']['msg'] ?? '', 120)] : null,
                    'status' => in_array($j['status'] ?? '', ['starting', 'running', 'done', 'failed', 'lost'], true) ? $j['status'] : 'lost',
@@ -1070,6 +1206,53 @@ if (str_starts_with($action, 'agent_')) {
             $res['packages'][] = ['name' => $name, 'version' => $p['version'], 'manifest' => $p['manifest'], 'signature' => $p['signature']];
         }
     }
+    // Installation Manager: relatórios das operações e o próximo pedido aprovado (um de cada vez por servidor)
+    if (in_array('recipes', $feat, true) && empty($in['status_only'])) {
+        $res['install_ack'] = [];
+        $get = $pdo->prepare("SELECT * FROM aiimg_installs WHERE id=? AND server_id=?");
+        foreach (array_slice(is_array($in['installs'] ?? null) ? $in['installs'] : [], 0, 20) as $r) {
+            if (!is_array($r) || !($iid = (int)($r['id'] ?? 0))) continue;
+            $get->execute([$iid, $sid]);
+            $row = $get->fetch();
+            $st = in_array($r['status'] ?? '', ['running', 'done', 'failed'], true) ? $r['status'] : null;
+            if (!$row || !$st) continue;
+            if (!in_array($row['status'], ['sent', 'running'], true)) { $res['install_ack'][] = $iid; continue; }   // já fechado
+            $pg = is_array($r['progress'] ?? null) ? ['pct' => ai_n($r['progress']['pct'] ?? null, 0, 100), 'msg' => ai_s($r['progress']['msg'] ?? '', 120)] : null;
+            $log = is_string($r['log'] ?? null) ? mb_substr($r['log'], -60000) : null;
+            $fin = $st !== 'running';
+            $result = $fin && is_array($r['result'] ?? null) ? ai_clean_json(ai_norm_tree($r['result']), 200000) : null;
+            $err = $fin && $st === 'failed' ? ai_str(is_array($r['result'] ?? null) ? ($r['result']['error'] ?? 'falhou') : 'falhou', 500) : null;
+            $pdo->prepare("UPDATE aiimg_installs SET status=?, progress_json=COALESCE(?, progress_json), log=COALESCE(?, log), result_json=COALESCE(?, result_json),
+                           error=?, started_at=COALESCE(started_at, NOW()), ended_at=IF(?, NOW(), NULL) WHERE id=?")
+                ->execute([$st, $pg ? json_encode($pg, JSON_UNESCAPED_UNICODE) : null, $log, $result, $err, $fin ? 1 : 0, $iid]);
+            if ($fin) {
+                $res['install_ack'][] = $iid;
+                $lbl = ['dry_run' => 'dry-run', 'apply' => 'instalação', 'verify' => 'verificação', 'recover' => 'recuperação'][$row['mode']];
+                ai_history($pdo, $sid, $st === 'done' ? 'install' : 'installfail', $row['version'], null,
+                           ai_str("{$row['rid']} ($lbl): " . ($st === 'done' ? 'ok' : $err), 255));
+            }
+        }
+        if (!$res['install_ack']) unset($res['install_ack']);
+        $busy = $pdo->prepare("SELECT COUNT(*) FROM aiimg_installs WHERE server_id=? AND (status='running' OR (status='sent' AND sent_at > NOW() - INTERVAL 2 MINUTE))");
+        $busy->execute([$sid]);
+        if (!(int)$busy->fetchColumn()) {
+            $q = $pdo->prepare("SELECT i.*, r.manifest, r.signature FROM aiimg_installs i JOIN aiimg_recipes r ON r.id=i.recipe_id
+                                WHERE i.server_id=? AND i.status IN ('queued','sent') ORDER BY i.id LIMIT 1");
+            $q->execute([$sid]);
+            if ($o = $q->fetch()) {
+                $deps = [];
+                $rm = json_decode($o['manifest'], true);
+                foreach ((array)($rm['recipe']['depends'] ?? []) as $d) {
+                    $dr = ai_recipe_latest($pdo, (string)($d['recipe'] ?? ''));
+                    if ($dr) $deps[] = ['recipe' => $dr['manifest'], 'signature' => $dr['signature']];
+                }
+                $res['installs'] = [['id' => (int)$o['id'], 'mode' => $o['mode'], 'recipe' => $o['manifest'], 'signature' => $o['signature'], 'deps' => $deps,
+                                     'params' => $o['params_json'] ? (json_decode($o['params_json'], true) ?: (object)[]) : (object)[],
+                                     'recover_of' => $o['recover_of'] ? (int)$o['recover_of'] : null]];
+                $pdo->prepare("UPDATE aiimg_installs SET status='sent', sent_at=NOW() WHERE id=?")->execute([$o['id']]);
+            }
+        }
+    }
     ai_pk_tick();
     ai_json($res);
 }
@@ -1186,6 +1369,68 @@ function ai_disk_packages(PDO $pdo): array {
     }
     return $out;
 }
+function ai_recipe_latest(PDO $pdo, string $rid): ?array {
+    $st = $pdo->prepare("SELECT * FROM aiimg_recipes WHERE rid=? AND status='active'");
+    $st->execute([$rid]);
+    $rows = $st->fetchAll();
+    usort($rows, fn($a, $b) => version_compare($b['version'], $a['version']));
+    return $rows[0] ?? null;
+}
+function ai_recipes_public(PDO $pdo, array $names): array {
+    $rows = $pdo->query("SELECT id, rid, version, title, manifest, manifest_sha, status, checks_json, created_by, created_at FROM aiimg_recipes")->fetchAll();
+    usort($rows, fn($a, $b) => strcmp($a['rid'], $b['rid']) ?: version_compare($b['version'], $a['version']));
+    return array_map(function ($r) use ($names) {
+        $m = (json_decode($r['manifest'], true) ?: [])['recipe'] ?? [];
+        return ['id' => (int)$r['id'], 'rid' => $r['rid'], 'version' => $r['version'], 'title' => $r['title'], 'status' => $r['status'], 'sha' => $r['manifest_sha'],
+                'description' => (string)($m['description'] ?? ''), 'privileged' => !empty($m['privileged']), 'operations' => $m['operations'] ?? [],
+                'requires' => $m['requires'] ?? (object)[], 'params' => $m['params'] ?? (object)[], 'depends' => array_map(fn($d) => $d['recipe'] ?? '', $m['depends'] ?? []),
+                'steps' => array_map(fn($x) => ['id' => $x['id'] ?? '', 'title' => $x['title'] ?? ($x['id'] ?? ''), 'op' => $x['op'] ?? ''], $m['steps'] ?? []),
+                'verify' => array_map(fn($x) => $x['title'] ?? ($x['check'] ?? ''), $m['verify'] ?? []), 'recover' => $m['recover'] ?? (object)[],
+                'checks' => $r['checks_json'] ? json_decode($r['checks_json'], true) : null,
+                'created_at' => $r['created_at'], 'created_by' => $names[(int)$r['created_by']] ?? ''];
+    }, $rows);
+}
+function ai_disk_recipes(PDO $pdo): array {
+    $have = [];
+    foreach ($pdo->query("SELECT rid, version FROM aiimg_recipes")->fetchAll() as $r)
+        if (!isset($have[$r['rid']]) || version_compare($r['version'], $have[$r['rid']], '>')) $have[$r['rid']] = $r['version'];
+    $out = [];
+    foreach (glob(AI_ASSETS . 'recipes/*.json') ?: [] as $f) {
+        $m = json_decode((string)@file_get_contents($f), true);
+        $id = basename($f, '.json');
+        $v = is_array($m) ? (string)($m['version'] ?? '') : '';
+        $out[] = ['rid' => $id, 'version' => $v, 'title' => is_array($m) ? mb_substr((string)($m['title'] ?? ''), 0, 120) : '',
+                  'valid' => preg_match(AI_RECIPE_ID, $id) && is_array($m) && ($m['id'] ?? '') === $id && preg_match('/^\d+(\.\d+){1,3}$/', $v),
+                  'is_new' => !isset($have[$id]) || version_compare($v, $have[$id], '>'), 'published' => $have[$id] ?? null];
+    }
+    return $out;
+}
+const AI_INSTALL_COLS = "id, server_id, rid, version, mode, params_json, status, requested_by, requested_at, approved_by, approved_at, dry_run_id, recover_of,
+                         sent_at, started_at, ended_at, progress_json, error";
+function ai_install_public(array $i, array $names): array {
+    return ['id' => (int)$i['id'], 'server_id' => (int)$i['server_id'], 'rid' => $i['rid'], 'version' => $i['version'], 'mode' => $i['mode'],
+            'params' => $i['params_json'] ? json_decode($i['params_json'], true) : (object)[], 'status' => $i['status'],
+            'requested_by' => $names[(int)$i['requested_by']] ?? '', 'requested_at' => $i['requested_at'],
+            'approved_by' => $i['approved_by'] ? ($names[(int)$i['approved_by']] ?? '') : null, 'approved_at' => $i['approved_at'],
+            'dry_run_id' => $i['dry_run_id'] ? (int)$i['dry_run_id'] : null, 'recover_of' => $i['recover_of'] ? (int)$i['recover_of'] : null,
+            'sent_at' => $i['sent_at'], 'started_at' => $i['started_at'], 'ended_at' => $i['ended_at'],
+            'progress' => $i['progress_json'] ? json_decode($i['progress_json'], true) : null, 'error' => $i['error']];
+}
+// Estado de cada receita em cada servidor: a última verificação/instalação/recuperação terminada
+function ai_install_state(PDO $pdo): array {
+    $out = [];
+    foreach ($pdo->query("SELECT i.server_id, i.rid, i.version, i.mode, i.status, i.ended_at, i.error FROM aiimg_installs i
+                          JOIN (SELECT MAX(id) id FROM aiimg_installs WHERE status IN ('done','failed') AND mode IN ('apply','verify','recover') GROUP BY server_id, rid) m ON m.id=i.id")->fetchAll() as $r)
+        $out[(int)$r['server_id']][$r['rid']] = ['version' => $r['version'], 'mode' => $r['mode'], 'ok' => $r['status'] === 'done', 'at' => $r['ended_at'], 'error' => $r['error']];
+    return $out;
+}
+function ai_install_row(PDO $pdo, int $id): array {
+    $st = $pdo->prepare("SELECT * FROM aiimg_installs WHERE id=?");
+    $st->execute([$id]);
+    $i = $st->fetch();
+    if (!$i) ai_err(404, 'Operação não encontrada');
+    return $i;
+}
 function ai_new_pair_code(PDO $pdo, int $id): void {
     $pdo->prepare("UPDATE aiimg_servers SET pair_code=?, pair_expires=NOW() + INTERVAL " . AI_PAIR_HOURS . " HOUR WHERE id=?")
         ->execute([ai_rand(24), $id]);
@@ -1214,6 +1459,8 @@ switch ($action) {
                  'paused' => ai_setting($pdo, 'updates_paused') === '1',
                  'pubkey' => function_exists('sodium_crypto_sign_detached') ? substr(hash('sha256', ai_pubkey()), 0, 16) : null,
                  'packages' => ai_packages_public($pdo, $names), 'disk_packages' => ai_disk_packages($pdo),
+                 'recipes' => ai_recipes_public($pdo, $names), 'disk_recipes' => ai_disk_recipes($pdo), 'install_state' => (object)ai_install_state($pdo),
+                 'installs' => array_map(fn($i) => ai_install_public($i, $names), $pdo->query("SELECT " . AI_INSTALL_COLS . " FROM aiimg_installs ORDER BY id DESC LIMIT 150")->fetchAll()),
                  'pk_cpu' => ai_pk_stats(), 'is_admin' => $isAdmin]);
     }
     case 'pk_cpu':
@@ -1337,6 +1584,107 @@ switch ($action) {
         ai_json(['ok' => true]);
     }
 
+    // ── Installation Manager ──
+    case 'recipe_publish': {   // receita do disco → versão assinada e imutável
+        $POST(); ai_need_admin($isAdmin);
+        $rid = (string)($in['rid'] ?? '');
+        if (!preg_match(AI_RECIPE_ID, $rid) || !is_file($f = AI_ASSETS . "recipes/$rid.json")) ai_err(404, 'Receita não encontrada em assets/aiimage/recipes/');
+        $text = (string)file_get_contents($f);
+        $r = json_decode($text, true);
+        $ver = is_array($r) ? (string)($r['version'] ?? '') : '';
+        $st = $pdo->prepare("SELECT version FROM aiimg_recipes WHERE rid=?");
+        $st->execute([$rid]);
+        foreach ($st->fetchAll(PDO::FETCH_COLUMN) as $v)
+            if (version_compare($ver, $v, '<=')) ai_err(409, "A versão no disco (v$ver) não é maior que a v$v já publicada. Sobe version em recipes/$rid.json.");
+        $checks = ai_recipe_checks($text, $f);
+        if ($bad = ai_checks_failed($checks)) ai_json(['error' => "A receita $rid v$ver não foi publicada: falhou nas verificações.\n- " . implode("\n- ", $bad), 'checks' => $checks], 422);
+        if ((string)file_get_contents($f) !== $text) ai_err(409, 'A receita mudou durante as verificações. Tenta de novo.');
+        $manifest = ai_build_recipe_manifest($r);
+        $pdo->prepare("INSERT INTO aiimg_recipes (rid, version, title, manifest, manifest_sha, signature, created_by, checks_json) VALUES (?,?,?,?,?,?,?,?)")
+            ->execute([$rid, $ver, ai_str($r['title'], 120), $manifest, hash('sha256', $manifest), ai_sign($manifest), $uid, json_encode($checks, JSON_UNESCAPED_UNICODE)]);
+        ai_json(['ok' => true, 'id' => (int)$pdo->lastInsertId(), 'rid' => $rid, 'version' => $ver]);
+    }
+    case 'recipe_retire': {
+        $POST(); ai_need_admin($isAdmin);
+        $pdo->prepare("UPDATE aiimg_recipes SET status='retired' WHERE id=?")->execute([(int)($in['id'] ?? 0)]);
+        ai_json(['ok' => true]);
+    }
+    case 'install_create': {   // dry-run e verificação: logo em fila; instalação e recuperação: aguardam aprovação de um admin
+        $POST();
+        $s = ai_server($pdo, (int)($in['server_id'] ?? 0), $uid, $isAdmin);
+        $mode = (string)($in['mode'] ?? '');
+        if (!in_array($mode, AI_RECIPE_MODES, true)) ai_err(400, 'Modo inválido');
+        if (!$s['token_hash']) ai_err(409, 'Servidor não emparelhado');
+        $rt = $s['runtime_json'] ? json_decode($s['runtime_json'], true) : [];
+        if (!in_array('recipes', (array)($rt['features'] ?? []), true)) ai_err(409, 'O agente deste servidor não suporta o Installation Manager (precisa da versão 2.3 ou superior).');
+        $rec = ai_recipe_latest($pdo, (string)($in['rid'] ?? ''));
+        if (!$rec) ai_err(404, 'Receita não publicada');
+        $r = (json_decode($rec['manifest'], true) ?: [])['recipe'] ?? [];
+        [$params, $perr] = ai_recipe_params($r, $in['params'] ?? []);
+        if ($perr) ai_err(400, $perr);
+        $pj = json_encode((object)$params, JSON_UNESCAPED_UNICODE);
+        $st = $pdo->prepare("SELECT id FROM aiimg_installs WHERE server_id=? AND rid=? AND status IN ('awaiting','queued','sent','running')");
+        $st->execute([$s['id'], $rec['rid']]);
+        if ($st->fetchColumn()) ai_err(409, 'Já há uma operação desta receita pendente ou em curso neste servidor.');
+        $dry = null; $of = null;
+        if ($mode === 'apply') {   // exige um dry-run bem sucedido da mesma versão e parâmetros, nas últimas 24 h
+            $st = $pdo->prepare("SELECT id FROM aiimg_installs WHERE server_id=? AND recipe_id=? AND mode='dry_run' AND status='done' AND params_json=?
+                                 AND ended_at > NOW() - INTERVAL 24 HOUR ORDER BY id DESC LIMIT 1");
+            $st->execute([$s['id'], $rec['id'], $pj]);
+            if (!($dry = $st->fetchColumn())) ai_err(409, 'Faz primeiro um dry-run bem sucedido (mesma versão da receita e mesmos parâmetros, nas últimas 24 h).');
+        }
+        if ($mode === 'recover') {
+            $o = ai_install_row($pdo, (int)($in['recover_of'] ?? 0));
+            if ((int)$o['server_id'] !== (int)$s['id'] || $o['rid'] !== $rec['rid'] || $o['mode'] !== 'apply' || !in_array($o['status'], ['done', 'failed'], true))
+                ai_err(409, 'Só se recupera uma instalação terminada desta receita neste servidor.');
+            if (!(json_decode($o['result_json'] ?? 'null', true)['changed'] ?? true) && $o['status'] === 'done') ai_err(409, 'Essa instalação não alterou nada: não há o que desfazer.');
+            $of = (int)$o['id'];
+            $rec = ai_recipe_latest($pdo, $o['rid']);
+        }
+        $status = in_array($mode, ['dry_run', 'verify'], true) ? 'queued' : 'awaiting';
+        $pdo->prepare("INSERT INTO aiimg_installs (server_id, recipe_id, rid, version, mode, params_json, status, requested_by, dry_run_id, recover_of) VALUES (?,?,?,?,?,?,?,?,?,?)")
+            ->execute([$s['id'], $rec['id'], $rec['rid'], $rec['version'], $mode, $pj, $status, $uid, $dry ?: null, $of]);
+        $iid = (int)$pdo->lastInsertId();
+        if ($status === 'awaiting') ai_history($pdo, (int)$s['id'], 'instreq', $rec['version'], null, ai_str("{$rec['rid']} ($mode) pedido por " . (ai_names($pdo)[$uid] ?? "user$uid"), 255));
+        ai_json(['ok' => true, 'id' => $iid, 'status' => $status]);
+    }
+    case 'install_approve':
+    case 'install_reject': {   // confirmação administrativa
+        $POST(); ai_need_admin($isAdmin);
+        $i = ai_install_row($pdo, (int)($in['id'] ?? 0));
+        if ($i['status'] !== 'awaiting') ai_err(409, 'Esta operação já não aguarda aprovação');
+        if ($action === 'install_reject') {
+            $pdo->prepare("UPDATE aiimg_installs SET status='rejected', approved_by=?, approved_at=NOW(), ended_at=NOW(), error=? WHERE id=?")
+                ->execute([$uid, ai_str($in['reason'] ?? 'rejeitada', 500), $i['id']]);
+            ai_json(['ok' => true]);
+        }
+        $rec = ai_recipe_latest($pdo, $i['rid']);
+        if (!$rec || (int)$rec['id'] !== (int)$i['recipe_id']) ai_err(409, 'A receita foi actualizada ou retirada desde o pedido: faz um dry-run novo.');
+        if ($i['mode'] === 'apply') {
+            $st = $pdo->prepare("SELECT 1 FROM aiimg_installs WHERE id=? AND status='done' AND ended_at > NOW() - INTERVAL 24 HOUR");
+            $st->execute([$i['dry_run_id']]);
+            if (!$st->fetchColumn()) ai_err(409, 'O dry-run deste pedido tem mais de 24 h: faz um novo.');
+        }
+        if (empty($in['confirm'])) ai_err(400, 'Falta a confirmação');
+        $pdo->prepare("UPDATE aiimg_installs SET status='queued', approved_by=?, approved_at=NOW() WHERE id=?")->execute([$uid, $i['id']]);
+        ai_history($pdo, (int)$i['server_id'], 'instok', $i['version'], null, ai_str("{$i['rid']} ({$i['mode']}) aprovado por " . (ai_names($pdo)[$uid] ?? "user$uid"), 255));
+        ai_json(['ok' => true]);
+    }
+    case 'install_cancel': {   // só antes de o agente a receber
+        $POST();
+        $i = ai_install_row($pdo, (int)($in['id'] ?? 0));
+        ai_server($pdo, (int)$i['server_id'], $uid, $isAdmin);
+        $n = $pdo->prepare("UPDATE aiimg_installs SET status='cancelled', ended_at=NOW() WHERE id=? AND status IN ('awaiting','queued')");
+        $n->execute([$i['id']]);
+        if (!$n->rowCount()) ai_err(409, 'Já foi enviada ao servidor: não pode ser cancelada');
+        ai_json(['ok' => true]);
+    }
+    case 'install_get': {
+        $i = ai_install_row($pdo, (int)($_GET['id'] ?? 0));
+        ai_server($pdo, (int)$i['server_id'], $uid, $isAdmin, false);
+        ai_json(['install' => ai_install_public($i, ai_names($pdo)) + ['log' => (string)$i['log'], 'result' => $i['result_json'] ? json_decode($i['result_json'], true) : null]]);
+    }
+
     // ── servidores ──
     case 'server_pause': {
         $POST();
@@ -1415,6 +1763,7 @@ switch ($action) {
         $POST();
         $s = ai_server($pdo, (int)($in['id'] ?? 0), $uid, $isAdmin);
         $pdo->prepare("DELETE FROM aiimg_history WHERE server_id=?")->execute([$s['id']]);
+        $pdo->prepare("DELETE FROM aiimg_installs WHERE server_id=?")->execute([$s['id']]);
         $pdo->prepare("UPDATE aiimg_releases SET canary_server_id=NULL, status=IF(status='testing','draft',status) WHERE canary_server_id=?")->execute([$s['id']]);
         $pdo->prepare("DELETE FROM aiimg_servers WHERE id=?")->execute([$s['id']]);
         ai_json(['ok' => true]);

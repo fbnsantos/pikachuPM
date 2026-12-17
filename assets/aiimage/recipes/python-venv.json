@@ -1,0 +1,19 @@
+{
+  "id": "python-venv",
+  "version": "1.0.0",
+  "title": "Ambiente virtual Python",
+  "description": "Cria um ambiente virtual em ~/.local/share/pk-aiimage/data/envs/<nome>, com pip, setuptools e wheel actuais. Os trabalhos usam-no com envs/<nome>/bin/python.",
+  "requires": {"python": "3.8", "python_modules": ["venv", "ensurepip"], "min_free_mb": 300},
+  "params": {"venv": {"type": "name", "default": "pk-ai"}, "python": {"type": "python", "default": "python3"}},
+  "privileged": false,
+  "operations": ["venv_create", "pip_install"],
+  "steps": [
+    {"id": "venv", "title": "Criar o ambiente {venv}", "op": "venv_create", "args": {"name": "{venv}", "python": "{python}"}},
+    {"id": "tools", "title": "pip, setuptools e wheel", "op": "pip_install", "args": {"venv": "{venv}", "packages": ["pip>=23", "setuptools>=65", "wheel"], "upgrade": true}}
+  ],
+  "verify": [
+    {"title": "ambiente utilizável", "check": "venv_ok", "args": {"venv": "{venv}"}},
+    {"title": "pip", "check": "python_probe", "args": {"venv": "{venv}", "probe": "pip"}}
+  ],
+  "recover": {"undo": ["venv_create"], "auto": true, "notes": "Apaga o ambiente só se foi criado por esta instalação."}
+}

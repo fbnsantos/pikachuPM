@@ -1,0 +1,19 @@
+{
+  "id": "minio-sdk",
+  "version": "1.0.0",
+  "title": "MinIO SDK",
+  "description": "Cliente Python minio (S3), para os trabalhos lerem e gravarem directamente no S3 do PK.",
+  "requires": {"python": "3.8", "min_free_mb": 50},
+  "depends": [{"recipe": "python-venv", "params": {"venv": "{venv}"}}],
+  "params": {"venv": {"type": "name", "default": "pk-ai"}},
+  "privileged": false,
+  "operations": ["pip_install"],
+  "steps": [
+    {"id": "minio", "title": "minio", "op": "pip_install", "args": {"venv": "{venv}", "packages": ["minio>=7.2"]}}
+  ],
+  "verify": [
+    {"title": "pacote", "check": "pip_installed", "args": {"venv": "{venv}", "packages": ["minio>=7.2"]}},
+    {"title": "import minio", "check": "python_probe", "args": {"venv": "{venv}", "probe": "minio"}}
+  ],
+  "recover": {"undo": ["pip_install"], "auto": true}
+}

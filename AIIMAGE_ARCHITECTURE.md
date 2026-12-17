@@ -46,6 +46,7 @@ Entram nas releases (`ai_agent_files()`): `pk_aiimage_agent.py`, `pk_aiimage_wor
 | `pkagent_models.py` | Registo local de modelos versionados (`data/models/<nome>/<versão>/model.json`) | worker / plugins |
 | `pkagent_packages.py` | Pacotes assinados do PK: validação, instalação atómica, activação, desactivação, `index.json` | filho |
 | `pkagent_plugins.py` | Descoberta de plugins nos pacotes activos, lançamento como trabalho, processo `exec` do plugin | worker / processo do trabalho |
+| `pkagent_recipes.py` (2.3) | Installation Manager: validação das receitas, operações autorizadas e verificações, dry-run/apply/verify/recover, diário para recuperação, relatório ao PK | filho (recebe) / processo do trabalho `install` (executa) |
 
 Regras: só a biblioteca padrão, sem dependências de IA; os módulos importam o bootstrap (`import pk_aiimage_agent as boot`); nenhum trabalho pesado corre no processo do agente.
 
@@ -65,6 +66,8 @@ Criado/migrado pela própria API quando `aiimg_settings.schema` ≠ `AI_SCHEMA` 
 | `aiimg_history` | server_id, `eid` (id do evento; único por servidor), at, type, version, from_version, detail. Máx. 500 por servidor (limpeza ocasional) |
 | `aiimg_packages` | name, version (únicos juntos), `manifest` (texto assinado), `manifest_sha`, `signature`, status `draft/approved/retired`, notes, `checks_json`, created_by/at, approved_by/at |
 | `aiimg_package_files` | (package_id, name) → sha256, content (MEDIUMBLOB, máx. 16 MB por ficheiro). `name` pode ter subpastas |
+| `aiimg_recipes` | rid + version (únicos juntos, imutáveis), title, `manifest` (texto assinado `{product: "pk-aiimage-recipe", recipe}`), `manifest_sha`, `signature`, status `active/retired`, `checks_json`, created_by/at |
+| `aiimg_installs` | server_id, recipe_id (versão exacta), rid, version, mode `dry_run/apply/verify/recover`, `params_json`, status `awaiting/queued/sent/running/done/failed/cancelled/rejected`, requested_by/at, approved_by/at, `dry_run_id` (o dry-run que a instalação exige), `recover_of`, sent/started/ended_at, `progress_json`, `log` (≤ 60 000 caracteres finais), `result_json`, error |
 | `aiimg_settings` | `schema`, `updates_paused` (pausa global) |
 
 Também lê `admin_users` (administradores) e `user_tokens` (nomes).
@@ -158,6 +161,35 @@ assets/aiimage/packages/<nome>/package.json + ficheiros ──package_create─�
 - **Heartbeat delta**: as partes que mudam pouco (`packages`, `plugins`, `storage`, `models`, `install`, `inventory`) vão como `digests: {parte: sha256}` e completas só quando o digest muda. O PK guarda os digests (`digests_json`, `inventory_sha`) e responde `delta: true`; se não tiver o digest anunciado (BD restaurada, gravação falhada) responde `resend: [partes]`. Um PK antigo (sem `delta`) recebe tudo, como na 2.1; um agente 2.1 (sem a feature) continua a funcionar como antes. No teste: heartbeat ≈ 1,5 KB contra ≈ 3,7 KB com as partes lentas e o inventário (mais em servidores com muitas GPUs, discos e ambientes); essas partes só vão quando mudam.
 - **Manutenção** (`server_maintenance`): `maintenance: {on, note}` em cada resposta a agentes com a feature; o agente guarda-o no `state.json`; o worker recusa trabalhos novos (excepto `--force`, que fica registado no trabalho como `forced`); o PK não oferece releases nem pacotes; os trabalhos em curso continuam. Eventos do PK `maintenance` / `maint_off`.
 
+### 4.9 Installation Manager (agente 2.3+, feature `recipes`)
+**Receitas** (`assets/aiimage/recipes/<id>.json`): declarativas e versionadas. Cada uma declara `requires` (distro, python, agent, gpu, min_free_mb, commands, python_modules, conflicts_dpkg), `params` (tipos `name`, `choice`, `bool`, `python`, `cuda`), `depends` (outras receitas e parâmetros), `privileged`, `operations` (as únicas operações que pode usar), `steps`, `verify` (verificação após instalação) e `recover` (`undo`: operações a desfazer, `auto`: desfazer sozinho se falhar, `notes`). Incluídas: Docker Engine, NVIDIA Container Toolkit, ambiente virtual Python, PyTorch com CUDA, OpenCV, Hugging Face Transformers, MinIO SDK.
+
+**Sem execução arbitrária.** Não há operação "shell": cada passo é uma operação implementada em `pkagent_recipes.py` e cada verificação um teste de lá. Os argumentos são validados por expressões regulares e listas fechadas (repositórios apt `docker`/`nvidia-container-toolkit` com URL e chave fixas no código, índices pip `download.pytorch.org/whl/<variante>`, serviços `docker`/`containerd`, grupos `docker`/`video`/`render`, ferramentas e probes Python fixos). Os comandos são listas argv (`subprocess` sem shell), com ambiente mínimo. O PK valida a estrutura ao publicar (`ai_recipe_problems` + `pkagent_recipes.py validate`, se houver python3) e o agente valida de novo, depois de verificar a assinatura, antes de executar.
+
+| Operação | Root | Idempotência (o que verifica antes) | Recuperação |
+|---|---|---|---|
+| `apt_repo` | sim | ficheiro `.list` igual e chave presente | apaga a chave e o `.list` criados |
+| `apt_install` | sim | `dpkg-query` de cada pacote; antes de instalar simula (`apt-get -s`) e **recusa** se a transacção tocar em drivers NVIDIA/kernel | `apt-get remove` só dos pacotes que esta instalação adicionou |
+| `systemd_enable` | sim | `is-enabled` + `is-active` | — |
+| `service_restart` | sim | só corre se um passo anterior mudou algo (`only_if_changed`); recusa com contentores Docker a correr, excepto com o parâmetro `allow_restart` | — |
+| `group_add` | sim | `id -nG` | `gpasswd -d` |
+| `nvidia_ctk_runtime` | sim | runtime `nvidia` em `/etc/docker/daemon.json` | repõe o `daemon.json` anterior (guardado no diário) |
+| `venv_create` | não | marcador `.pk-venv` + `import pip`; uma pasta que não foi criada pelo PK nunca é tocada | apaga o ambiente só se foi criado por esta instalação |
+| `pip_install` | não | versão instalada cumpre a especificação | `pip uninstall` só dos pacotes que esta instalação adicionou |
+
+**Drivers NVIDIA e kernel nunca são instalados nem actualizados**: os nomes `linux-image|headers|modules…`, `nvidia-driver|dkms|kernel|utils…`, `libnvidia-gl|compute…`, `cuda-drivers`, `dkms` são recusados no PK, na validação do agente e na simulação apt (dependências incluídas). As receitas que precisam de GPU (`requires.gpu`) falham no requisito se não houver driver; a variante do PyTorch é escolhida pela versão CUDA máxima do driver instalado (`cuda: auto` → cu128…cu118, sem GPU → cpu).
+
+**Modos**: `dry_run` (requisitos, dependências, o que cada passo faria — com a simulação apt — e o estado actual das verificações; não altera nada), `apply` (salta o que já está feito, aplica, volta a verificar cada passo e corre a verificação final; falha se não passar), `verify` (só as verificações), `recover` (desfaz pela ordem inversa o que o diário de uma instalação registou, limitado a `recover.undo`).
+
+**Fluxo e confirmação administrativa**: um admin publica a receita do disco (`recipe_publish`: versão nova obrigatória, verificações, assinatura Ed25519, imutável). O dono do servidor ou um admin pede um dry-run ou uma verificação (em fila logo). Pedir a instalação exige um dry-run bem sucedido da mesma versão e parâmetros nas últimas 24 h e fica `awaiting`; só um admin a aprova (`install_approve` com `confirm`, depois de ver o plano do dry-run) ou rejeita. A recuperação também precisa de aprovação. Cancelar só antes de o agente a receber.
+
+**Execução no agente**: o PK envia no heartbeat um pedido de cada vez por servidor (`installs`, com as receitas das dependências); o agente verifica a assinatura, valida, regista em `installs/<id>.json` e lança `pkagent_recipes.py exec <id>` como trabalho `install` (processo próprio, independente do agente; corre também em manutenção). Progresso (`[ 47%] passo`), comandos e a sua saída vão para o log do trabalho; o diário (`installs/<id>.journal.json`) é gravado antes e depois de cada passo. O agente reporta (`installs`: estado, progresso, fim do log; no fim o resultado completo) a cada 5 s até o PK confirmar (`install_ack`). Histórico: `instreq`, `instok` (PK), `install`, `installfail`.
+
+**Root**: as operações privilegiadas correm com `sudo -n` (nunca pede password) ou directamente se o agente correr como root. Sem isso o requisito `sudo` falha no dry-run e nada é alterado. Exemplo de `/etc/sudoers.d/pk-aiimage` (utilizador `ai`; atenção: estes comandos como root equivalem a dar root ao utilizador do agente — usa só em servidores onde isso é aceitável, ou instala estas receitas à mão):
+```
+ai ALL=(root) NOPASSWD: /usr/bin/apt-get, /usr/bin/install, /usr/bin/rm, /usr/bin/systemctl, /usr/sbin/usermod, /usr/bin/gpasswd, /usr/bin/nvidia-ctk, /usr/bin/docker
+```
+
 ### 4.7 Execução independente
 Os trabalhos (comandos, treino, plugins) nunca são filhos do agente: `launch()` faz duplo fork + `setsid`; um processo monitor pequeno espera pelo comando e regista o estado final. O serviço usa `KillMode=process`: `systemctl restart/stop` só termina o supervisor (que termina o filho do agente); os trabalhos continuam. O filho do agente termina se o supervisor morrer (não fica órfão a duplicar heartbeats). Serviços de utilizador antigos são corrigidos no arranque (`check_unit`); os de sistema aparecem em Installations como "trabalhos param com o serviço" até serem reinstalados.
 
@@ -227,6 +259,11 @@ Resposta:
 Agentes 2.2: `"delta": true`, `"resend": ["inventory"]` (opcional), `"maintenance": {"on": false, "note": ""}`, `"inventory_refresh": true` (opcional).
 Para agentes com a feature `packages` (sem pausas nem manutenção): `"packages_wanted": ["imgtools"]`, `"packages": [{"name": "imgtools", "version": "1.0.0", "manifest": "<texto assinado>", "signature": "<base64>"}]` e, opcional, `"clear_pkg_failed": true`.
 
+Agentes 2.3 (feature `recipes`): o corpo traz `"installs": [{"id": 12, "mode": "apply", "status": "running|done|failed", "progress": {"pct", "msg"}, "started", "ended", "log": "<fim do log>", "result": {…}}]` (só operações ainda não confirmadas; `result` no fim: `ok`, `mode`, `params`, `requirements[]`, `deps[]`, `steps[{id,title,op,status: ok|done|planned|skipped|blocked,detail}]`, `verify[]`, `changed`, `would_change`, `recovered[]`, `notes[]`, `error`). A resposta pode trazer `"install_ack": [12]` e `"installs": [{"id", "mode", "recipe": "<texto assinado>", "signature", "deps": [{"recipe", "signature"}], "params": {}, "recover_of": null}]`.
+
+### Receita (texto assinado)
+`{"product": "pk-aiimage-recipe", "recipe": {"id", "version", "title", "description", "requires", "params", "depends", "privileged", "operations", "steps": [{"id", "op", "args", "title", "when", "only_if_changed"}], "verify": [{"check", "args", "title"}], "recover": {"undo", "auto", "notes"}}}`. `args` podem usar `{parâmetro}`.
+
 ### `agent_poll` — agente 1.0 (sem `proto`)
 Pedido: `{"hostname", "os", "user", "version": "1.0", "template_sha", "metrics", "update_error"?}`
 Resposta: `{"ok": true, "interval": 30, "ack_events": [], "update": {"version": "2.0.0", "sha256": "<sha256 do script>"}}` (`update` opcional).
@@ -275,6 +312,8 @@ Gerado por `ai_build_manifest()`. `requires` vem das constantes `REQUIRES_PYTHON
 | `~/.local/share/pk-aiimage/data/{datasets,models,results,cache}/` | dados; `models/<nome>/<versão>/model.json`; `results/<job>/` (saída dos plugins) |
 | `~/.local/share/pk-aiimage/current` | symlink → `releases/<actual>` (caminho estável do worker) |
 | `~/.local/share/pk-aiimage/jobs/<id>.json` / `.log` / `.params.json` / `.result.json` | `{id, name, kind, cmd, cwd, status: starting|running|done|failed, pid, monitor_pid, started, ended, exit_code, worker, reserve{gpus,cpus,mem_mb,vram_mb}, forced, plugin?, package?, package_version?, package_dir?, progress?}` |
+| `~/.local/share/pk-aiimage/installs/<id>.json` / `.req.json` / `.journal.json` | pedido recebido (estado, `acked`), receita e parâmetros, diário do que foi alterado (fica para recuperação; os outros apagam-se 30 dias depois do ack) |
+| `~/.local/share/pk-aiimage/data/envs/<nome>/` | ambientes Python criados pelas receitas (marcador `.pk-venv`) |
 | `~/.config/systemd/user/` ou `/etc/systemd/system/pk-aiimage-agent.service` | serviço (`Restart=always`, `RestartPreventExitStatus=3`, `KillMode=process`) |
 
 Variáveis para testes: `PK_AIIMAGE_CONFIG_DIR`, `PK_AIIMAGE_INSTALL_DIR`.
@@ -291,6 +330,9 @@ Compatibilidade verificada: a navegação antiga (página única) foi substituí
 
 ### 7.0a Servers
 Cartões com estado operacional (disponível / ocupado / manutenção / offline), descrição, tags (clicáveis para filtrar), resumo das capacidades (núcleos, RAM, GPUs×VRAM, CUDA, Docker+GPU) e barras de disponibilidade (uso actual a azul, reservado a roxo); procura por nome/GPU/SO/tag. Detalhe: capacidades completas (CPU, RAM, SO, driver NVIDIA e fonte NVML/nvidia-smi, CUDA e avisos, Docker, NVIDIA Container Toolkit, Python, ambientes, frameworks, tabela de GPUs, sistemas de ficheiros), disponibilidade por GPU (processos, reserva), "Recolher de novo", modo de manutenção com motivo, nome/descrição/tags/utilizador do serviço.
+
+### 7.0b Installations
+Receitas publicadas (descrição, root/sem root, operações autorizadas, dependências; admin: publicar as novas do disco, retirar versões), matriz servidor × receita (última verificação/instalação: ✓ versão, ✗ falhou, desfeita; operação em curso com progresso; clicar abre o modal com passos, verificações, recuperação, requisitos e parâmetros e os botões Dry-run / Verificar / Pedir instalação), Operações (estado, progresso, erro, quem pediu/aprovou; "Rever e aprovar" mostra o plano do dry-run e exige marcar a confirmação; Ver mostra requisitos, passos, verificação, recuperação e o log, actualizado a cada 3 s enquanto corre; "Pedir recuperação" numa instalação que alterou algo) e a tabela do agente (versão, release, serviço, pacotes).
 
 ### 7.0 Agent Updates
 Releases (versão, estado, **verificações** ✓ n/n com o detalhe de cada uma ao passar o rato, teste no canário, notas, acções Testar em…/Aprovar/Retirar), Pacotes (idem) e Servidores: **Instalada** (`release_version`, "sem assinatura" se veio do instalador), **Disponível** (alvo deste servidor; se não houver, a última aprovada com o motivo: suspenso, falhou, incompatível…), **Estado** (actualizado / a actualizar / a verificar / adiada (ocupado) / falhou / suspenso + pacotes), **Última actualização / erro** (`last_ok` / `last_error` de `ai_last_events`: último `healthy|installed|adopted|pkginstalled` e último `failed|rollback|pkgfailed|crash`, a vermelho se for mais recente que o sucesso), Histórico completo, Tentar de novo, Repetir pacotes, Suspender/Retomar.
@@ -337,6 +379,8 @@ Custo: leitura de 3–4 ficheiros pequenos de `/proc` + um JSON de ≤ ~7 KB (< 
 10. **Manutenção**: o código de emparelhamento está repetido em `api/shell.php`, `api/broker.php` e `api/aiimage.php`; colunas antigas (`agent_sha`, `update_fail_sha`, `update_msg`) ficam por compatibilidade.
 11. **UI**: erros do polling (ex.: sessão expirada) não aparecem; só a acção seguinte mostra o erro.
 
+12. **Installation Manager**: as receitas privilegiadas precisam de `sudo -n` com comandos (apt-get, install, rm, systemctl…) que, como root, equivalem a root; o PK limita *o que* o agente pede (operações fixas, argumentos validados, receitas assinadas e aprovadas por um admin), mas quem tiver o token do agente e a chave de assinatura do PK pode pedir essas operações. Os pacotes apt/pip vêm dos repositórios oficiais sem fixação de versões exactas (só mínimas): duas instalações em dias diferentes podem instalar versões diferentes. A recuperação não remove dependências trazidas pelo apt/pip nem dados (`/var/lib/docker`). Testado com ferramentas simuladas (sem root/GPU); não testado em Ubuntu/Debian reais nem com `download.pytorch.org` real.
+
 ## 9. Testes
 
 | Teste | O que usa | Corre sem MySQL |
@@ -344,6 +388,7 @@ Custo: leitura de 3–4 ficheiros pequenos de `/proc` + um JSON de ≤ ~7 KB (< 
 | `tests/aiimage/test_agent_e2e.py` | processos reais (com um `nvidia-smi` falso para o inventário de GPU; a NVML não é testada sem GPU): 1.0 → 2.1 e 2.0.0 → 2.1, actualizações/rollback, pacotes, plugin, reconstrução pelo supervisor estável; PK simulado com o contrato de §5; manifestos, módulos embebidos e assinaturas do PHP real (`sign_helper.php`) | sim (≈ 5 min) |
 | `tests/aiimage/test_api_integration.py` | `api/aiimage.php` real servido por `php -S` com uma BD de teste MySQL/MariaDB (releases, pacotes, normalização, permissões, canal 1.0) + agente real instalado pelo instalador da API, que recebe a release e um pacote | não — precisa de `PK_TEST_DB_*`, `pdo_mysql`, `sodium` |
 | `tests/aiimage/test_release_checks.php` | `ai_release_checks`/`ai_package_checks`/`ai_stored_problem`/`ai_compat_problem` com cópias dos ficheiros reais: aceita os actuais e recusa ficheiros em edição, cortados, com conflitos, sem placeholders, com erro de sintaxe/import/selftest, adulterados na BD | sim |
+| `tests/aiimage/test_recipes.py` | as 7 receitas reais verificadas e assinadas pelo PHP real e executadas pelo motor real do agente (receive → trabalho → report → ack) com `sudo`, `apt-get`, `dpkg-query`, `systemctl`, `docker`, `nvidia-ctk`, `usermod`, `id` e `pip` simulados (`fixtures/fake_sys.py`) e ficheiros de sistema numa pasta temporária: dry-run sem alterações, idempotência, conflitos, sudo em falta, driver NVIDIA recusado, reinício do Docker com contentores, recuperação automática e a pedido, dependências, variante CUDA, argumentos com metacaracteres, operação `shell` recusada | sim (≈ 1 min) |
 | `tests/aiimage/test_pk_stats.php` | `ai_pk_stats()` com um `/proc` simulado (médias, rede, cache, reinício) e com o `/proc` real | sim |
 | `tests/aiimage/ui_harness.py` | `tabs/aiimage.php` + módulos com API simulada, servido em 127.0.0.1 para testar no browser | sim (manual) |
-| `tests/aiimage/run_all.sh` | lint + os dois primeiros (o da API é saltado, código 77, sem BD) | — |
+| `tests/aiimage/run_all.sh` | lint + todos os anteriores excepto o harness (o da API é saltado, código 77, sem BD) | — |

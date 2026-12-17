@@ -51,6 +51,7 @@ for n in os.listdir(os.path.join(REPO, "assets", "aiimage")):
     if n.endswith(".py"):
         shutil.copy2(os.path.join(REPO, "assets", "aiimage", n), os.path.join(W, "assets", "aiimage"))   # copy2: mantém a data (verificação "não está a ser editado")
 shutil.copytree(os.path.join(REPO, "assets", "aiimage", "packages"), os.path.join(W, "assets", "aiimage", "packages"))
+shutil.copytree(os.path.join(REPO, "assets", "aiimage", "recipes"), os.path.join(W, "assets", "aiimage", "recipes"))
 SK = subprocess.check_output(["php", "-r", "echo base64_encode(sodium_crypto_sign_secretkey(sodium_crypto_sign_keypair()));"]).decode()
 q = lambda v: "'" + v.replace("\\", "\\\\").replace("'", "\\'") + "'"
 open(os.path.join(W, "config.php"), "w").write("<?php\n$db_host=%s; $db_name=%s; $db_user=%s; $db_pass=%s;\ndefine('PK_AIIMAGE_SIGNING_KEY', %s);\n"
@@ -59,7 +60,7 @@ open(os.path.join(W, "api", "_test_login.php"), "w").write("<?php session_start(
 open(os.path.join(W, "setup.php"), "w").write("""<?php
 require __DIR__ . '/config.php';
 $pdo = new PDO("mysql:host=$db_host;dbname=$db_name;charset=utf8mb4", $db_user, $db_pass, [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION]);
-foreach (['aiimg_servers','aiimg_releases','aiimg_release_files','aiimg_history','aiimg_settings','admin_users','user_tokens'] as $t) $pdo->exec("DROP TABLE IF EXISTS $t");
+foreach (['aiimg_servers','aiimg_releases','aiimg_release_files','aiimg_history','aiimg_settings','aiimg_packages','aiimg_package_files','aiimg_recipes','aiimg_installs','admin_users','user_tokens'] as $t) $pdo->exec("DROP TABLE IF EXISTS $t");
 $pdo->exec("CREATE TABLE admin_users (id INT AUTO_INCREMENT PRIMARY KEY, user_id INT NOT NULL)");
 $pdo->exec("INSERT INTO admin_users (user_id) VALUES (1)");
 $pdo->exec("CREATE TABLE user_tokens (user_id INT PRIMARY KEY, username VARCHAR(50))");
@@ -368,6 +369,66 @@ try:
     b = srv_of(admin, s1["id"])["runtime"]["busy"]
     ok(b["reserved"] == {"gpus": [0], "cpus": 4, "mem_mb": 8192, "jobs": 1} and b["per_gpu"] == {"0": {"procs": 1, "mem": 9000}},
        "recursos reservados e por GPU normalizados")
+
+    # Installation Manager
+    ok(call(ana, "recipe_publish", {"rid": "minio-sdk"})[0] == 403, "só admins publicam receitas")
+    c, j, _ = call(admin, "recipe_publish", {"rid": "minio-sdk"})
+    ok(c == 200 and j["version"] == "1.0.0", "publicar receita (verificada e assinada)")
+    ok(call(admin, "recipe_publish", {"rid": "python-venv"})[0] == 200, "publicar a dependência python-venv")
+    ok(call(admin, "recipe_publish", {"rid": "minio-sdk"})[0] == 409, "a mesma versão não se publica duas vezes")
+    ok(call(admin, "recipe_publish", {"rid": "../x"})[0] == 404, "id de receita inválido")
+    L = call(admin, "list")[1]
+    ok([r["rid"] for r in L["recipes"]] == ["minio-sdk", "python-venv"] and any(d["rid"] == "docker-engine" and d["is_new"] for d in L["disk_recipes"]),
+       "list: receitas publicadas e as novas do disco")
+    beatR = dict(beatD, features=beatD["features"] + ["recipes"], digests=dg)
+    ag(TOK, "agent_poll", beatR)
+    pk = {"venv": "pk-ai"}
+    ok(call(admin, "install_create", {"server_id": s1["id"], "rid": "minio-sdk", "mode": "apply", "params": pk})[0] == 409, "instalação sem dry-run → 409")
+    ok(call(admin, "install_create", {"server_id": s1["id"], "rid": "minio-sdk", "mode": "dry_run", "params": {"venv": "../x"}})[0] == 400, "parâmetro inválido → 400")
+    ok(call(admin, "install_create", {"server_id": s1["id"], "rid": "minio-sdk", "mode": "dry_run", "params": {"cmd": "id"}})[0] == 400, "parâmetro desconhecido → 400")
+    ok(call(ana, "install_create", {"server_id": s1["id"], "rid": "minio-sdk", "mode": "dry_run", "params": pk})[0] == 403, "não-dono não pede operações")
+    c, j, _ = call(admin, "install_create", {"server_id": s1["id"], "rid": "minio-sdk", "mode": "dry_run", "params": pk})
+    d1 = j["id"]
+    ok(c == 200 and j["status"] == "queued", "dry-run fica logo em fila (não altera nada)")
+    ok(call(admin, "install_create", {"server_id": s1["id"], "rid": "minio-sdk", "mode": "verify", "params": pk})[0] == 409, "uma operação pendente por receita e servidor")
+    r = ag(TOK, "agent_poll", beatR)[1]
+    o = (r.get("installs") or [{}])[0]
+    ok(o.get("id") == d1 and o.get("mode") == "dry_run" and json.loads(o["recipe"])["product"] == "pk-aiimage-recipe" and o.get("signature")
+       and len(o.get("deps") or []) == 1 and o.get("params") == pk, "pedido assinado enviado no heartbeat, com a dependência")
+    ok("installs" not in ag(TOK, "agent_poll", beatR)[1], "um pedido de cada vez (enviado, ainda sem relatório)")
+    ag(TOK, "agent_poll", dict(beatR, installs=[{"id": d1, "status": "running", "progress": {"pct": 40, "msg": "<b>x"}, "log": "linha 1"}]))
+    I = call(admin, "install_get", params={"id": d1})[1]["install"]
+    ok(I["status"] == "running" and I["progress"] == {"pct": 40, "msg": "bx"} and I["log"] == "linha 1", "progresso e log normalizados")
+    res = {"ok": True, "mode": "dry_run", "changed": False, "would_change": ["minio"], "steps": [{"id": "minio", "status": "planned", "detail": "<script>"}], "verify": []}
+    r = ag(TOK, "agent_poll", dict(beatR, installs=[{"id": d1, "status": "done", "log": "linha 1\nfim", "result": res}]))[1]
+    ok(r.get("install_ack") == [d1], "relatório final → install_ack")
+    I = call(admin, "install_get", params={"id": d1})[1]["install"]
+    ok(I["status"] == "done" and I["ended_at"] and I["result"]["would_change"] == ["minio"] and "<script>" not in json.dumps(I["result"]), "resultado guardado e normalizado")
+    ok(ag(TOK, "agent_poll", dict(beatR, installs=[{"id": d1, "status": "done"}]))[1].get("install_ack") == [d1], "relatório repetido → só ack")
+    c, j, _ = call(admin, "install_create", {"server_id": s1["id"], "rid": "minio-sdk", "mode": "apply", "params": pk})
+    a1 = j["id"]
+    ok(c == 200 and j["status"] == "awaiting", "pedido de instalação aguarda aprovação")
+    ok("installs" not in ag(TOK, "agent_poll", beatR)[1], "por aprovar: não é enviado ao agente")
+    ok(call(ana, "install_approve", {"id": a1, "confirm": True})[0] == 403, "só admins aprovam")
+    ok(call(admin, "install_approve", {"id": a1})[0] == 400, "aprovar exige a confirmação explícita")
+    ok(call(admin, "install_approve", {"id": a1, "confirm": True})[0] == 200, "admin aprova")
+    r = ag(TOK, "agent_poll", beatR)[1]
+    ok((r.get("installs") or [{}])[0].get("id") == a1, "aprovado → enviado")
+    ag(TOK, "agent_poll", dict(beatR, installs=[{"id": a1, "status": "failed", "log": "x", "result": {"ok": False, "error": "pip falhou", "changed": True}}]))
+    L = call(admin, "list")[1]
+    ok(L["install_state"][str(s1["id"])]["minio-sdk"]["ok"] is False and next(i for i in L["installs"] if i["id"] == a1)["error"] == "pip falhou",
+       "estado por servidor e erro da instalação")
+    c, j, _ = call(admin, "install_create", {"server_id": s1["id"], "rid": "minio-sdk", "mode": "verify", "params": pk})
+    ok(call(admin, "install_cancel", {"id": j["id"]})[0] == 200 and call(admin, "install_get", params={"id": j["id"]})[1]["install"]["status"] == "cancelled",
+       "cancelar antes de enviar")
+    c, j, _ = call(admin, "install_create", {"server_id": s1["id"], "rid": "minio-sdk", "mode": "recover", "recover_of": a1, "params": pk})
+    ok(c == 200 and j["status"] == "awaiting", "recuperação pedida (aguarda aprovação)")
+    call(admin, "install_approve", {"id": j["id"], "confirm": True})
+    o = (ag(TOK, "agent_poll", beatR)[1].get("installs") or [{}])[0]
+    ok(o.get("mode") == "recover" and o.get("recover_of") == a1, "recuperação enviada com recover_of")
+    ok(call(admin, "install_cancel", {"id": j["id"]})[0] == 409, "já enviada: não se cancela")
+    h = [e["type"] for e in call(admin, "history", params={"id": s1["id"]})[1]["history"]]
+    ok("instreq" in h and "instok" in h and "install" in h and "installfail" in h, "Installation Manager no histórico")
 
     call(admin, "revoke", {"id": s1["id"]})
     ok(ag(TOK, "agent_poll", beat)[0] == 401, "token revogado → 401")

@@ -1,0 +1,20 @@
+{
+  "id": "pytorch-cuda",
+  "version": "1.0.0",
+  "title": "PyTorch com CUDA",
+  "description": "torch + torchvision das rodas oficiais (download.pytorch.org). A variante CUDA (cu118…cu128) é escolhida pela versão CUDA máxima do driver; sem GPU instala a variante CPU. Não mexe no driver.",
+  "requires": {"python": "3.9", "min_free_mb": 8000},
+  "depends": [{"recipe": "python-venv", "params": {"venv": "{venv}"}}],
+  "params": {"venv": {"type": "name", "default": "pk-ai"}, "cuda": {"type": "cuda", "default": "auto"}},
+  "privileged": false,
+  "operations": ["pip_install"],
+  "steps": [
+    {"id": "torch", "title": "torch e torchvision ({cuda})", "op": "pip_install",
+     "args": {"venv": "{venv}", "packages": ["torch>=2.1", "torchvision>=0.16"], "index": "pytorch-{cuda}"}}
+  ],
+  "verify": [
+    {"title": "pacotes", "check": "pip_installed", "args": {"venv": "{venv}", "packages": ["torch>=2.1", "torchvision>=0.16"]}},
+    {"title": "import torch e CUDA", "check": "python_probe", "args": {"venv": "{venv}", "probe": "torch", "expect": {"cuda": "if_gpu"}}}
+  ],
+  "recover": {"undo": ["pip_install"], "auto": false, "notes": "Desinstala torch/torchvision se foram instalados por esta operação."}
+}

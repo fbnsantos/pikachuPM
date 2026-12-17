@@ -214,6 +214,29 @@ window.fetch = async (url, opt) => { window.__calls.push([url, opt && opt.body])
   const a = new URL(url, location.href).searchParams.get('action');
   const q = new URL(url, location.href).searchParams;
   if (PJ.includes(a)) return realFetch('/pj?' + q + '&uid=' + window.__uid, opt && opt.body ? {method: 'POST', body: opt.body} : {});
+  // ligações S3 do PK (api/s3.php): lista, buckets e pastas simulados (o PK real lista com as credenciais da ligação)
+  if (String(url).includes('api/s3.php')) {
+    const S3LS = {'': {folders: ['voos/'], files: []}, 'voos/': {folders: ['voos/lote1/', 'voos/lote2/', 'voos/docs/'], files: []},
+      'voos/lote1/': {folders: ['voos/lote1/annotations/', 'voos/lote1/images/'], files: [{key: 'voos/lote1/_Manifest.csv', size: 900}]},
+      'voos/lote2/': {folders: ['voos/lote2/annotations/', 'voos/lote2/images/'], files: [{key: 'voos/lote2/_Manifest.csv', size: 800}]},
+      'voos/docs/': {folders: [], files: [{key: 'voos/docs/leia.pdf', size: 10}]}};
+    const px = q.get('prefix') || '';
+    const r = a === 'list' ? {connections: [{id: 5, name: 'NAS do laboratório', bucket: ''}], is_admin: false, max_upload: 1 << 30}
+      : a === 'buckets' ? {buckets: [{name: 'campo'}, {name: 'arquivo'}], fixed: false}
+      : a === 'ls' ? Object.assign({truncated: false, next: null, bucket: q.get('bucket'), prefix: px, root: ''}, S3LS[px] || {folders: [], files: []}) : {};
+    return {ok: true, status: 200, json: async () => r};
+  }
+  // envio de um arquivo do computador: partes pequenas para o teste; a 1.ª tentativa da parte 2 falha (repete-se)
+  if (a === 'io_upload_start') { const b = JSON.parse(opt.body); window.__up = {start: b, parts: {}, tries: {}}; return {ok: true, status: 200, json: async () => ({ticket: 'tk', part_size: 100000, parts: Math.ceil(b.size / 100000), ref: 'ai-derived/uploads/u1/' + b.name})}; }
+  if (a === 'io_upload_part') {
+    const n = +q.get('n'); window.__up.tries[n] = (window.__up.tries[n] || 0) + 1;
+    if (n === 2 && window.__up.tries[n] === 1) return {ok: false, status: 502, json: async () => ({error: 'MinIO ocupado'})};
+    const buf = opt.body, sha = btoa(String.fromCharCode(...new Uint8Array(await crypto.subtle.digest('SHA-256', buf))));
+    window.__up.parts[n] = {size: buf.byteLength, ok: sha === q.get('sha'), first: new Uint8Array(buf)[0]};
+    return {ok: true, status: 200, json: async () => ({n, etag: 'e' + n, sha})};
+  }
+  if (a === 'io_upload_done') { window.__up.done = JSON.parse(opt.body); return {ok: true, status: 200, json: async () => ({ref: 'ai-derived/uploads/u1/' + window.__up.start.name, size: window.__up.start.size})}; }
+  if (a === 'io_import') { (window.__imports = window.__imports || []).push(JSON.parse(opt.body)); return {ok: true, status: 200, json: async () => ({ok: true, id: 9, job_uuid: 'x'})}; }
   // importações/exportações (pkio): respostas simuladas (o backend real é testado em test_io.php)
   if (a && a.startsWith('io_')) {
     const IMP = {id: 1, kind: 'import', job_uuid: '7a1b2c3d-0000-4000-8000-000000000001', format: 'auto', status: 'created', project_id: 1, dataset_id: +(q.get('dataset_id') || 0) || null, collection_id: null,

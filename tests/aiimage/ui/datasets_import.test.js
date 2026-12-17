@@ -1,0 +1,74 @@
+// Testes da interface: Datasets → Importar. Ligação S3 com sugestões de bucket e de pastas, várias pastas (lote/images,
+// lote/annotations, _Manifest.csv) → uma importação por pasta, e envio de um ZIP do computador em partes (com repetição).
+// O S3 e o envio são simulados no ui_harness.py; o backend real está em test_io.php.
+(async function () {
+  'use strict';
+  const R = [], out = document.createElement('pre');
+  out.id = 'uitest-out'; out.style.display = 'none'; document.body.appendChild(out);
+  const ok = (c, name, detail) => R.push({ok: !!c, name, detail: c ? undefined : detail});
+  const sleep = ms => new Promise(r => setTimeout(r, ms));
+  const until = async (fn, ms = 8000) => { const t0 = Date.now(); while (Date.now() - t0 < ms) { try { const v = fn(); if (v) return v; } catch (e) {} await sleep(50); } return null; };
+  const finish = () => { out.textContent = JSON.stringify({done: true, results: R}); window.__uitest = {done: true, results: R}; document.title = 'UITEST DONE'; };
+  window.addEventListener('error', e => R.push({ok: false, name: 'erro JavaScript', detail: e.message + ' @' + e.filename + ':' + e.lineno}));
+  window.addEventListener('unhandledrejection', e => R.push({ok: false, name: 'promessa rejeitada', detail: String(e.reason && e.reason.stack || e.reason)}));
+  const set = (el, v, ev = 'change') => { el.value = v; el.dispatchEvent(new Event(ev, {bubbles: true})); };
+  try {
+    await until(() => window.AIIMG && window.AIIMG.modules);
+    window.__uid = 4;   // marta: investigadora do projecto (pode importar)
+    location.hash = '#/datasets';
+    const btn = await until(() => document.querySelector('[data-act="ioImport"]'), 10000);
+    ok(btn, 'Datasets: botão Importar');
+    btn.click();
+    let f = await until(() => document.querySelector('#ioF'));
+    ok(f, 'diálogo de importação aberto');
+    set(f.kind, 's3');
+    ok(await until(() => document.querySelectorAll('#ioBk option').length === 2), 'ligação S3: sugere os buckets da ligação', document.querySelector('#ioBk')?.innerHTML);
+    set(f.bucket, 'campo');
+    ok(await until(() => [...document.querySelectorAll('#ioPx option')].map(o => o.value).join() === 'voos/'), 'bucket escolhido: sugere as pastas da raiz');
+    set(f.prefix, 'voos/', 'input');
+    const subs = await until(() => document.querySelectorAll('#ioSubs [data-sub]').length === 3 && [...document.querySelectorAll('#ioSubs [data-look]')].every(x => x.textContent) && document.querySelectorAll('#ioSubs [data-sub]'));
+    ok(subs, 'prefixo voos/: lista as 3 subpastas e o que cada uma tem', document.querySelector('#ioS3')?.innerHTML);
+    ok([...document.querySelectorAll('#ioPx option')].map(o => o.value).join() === 'voos/lote1/,voos/lote2/,voos/docs/', 'sugestões do prefixo: as subpastas');
+    const look = n => [...document.querySelectorAll('#ioSubs label')].find(l => l.textContent.includes(n));
+    ok(look('lote1').textContent.includes('images/') && look('lote1').textContent.includes('annotations/') && look('lote1').textContent.includes('_manifest.csv'),
+       'lote1: images/ · annotations/ · _manifest.csv', look('lote1')?.textContent);
+    ok(look('lote1').querySelector('input').checked && look('lote2').querySelector('input').checked && !look('docs').querySelector('input').checked,
+       'as pastas com cara de dataset ficam marcadas; docs/ não');
+    f.collection_name.value = 'Vindima';
+    document.querySelector('[data-a="go"]').click();
+    ok(await until(() => (window.__imports || []).length === 2) && await until(() => !document.querySelector('#ioF')?.offsetParent), 'criar: uma importação por pasta marcada e o diálogo fecha', JSON.stringify(window.__imports));
+    const [i1, i2] = window.__imports;
+    ok(i1.source.kind === 's3' && i1.source.connection_id === 5 && i1.source.bucket === 'campo' && i1.source.prefix === 'voos/lote1/' && i2.source.prefix === 'voos/lote2/',
+       'cada importação com o seu prefixo', JSON.stringify(i1.source));
+    ok(i1.collection_name === 'Vindima — lote1' && i2.collection_name === 'Vindima — lote2' && i1.name_prefix === 'lote1', 'colecção nova por pasta («Vindima — lote1») e nome original com a pasta');
+
+    // ── ZIP do computador ──
+    await sleep(400);
+    document.querySelector('[data-act="ioImport"]').click();
+    f = await until(() => document.querySelector('#ioF') && !document.querySelector('#ioF').closest('.modal')?.classList.contains('fade') || document.querySelector('#ioF'));
+    await sleep(300);
+    f = document.querySelector('#ioF');
+    set(f.kind, 'archive');
+    ok(!f.file.closest('[data-src]').classList.contains('d-none'), 'ZIP/TAR: campo «do teu computador» visível');
+    const bytes = new Uint8Array(250000); for (let i = 0; i < bytes.length; i++) bytes[i] = (i * 7) & 255;
+    const dt = new DataTransfer(); dt.items.add(new File([bytes], 'lote 3.zip', {type: 'application/zip'}));
+    f.file.files = dt.files;
+    f.path.value = 'x.zip';
+    f.collection_name.value = 'Do computador';
+    document.querySelector('[data-a="go"]').click();
+    await sleep(100);
+    ok(/só uma origem/.test(document.querySelector('#ioMsg').textContent) && !window.__up, 'ficheiro e caminho ao mesmo tempo → pede só uma origem');
+    f.path.value = '';
+    document.querySelector('[data-a="go"]').click();
+    ok(await until(() => window.__up?.done && (window.__imports || []).length === 3, 15000), 'enviado e importação criada', JSON.stringify(window.__up));
+    const up = window.__up, ps = up.parts;
+    ok(up.start.name === 'lote 3.zip' && up.start.size === 250000 && up.start.project_id > 0, 'início: nome, tamanho e projecto');
+    ok(Object.keys(ps).length === 3 && ps[1].size === 100000 && ps[3].size === 50000 && ps[1].ok && ps[2].ok && ps[3].ok && ps[2].first === ((100000 * 7) & 255),
+       '3 partes com o tamanho e o SHA-256 certos (a parte 2 começa no byte 100 000)', JSON.stringify(ps));
+    ok(up.tries[2] === 2, 'a parte que falhou (502) foi repetida');
+    ok(up.done.parts.length === 3 && up.done.parts.every((p, i) => p.n === i + 1 && p.etag === 'e' + (i + 1)), 'concluir com as 3 partes por ordem');
+    const i3 = window.__imports[2];
+    ok(i3.source.kind === 'archive' && i3.source.ref === 'ai-derived/uploads/u1/lote 3.zip' && !i3.source.path && i3.collection_name === 'Do computador', 'importa o arquivo enviado (referência no MinIO)', JSON.stringify(i3.source));
+  } catch (e) { R.push({ok: false, name: 'excepção no teste', detail: String(e && e.stack || e)}); }
+  finish();
+})();

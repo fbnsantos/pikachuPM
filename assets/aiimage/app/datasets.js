@@ -659,10 +659,15 @@
         <div class="col-12" data-src="path archive"><label class="form-label small mb-0">Caminho no servidor (dentro de <code>data/datasets</code>)</label><input class="form-control form-control-sm font-monospace" name="path" placeholder="ex.: equipa/vinha-coco  ou  entregas/lote3.zip">
           <div class="ai-meta">outras pastas (NAS, discos) ligam-se dentro de data/datasets pelo administrador do servidor${''}</div></div>
         <div class="col-12 d-none" data-src="minio archive"><label class="form-label small mb-0">Referência no MinIO</label><input class="form-control form-control-sm font-monospace" name="ref" placeholder="ai-experiments/entregas/lote3/  ou  ai-experiments/entregas/lote3.zip">
-          <div class="ai-meta">para ZIP/TAR: um caminho no servidor <i>ou</i> um ficheiro no MinIO</div></div>
+          <div class="ai-meta">para ZIP/TAR: um caminho no servidor, um ficheiro no MinIO <i>ou</i> um ficheiro do teu computador</div></div>
+        <div class="col-12 d-none" data-src="archive"><label class="form-label small mb-0">Do teu computador</label>
+          <input class="form-control form-control-sm" type="file" name="file" accept=".zip,.tar,.tgz,.gz,.bz2,.tbz2,.xz,.txz">
+          <div class="ai-meta">enviado em partes pelo PK para o MinIO (<code>ai-derived/uploads/</code>; nada é substituído nem apagado), depois importado como os outros; se a ligação falhar a meio, a parte repete-se</div>
+          <div class="progress mt-1 d-none" style="height:6px" id="ioUpBar"><div class="progress-bar" style="width:0"></div></div></div>
         <div class="col-md-4 d-none" data-src="s3"><label class="form-label small mb-0">Ligação S3</label><select class="form-select form-select-sm" name="connection_id">${conns.map(c => `<option value="${c.id}">${esc(c.name)}${c.bucket ? ' (' + esc(c.bucket) + ')' : ''}</option>`).join('') || '<option value="">sem ligações (página S3)</option>'}</select></div>
-        <div class="col-md-4 d-none" data-src="s3"><label class="form-label small mb-0">Bucket</label><input class="form-control form-control-sm" name="bucket" placeholder="(o da ligação, se fixo)"></div>
-        <div class="col-md-4 d-none" data-src="s3"><label class="form-label small mb-0">Prefixo</label><input class="form-control form-control-sm font-monospace" name="prefix" placeholder="voos/2025/"></div>
+        <div class="col-md-4 d-none" data-src="s3"><label class="form-label small mb-0">Bucket</label><input class="form-control form-control-sm" name="bucket" list="ioBk" autocomplete="off" placeholder="(o da ligação, se fixo)"><datalist id="ioBk"></datalist></div>
+        <div class="col-md-4 d-none" data-src="s3"><label class="form-label small mb-0">Prefixo</label><input class="form-control form-control-sm font-monospace" name="prefix" list="ioPx" autocomplete="off" placeholder="voos/2025/"><datalist id="ioPx"></datalist></div>
+        <div class="col-12 d-none small" data-src="s3" id="ioS3"></div>
         <div class="col-12 d-none ai-meta" data-src="s3">O PK lista o prefixo e pré-assina URLs de leitura válidos por 24 h, guardados no MinIO para a tarefa: as credenciais da ligação nunca saem do PK.</div>
         <div class="col-md-8 d-none" data-src="git"><label class="form-label small mb-0">Repositório Git (https, público)</label><input class="form-control form-control-sm font-monospace" name="url" placeholder="https://github.com/org/dataset.git"></div>
         <div class="col-md-4 d-none" data-src="git"><label class="form-label small mb-0">Ramo ou etiqueta</label><input class="form-control form-control-sm" name="git_ref" placeholder="main"></div>
@@ -682,6 +687,90 @@
     };
     f.addEventListener('change', sync);
     sync();
+    // ── S3: sugestões de bucket e de pastas (o PK lista com as credenciais da ligação; nada vai para o browser) ──
+    const s3 = async (action, q) => {
+      const r = await fetch('api/s3.php?' + new URLSearchParams(Object.assign({action, id: f.connection_id.value}, q)), {credentials: 'same-origin'});
+      const j = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(j.error || 'HTTP ' + r.status);
+      return j;
+    };
+    const ls = (prefix, token) => s3('ls', Object.assign({bucket: f.bucket.value.trim(), prefix}, token ? {token} : {}));
+    // o que uma pasta parece ser, pelo que tem dentro (sem descarregar nada)
+    const looks = l => {
+      const sub = l.folders.map(x => x.slice(l.prefix.length).replace(/\/$/, '').toLowerCase()), fs = l.files.map(x => x.key.slice(l.prefix.length).toLowerCase());
+      const has = n => sub.includes(n), t = [];
+      if (has('images') || has('imgs') || has('img')) t.push('images/');
+      for (const n of ['annotations', 'labels', 'masks']) if (has(n)) t.push(n + '/');
+      for (const x of fs) if (/(^_?manifest\.(csv|jsonl?)$)|(\.(json|xml|yaml|yml|csv)$)|^classes\.txt$/.test(x)) t.push(x);
+      const imgs = fs.filter(x => /\.(jpe?g|png|tiff?|webp|bmp)$/.test(x)).length;
+      if (imgs) t.push(imgs + (l.truncated ? '+' : '') + ' imagens');
+      return {ds: t.length > 0 && (has('images') || imgs > 0 || t.some(x => /\.(json|xml)$/.test(x))), txt: t.slice(0, 8).join(' · ') || 'vazia'};
+    };
+    let lsT = 0, lsSeq = 0;
+    const s3Load = async () => {
+      if (f.kind.value !== 's3' || !f.connection_id.value) return;
+      const seq = ++lsSeq, box = body.querySelector('#ioS3'), px = f.prefix.value, dir = px.slice(0, px.lastIndexOf('/') + 1);
+      try {
+        const l = await ls(dir);
+        if (seq !== lsSeq) return;
+        body.querySelector('#ioPx').innerHTML = l.folders.map(x => `<option value="${esc(x)}">`).join('');
+        if (!px.endsWith('/') && px !== '') { box.innerHTML = ''; return; }
+        const me = looks(l), subs = l.folders.slice(0, 60);
+        box.innerHTML = `<div class="ai-meta">${esc(l.bucket)}/${esc(l.prefix)} — ${l.folders.length} pasta(s), ${l.files.length}${l.truncated ? '+' : ''} ficheiro(s)${me.ds ? ': ' + esc(me.txt) : ''}</div>
+          ${subs.length ? `<div class="border rounded p-1 mt-1" style="max-height:180px;overflow:auto" id="ioSubs">${subs.map(x => `<label class="d-block"><input type="checkbox" data-sub="${esc(x)}"> <code>${esc(x.slice(l.prefix.length))}</code> <span class="ai-meta" data-look></span></label>`).join('')}</div>
+            <div class="ai-meta">marca várias pastas para criar <b>uma importação por pasta</b> (cada uma com o seu relatório; cada pasta com images/ e anotações é lida como um dataset); sem nenhuma marcada importa-se o prefixo inteiro</div>` : ''}`;
+        const rows = [...box.querySelectorAll('[data-sub]')];
+        for (let i = 0; i < rows.length; i += 6) await Promise.all(rows.slice(i, i + 6).map(async r => {
+          try { const lk = looks(await ls(r.dataset.sub)); if (seq === lsSeq) { r.parentNode.querySelector('[data-look]').textContent = lk.txt; if (lk.ds) r.dataset.ds = '1'; } } catch (e) {}
+        }));
+        if (seq === lsSeq && rows.length > 1 && rows.filter(r => r.dataset.ds).length > 1 && !me.ds) rows.forEach(r => { if (r.dataset.ds) r.checked = true; });
+      } catch (e) { if (seq === lsSeq) box.innerHTML = `<span class="text-danger">${esc(e.message)}</span>`; }
+    };
+    const s3Conn = async () => {
+      if (f.kind.value !== 's3' || !f.connection_id.value) return;
+      try {
+        const b = await s3('buckets', {});
+        body.querySelector('#ioBk').innerHTML = b.buckets.map(x => `<option value="${esc(x.name)}">`).join('');
+        f.bucket.readOnly = !!b.fixed;
+        if (b.fixed || (b.buckets.length === 1 && !f.bucket.value)) f.bucket.value = b.buckets[0]?.name || '';
+        if (f.bucket.value) s3Load();
+      } catch (e) { body.querySelector('#ioS3').innerHTML = `<span class="text-danger">${esc(e.message)}</span>`; }
+    };
+    f.kind.addEventListener('change', s3Conn);
+    f.connection_id.addEventListener('change', () => { f.bucket.value = ''; f.prefix.value = ''; s3Conn(); });
+    f.bucket.addEventListener('change', () => { f.prefix.value = ''; s3Load(); });
+    f.prefix.addEventListener('input', () => { clearTimeout(lsT); lsT = setTimeout(s3Load, 300); });
+    s3Conn();
+    // ── envio de um arquivo do computador: partes de ≥ 8 MB pelo PK, 3 em paralelo, cada uma com SHA-256 ──
+    const upload = async (file, pid, out) => {
+      const st = await A.api('io_upload_start', {project_id: pid, name: file.name, size: file.size});
+      const bar = body.querySelector('#ioUpBar'), done = new Array(st.parts);
+      bar.classList.remove('d-none');
+      let next = 0, sent = 0;
+      const one = async n => {
+        const blob = file.slice((n - 1) * st.part_size, Math.min(file.size, n * st.part_size)), buf = await blob.arrayBuffer();
+        const sha = btoa(String.fromCharCode(...new Uint8Array(await crypto.subtle.digest('SHA-256', buf))));
+        for (let k = 0; ; k++) {
+          try {
+            const r = await fetch('api/aiimage.php?' + new URLSearchParams({action: 'io_upload_part', ticket: st.ticket, n, sha}),
+                                  {method: 'POST', credentials: 'same-origin', headers: {'Content-Type': 'application/octet-stream', 'X-PK-AIImage': '1'}, body: buf});
+            const j = await r.json().catch(() => ({}));
+            if (!r.ok) { const e = new Error(j.error || 'HTTP ' + r.status); e.status = r.status; throw e; }
+            done[n - 1] = {n, etag: j.etag, sha: j.sha};
+            sent += blob.size;
+            bar.firstElementChild.style.width = (100 * sent / file.size).toFixed(1) + '%';
+            out.textContent = `A enviar ${file.name}: ${fmtB(sent)} de ${fmtB(file.size)}…`;
+            return;
+          } catch (e) {
+            if (k >= 4 || (e.status && e.status < 500 && e.status !== 422)) throw e;
+            await new Promise(r => setTimeout(r, 1000 * 2 ** k));
+          }
+        }
+      };
+      await Promise.all([0, 1, 2].map(async () => { while (next < st.parts) await one(++next); }));
+      out.textContent = 'A concluir o envio…';
+      return (await A.api('io_upload_done', {ticket: st.ticket, parts: done})).ref;
+    };
     body.onclick = async ev => {
       if (!ev.target.closest('[data-a="go"]')) return;
       const k = f.kind.value, out = body.querySelector('#ioMsg');
@@ -690,14 +779,32 @@
       if (k === 'minio' || (k === 'archive' && !f.path.value.trim())) source.ref = f.ref.value.trim();
       if (k === 's3') Object.assign(source, {connection_id: +f.connection_id.value, bucket: f.bucket.value.trim(), prefix: f.prefix.value.trim()});
       if (k === 'git') Object.assign(source, {url: f.url.value.trim(), git_ref: f.git_ref.value.trim(), lfs: f.lfs.checked});
+      const subs = k === 's3' ? [...body.querySelectorAll('[data-sub]:checked')].map(x => x.dataset.sub) : [];
+      const file = k === 'archive' && f.file.files[0];
+      if (file && (f.path.value.trim() || f.ref.value.trim())) { out.className = 'small text-danger'; out.textContent = 'Escolhe só uma origem: caminho, MinIO ou ficheiro do computador'; return; }
+      const btn = ev.target.closest('[data-a="go"]');
+      btn.disabled = true;
       out.className = 'small'; out.textContent = 'A criar…';
+      const base = {project_id: +f.project_id.value, dataset_id: +f.dataset_id.value || 0, collection_id: +f.collection_id.value || 0, collection_name: f.collection_name.value,
+                    format: f.format.value, name_prefix: f.name_prefix.value, clip_px: +f.clip_px.value, server_id: +f.server_id.value || 0, upload: !f.analyse.checked};
+      const made = [], fails = [];
       try {
-        const r = await A.api('io_import', {project_id: +f.project_id.value, dataset_id: +f.dataset_id.value || 0, collection_id: +f.collection_id.value || 0, collection_name: f.collection_name.value,
-                                            format: f.format.value, source, name_prefix: f.name_prefix.value, clip_px: +f.clip_px.value, server_id: +f.server_id.value || 0, upload: !f.analyse.checked});
+        if (file) { delete source.path; source.ref = await upload(file, base.project_id, out); }
+        if (!subs.length) made.push(await A.api('io_import', Object.assign({}, base, {source})));
+        else for (const [i, px] of subs.entries()) {   // uma importação por pasta; numa colecção nova, uma colecção por pasta («nome — pasta»)
+          const nm = px.replace(/\/$/, '').split('/').pop();
+          out.textContent = `A criar ${i + 1} de ${subs.length}…`;
+          try {
+            made.push(await A.api('io_import', Object.assign({}, base, {source: Object.assign({}, source, {prefix: px}), name_prefix: [base.name_prefix, nm].filter(Boolean).join('/'),
+                                                                        collection_name: base.collection_id ? '' : ((base.collection_name.trim() ? base.collection_name.trim() + ' — ' : '') + nm).slice(0, 120)})));
+          } catch (e) { fails.push(`${nm}: ${e.message}`); }
+        }
+        if (fails.length && !made.length) throw new Error(fails.join(' · '));
         A.closeModal();
-        msg('Tarefa de importação criada' + (r.warning ? ' — ' + r.warning : '') + '. O relatório aparece aqui quando terminar.', 'ok');
+        msg((made.length > 1 ? `${made.length} tarefas de importação criadas` : 'Tarefa de importação criada') + (made[0]?.warning ? ' — ' + made[0].warning : '')
+            + (fails.length ? `; falharam: ${fails.join(' · ')}` : '') + '. Os relatórios aparecem aqui quando terminarem.', fails.length ? 'warn' : 'ok');
         loadIo(ioWhere || {projects: [+f.project_id.value]});
-      } catch (e) { out.className = 'small text-danger'; out.textContent = e.message; }
+      } catch (e) { btn.disabled = false; out.className = 'small text-danger'; out.textContent = e.message; }
     };
   }
   async function ioReport(id) {

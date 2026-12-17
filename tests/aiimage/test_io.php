@@ -49,7 +49,20 @@ $deps = ['store' => $store,
              if ($cid !== 5) return ['error' => 'Ligação S3 não encontrada', 'code' => 404];
              return ['connection' => 'NAS', 'bucket' => $b, 'prefix' => $pre, 'verify_tls' => true, 'expires_at' => 'x',
                      'objects' => [['key' => 'a.png', 'size' => 10, 'url' => 'https://nas/b/p/a.png?X-Amz-Signature=abc']]];
-         }];
+         },
+         // multipart simulado (o PK envia cada parte ao MinIO; o browser nunca fala com o MinIO)
+         'upload' => ['key' => 'k-teste', 'part_max' => 6 << 20,
+             'start' => function ($b, $k, $name) use (&$MPU) { $u = 'up' . count($MPU ?? []); $MPU[$u] = ['b' => $b, 'k' => $k, 'parts' => []]; return $u; },
+             'part' => function ($b, $k, $u, $n, $body, $b64) use (&$MPU) {
+                 if (!isset($MPU[$u]) || base64_encode(hash('sha256', $body, true)) !== $b64) return ['error' => 'checksum'];
+                 $MPU[$u]['parts'][$n] = $body; return md5($body);
+             },
+             'done' => function ($b, $k, $u, $parts) use (&$MPU, &$S3) {
+                 $body = '';
+                 foreach ($parts as $p) { if (md5($MPU[$u]['parts'][$p['n']] ?? '') !== $p['etag']) return 'etag'; $body .= $MPU[$u]['parts'][$p['n']]; }
+                 $S3["$b/$k"] = $body; return null;
+             }]];
+$MPU = [];
 $curUid = 0;
 function call(int $uid, string $action, array $in = [], array $get = []): array {
     global $pdo, $names, $deps, $curUid;
@@ -258,6 +271,33 @@ ok($c === 200 && !array_filter($l['items'], fn($x) => $x['kind'] === 'import'), 
 ok($n("SELECT COUNT(*) FROM aiimg_audit WHERE action='io.import'") >= 8 && $n("SELECT COUNT(*) FROM aiimg_audit WHERE action='io.apply'") === 4 && $n("SELECT COUNT(*) FROM aiimg_audit WHERE action='io.export'") === 4
    && $n("SELECT COUNT(*) FROM aiimg_audit WHERE action='dataset.update' AND detail LIKE '%praga%'") === 1 && $n("SELECT COUNT(*) FROM aiimg_audit WHERE action='denied' AND target IN ('io_import','io_apply','io_export')") >= 4,
    'auditoria: importações, aplicações, exportações, classe acrescentada e recusas');
+
+// ── enviar um arquivo do computador (partes pelo PK) e importá-lo ──
+$zip = random_bytes(13 << 20);   // 13 MB com um PHP que aceita 6 MB por pedido → partes de 6 + 6 + 1 MB
+ok(call(VIEW, 'io_upload_start', ['project_id' => $P1, 'name' => 'lote.zip', 'size' => strlen($zip)])[0] === 403
+   && call(OUT, 'io_upload_start', ['project_id' => $P1, 'name' => 'lote.zip', 'size' => strlen($zip)])[0] === 404, 'enviar: o leitor não pode; quem não é do projecto nem o vê');
+ok(call(RES, 'io_upload_start', ['project_id' => $P1, 'name' => 'lote.exe', 'size' => 10])[0] === 422 && call(RES, 'io_upload_start', ['project_id' => $P1, 'name' => 'x.zip', 'size' => 60 << 30])[0] === 413
+   && call(RES, 'io_upload_start', ['project_id' => $P1, 'name' => 'x.zip', 'size' => '10'])[0] === 422, 'enviar: só arquivos, até 50 GB, tamanho inteiro');
+[$c, $u] = call(RES, 'io_upload_start', ['project_id' => $P1, 'name' => '../../lote 3.zip', 'size' => strlen($zip)]);
+ok($c === 200 && $u['parts'] === 3 && $u['part_size'] === 6 << 20 && preg_match('~^ai-derived/uploads/[0-9a-f-]{36}/lote 3\.zip$~', $u['ref']), 'enviar: 3 partes de 6 MB (limite do PHP), nome sem caminho, em ai-derived/uploads ' . json_encode($c === 200 ? array_diff_key($u, ['ticket' => 1]) : $u));
+$part = fn(int $n) => substr($zip, ($n - 1) * $u['part_size'], $u['part_size']);
+$sendP = fn(int $who, int $n, ?string $body = null, ?string $sha = null) => call($who, 'io_upload_part', ['_raw' => $body ?? $part($n)], ['ticket' => $u['ticket'], 'n' => $n, 'sha' => $sha ?? base64_encode(hash('sha256', $body ?? $part($n), true))]);
+ok($sendP(RES, 1, null, base64_encode(hash('sha256', 'x', true)))[0] === 422 && $sendP(RES, 1, substr($part(1), 1))[0] === 422 && $sendP(RES, 4)[0] === 422,
+   'parte: SHA-256 diferente, tamanho errado ou fora do intervalo → 422');
+ok($sendP(MGR, 1)[0] === 400 && call(RES, 'io_upload_part', ['_raw' => $part(1)], ['ticket' => $u['ticket'] . '0', 'n' => 1, 'sha' => base64_encode(hash('sha256', $part(1), true))])[0] === 400,
+   'parte: o envio é de quem o começou; ticket alterado → 400');
+$ps = [];
+foreach ([3, 1, 2] as $n) { [$c, $r] = $sendP(RES, $n); if ($c === 200) $ps[] = $r; }
+ok(count($ps) === 3, 'as 3 partes enviadas (em qualquer ordem)');
+ok(call(RES, 'io_upload_done', ['ticket' => $u['ticket'], 'parts' => array_slice($ps, 0, 2)])[0] === 422, 'concluir sem todas as partes → 422');
+[$c, $d] = call(RES, 'io_upload_done', ['ticket' => $u['ticket'], 'parts' => $ps]);
+ok($c === 200 && $d['ref'] === $u['ref'] && $d['size'] === strlen($zip) && ($S3[$u['ref']] ?? '') === $zip, 'concluído: o MinIO tem o arquivo inteiro, igual byte a byte');
+$nj = count($jobs);
+[$c, $r] = call(RES, 'io_import', ['project_id' => $P1, 'collection_name' => 'Do computador', 'format' => 'auto', 'source' => ['kind' => 'archive', 'ref' => $u['ref']]]);
+ok($c === 200 && count($jobs) === $nj + 1 && end($jobs)['inputs'][0]['ref'] === $u['ref'] && end($jobs)['params']['source'] === 'archive', 'importar o arquivo enviado (entrada da tarefa = o objecto no MinIO)');
+$deps['upload']['part_max'] = 2 << 20;
+ok(call(RES, 'io_upload_start', ['project_id' => $P1, 'name' => 'y.zip', 'size' => 100])[0] === 409, 'PHP com post_max_size < 5 MB → 409 a dizer o que mudar');
+$deps['upload']['part_max'] = 6 << 20;
 
 exec('rm -rf ' . escapeshellarg($T));
 echo $fails ? "$fails falha(s)\n" : "Tudo ok\n";

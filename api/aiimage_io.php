@@ -13,11 +13,14 @@
 //     indica a correspondência (class_map). Qualquer outro caso → 409 com a lista de conflitos.
 //   • Exportar: uma versão publicada (manifesto) + as anotações actuais (filtradas por estado) → plugin ds_export →
 //     arquivo COCO / YOLO / Pascal VOC / LabelMe / só imagens / formato interno em ai-derived/exports/<tarefa>/out/.
+//   • Enviar do computador (io_upload_*): um ZIP/TAR do browser em partes pelo PK (o browser nunca fala com o MinIO nem
+//     recebe credenciais) → multipart em ai-derived/uploads/<uuid>/<nome>, cada parte com SHA-256 verificado; depois
+//     importa-se como «arquivo do MinIO». O envio só acrescenta (nada é substituído nem apagado).
 // Permissões: importar = run + edit_refs no projecto; aplicar = edit_refs (+ annotate se houver anotações);
 // exportar = view do dataset + run (no projecto de origem ou no projecto com que foi partilhado). Auditoria io.*.
 
 require_once __DIR__ . '/aiimage_ontology.php';   // cobertura das anotações e agregados (exportação)
-const AI_IO_ACTIONS = ['io_list', 'io_get', 'io_problems', 'io_import', 'io_apply', 'io_export'];
+const AI_IO_ACTIONS = ['io_list', 'io_get', 'io_problems', 'io_import', 'io_apply', 'io_export', 'io_upload_start', 'io_upload_part', 'io_upload_done'];
 const AI_IO_GET = ['io_list', 'io_get', 'io_problems'];
 const AI_IO_SOURCES = ['path', 'minio', 's3', 'archive', 'git'];
 const AI_IO_IN_FORMATS = ['auto', 'coco', 'yolo', 'voc', 'labelme', 'images'];
@@ -27,6 +30,8 @@ const AI_IO_COMPLETENESS = ['auto', 'strict', 'annotated', 'all'];   // que imag
 const AI_IO_TASKS = ['any', 'detect', 'segment', 'classify'];
 const AI_IO_PAGE = 2000;             // imagens por pedido de aplicar
 const AI_IO_S3_MAX = 50000;          // objectos de uma ligação S3 por importação
+const AI_IO_UPLOAD_MAX = 50 << 30;   // arquivo enviado do browser (bytes)
+const AI_IO_UPLOAD_EXT = '/\.(zip|tar|tgz|tar\.gz|tar\.bz2|tbz2|tar\.xz|txz)$/i';
 const AI_IO_GIT_URL = '#^https://[A-Za-z0-9.-]+(:\d{1,5})?(/[A-Za-z0-9._~%!$&\'()*+,;=:@-]+)+/?$#D';
 const AI_IO_GIT_REF = '#^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}$#D';
 
@@ -245,6 +250,65 @@ function ai_io_api(PDO $pdo, string $action, string $method, int $uid, bool $isA
         return ['total' => count($ps), 'page' => $page, 'problems' => array_slice($ps, $page * 100, 100), 'truncated' => (int)($rep['problems_truncated'] ?? 0)];
     }
 
+    case 'io_upload_start': {   // {project_id, name, size} → {ticket, part_size, parts, ref}
+        $p = ai_pj_ctx($pdo, (int)($in['project_id'] ?? 0), $uid, $isAdmin);
+        ai_pj_need($pdo, $p, 'edit_refs', $uid, 'io_upload');
+        ai_pj_need($pdo, $p, 'run', $uid, 'io_upload');
+        $up = $deps['upload'] ?? null;
+        if (!$up || empty($store['head'])) ai_pj_fail(409, 'O armazenamento MinIO não está configurado (página Storage)');
+        $name = basename(str_replace('\\', '/', trim((string)($in['name'] ?? ''))));
+        $name = preg_replace('/[\x00-\x1f\x7f]+/', '', $name);
+        if ($name === '' || mb_strlen($name) > 200 || !preg_match(AI_IO_UPLOAD_EXT, $name)) ai_pj_fail(422, 'Só arquivos .zip, .tar, .tar.gz/.tgz, .tar.bz2 ou .tar.xz');
+        $size = $in['size'] ?? null;
+        if (!is_int($size) || $size < 1) ai_pj_fail(422, 'Tamanho inválido');
+        if ($size > AI_IO_UPLOAD_MAX) ai_pj_fail(413, 'Arquivo com mais de ' . (AI_IO_UPLOAD_MAX >> 30) . ' GB: copia-o para data/datasets de um servidor (scp) e importa por caminho');
+        $max = (int)$up['part_max'];   // limitado pelo post_max_size do PHP
+        if ($max < 5 << 20) ai_pj_fail(409, 'O PHP do PK aceita pedidos de só ' . round($max / 1048576, 1) . ' MB: aumenta post_max_size para pelo menos 16M (o S3 exige partes ≥ 5 MB)');
+        $part = min($max, max(8 << 20, (int)ceil($size / 10000)));
+        if ((int)ceil($size / $part) > 10000) ai_pj_fail(413, 'Arquivo grande demais para o post_max_size actual (máx. 10 000 partes)');
+        $uuid = ai_io_uuid();
+        $key = "uploads/$uuid/$name";
+        $u = ($up['start'])('ai-derived', $key, $name);
+        if (is_array($u)) ai_pj_fail(502, 'Não foi possível iniciar o envio para o MinIO: ' . $u['error']);
+        $t = ai_st_ticket($up['key'], ['b' => 'ai-derived', 'k' => $key, 'u' => $u, 'z' => $size, 'p' => $part, 'uid' => $uid, 'pid' => (int)$p['id'], 'n' => $name, 'exp' => time() + 2 * 86400]);
+        ai_pj_audit($pdo, $uid, $p['id'], 'io.upload', "ai-derived/$key", ['name' => $name, 'size' => $size]);
+        return ['ticket' => $t, 'part_size' => $part, 'parts' => (int)ceil($size / $part), 'ref' => "ai-derived/$key"];
+    }
+    case 'io_upload_part': {   // ?ticket&n&sha=<base64 SHA-256 da parte>, corpo = bytes da parte → {n, etag}
+        $up = $deps['upload'] ?? null;
+        $t = $up ? ai_st_ticket_read($up['key'], $get['ticket'] ?? null) : null;
+        if (!$t || $t['uid'] !== $uid) ai_pj_fail(400, 'Envio inválido ou expirado: recomeça');
+        $n = (int)($get['n'] ?? 0);
+        $cnt = (int)ceil($t['z'] / $t['p']);
+        if ($n < 1 || $n > $cnt) ai_pj_fail(422, "Parte $n fora de 1–$cnt");
+        $body = (string)($in['_raw'] ?? '');
+        $want = $n < $cnt ? $t['p'] : $t['z'] - ($cnt - 1) * $t['p'];
+        if (strlen($body) !== $want) ai_pj_fail(422, "Parte $n com " . strlen($body) . " bytes (esperados $want)");
+        $b64 = base64_encode(hash('sha256', $body, true));
+        if (!hash_equals($b64, (string)($get['sha'] ?? ''))) ai_pj_fail(422, "Parte $n corrompida no caminho (SHA-256 diferente): reenvia-a");
+        $e = ($up['part'])($t['b'], $t['k'], $t['u'], $n, $body, $b64);
+        if (is_array($e)) ai_pj_fail(502, "Parte $n: " . $e['error']);
+        return ['n' => $n, 'etag' => $e, 'sha' => $b64];
+    }
+    case 'io_upload_done': {   // {ticket, parts: [{n, etag, sha}]} → {ref, size}
+        $up = $deps['upload'] ?? null;
+        $t = $up ? ai_st_ticket_read($up['key'], $in['ticket'] ?? null) : null;
+        if (!$t || $t['uid'] !== $uid) ai_pj_fail(400, 'Envio inválido ou expirado: recomeça');
+        $cnt = (int)ceil($t['z'] / $t['p']);
+        $parts = [];
+        foreach ((array)($in['parts'] ?? []) as $x) {
+            if (!is_array($x) || !is_int($x['n'] ?? null) || !preg_match('/^"?[0-9a-fA-F\-]{1,80}"?$/', (string)($x['etag'] ?? '')) || !ai_st_b64_ok($x['sha'] ?? null)) ai_pj_fail(422, 'Lista de partes inválida');
+            $parts[$x['n']] = ['n' => $x['n'], 'etag' => $x['etag'], 'sha' => $x['sha']];
+        }
+        ksort($parts);
+        if (array_keys($parts) !== range(1, $cnt)) ai_pj_fail(422, "Faltam partes (esperadas $cnt)");
+        $e = ($up['done'])($t['b'], $t['k'], $t['u'], array_values($parts));
+        $h = ($store['head'])($t['b'], $t['k']);
+        if ($e !== null && !(is_array($h) && $h['size'] === $t['z'])) ai_pj_fail(502, 'Concluir o envio falhou: ' . $e);
+        if (!is_array($h) || $h['size'] !== $t['z']) ai_pj_fail(502, 'O arquivo não ficou completo no MinIO (' . (is_array($h) ? $h['size'] : '?') . " de {$t['z']} bytes)");
+        ai_pj_audit($pdo, $uid, $t['pid'], 'io.upload_done', "{$t['b']}/{$t['k']}", ['size' => $t['z'], 'parts' => $cnt]);
+        return ['ref' => "{$t['b']}/{$t['k']}", 'size' => $t['z'], 'name' => $t['n']];
+    }
     case 'io_import': {
         $p = ai_pj_ctx($pdo, (int)($in['project_id'] ?? 0), $uid, $isAdmin);
         ai_pj_need($pdo, $p, 'edit_refs', $uid, 'io_import');

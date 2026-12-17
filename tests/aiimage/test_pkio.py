@@ -470,6 +470,33 @@ try:
        "formato interno: coverage/<split>.jsonl com o estado de cada classe por imagem")
     r, z = cexport("coco", q, completeness="strict")
     ok(r["images"] == 1, "COCO strict pedido explicitamente")
+
+    # ── várias pastas de dataset na mesma origem (lote/images, lote/annotations, _Manifest.csv), nomes repetidos entre lotes ──
+    dm = os.path.join(T, "multi-yolo")
+    for k, lote in enumerate(["lote1", "lote2"]):
+        for j in range(2):
+            wr(dm, "%s/images/%04d.png" % (lote, j), png(40, 30, seed=10 * k + j + 1))
+            wr(dm, "%s/annotations/%04d.txt" % (lote, j), "%d 0.5 0.5 0.%d 0.2\n" % (k, j + 2))
+        wr(dm, "%s/annotations/classes.txt" % lote, "folha\nfruto\n")
+        wr(dm, "%s/_Manifest.csv" % lote, "file,annotation\nimages/0000.png,annotations/0000.txt\n")
+    res, rep, imgs, anns, up = run_import(dm, os.path.join(T, "w-my"))
+    s_ = rep["summary"]
+    ok(s_["format"] == "yolo" and s_["images"] == 4 and s_["annotations"] == 4 and s_["annotations_rejected"] == 0,
+       "YOLO em lote*/annotations/*.txt (sem pasta labels/) reconhecido e lido: %s" % json.dumps({k: s_[k] for k in ("format", "detected_from", "images", "annotations", "annotations_rejected")}))
+    by = {i["name"]: i for i in imgs}
+    cls = {a["image"]["name"]: a["annotations"][0]["class"]["id"] for a in anns}
+    ok(cls.get("lote1/images/0000.png") == 0 and cls.get("lote2/images/0000.png") == 1 and all(by[n]["annotations"] == 1 for n in by),
+       "cada etiqueta vai para a imagem do seu lote (0000.png existe nos dois)")
+    ok(s_["other_files"] == 2 and "orphan_label" not in codes(rep), "_Manifest.csv contado como outro ficheiro, sem etiquetas órfãs")
+    dc = os.path.join(T, "multi-coco")
+    for k, lote in enumerate(["lote1", "lote2"]):
+        wr(dc, "%s/images/0000.png" % lote, png(40, 30, seed=50 + k))
+        wr(dc, "%s/annotations/instances.json" % lote, json.dumps({"images": [{"id": 1, "file_name": "0000.png", "width": 40, "height": 30}],
+            "categories": [{"id": 1, "name": "folha"}], "annotations": [{"id": 1, "image_id": 1, "category_id": 1, "bbox": [1 + 10 * k, 2, 5, 6]}]}))
+    res, rep, imgs, anns, up = run_import(dc, os.path.join(T, "w-mc"))
+    bx = {a["image"]["name"]: a["annotations"][0]["bbox"]["x"] for a in anns}
+    ok(rep["summary"]["format"] == "coco" and bx == {"lote1/images/0000.png": 1, "lote2/images/0000.png": 11},
+       "COCO por lote: o file_name procura primeiro a imagem do mesmo lote %s" % json.dumps(bx))
 finally:
     shutil.rmtree(T, ignore_errors=True)
 

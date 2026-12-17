@@ -79,6 +79,12 @@ function ai_body(): array {
     return is_array($b) ? $b : [];
 }
 function ai_hash(string $t): string { return hash('sha256', $t); }
+function ai_ini_bytes(string $k): int {   // "8M" → bytes (0 = sem limite)
+    $v = trim((string)ini_get($k));
+    $n = (int)$v;
+    switch (strtolower(substr($v, -1))) { case 'g': $n *= 1024; case 'm': $n *= 1024; case 'k': $n *= 1024; }
+    return $n;
+}
 function ai_rand(int $bytes): string { return rtrim(strtr(base64_encode(random_bytes($bytes)), '+/', '-_'), '='); }
 function ai_str($v, int $n): string { return mb_substr((string)$v, 0, $n); }
 
@@ -3211,7 +3217,30 @@ if (in_array($action, AI_IO_ACTIONS, true)) {
         } while ($token);
         return ['connection' => $c['name'], 'bucket' => $b, 'prefix' => $prefix, 'verify_tls' => (bool)$c['verify_tls'], 'expires_at' => gmdate('Y-m-d\TH:i:s\Z', time() + 86400), 'objects' => $objs];
     };
-    try { $r = ai_io_api($pdo, $action, $method, $uid, $isAdmin, ai_names($pdo), $method === 'POST' ? ai_body() : [], $_GET, $deps); }
+    if ($scfg['enabled']) {   // envio de arquivos do browser: multipart no MinIO feito pelo PK (o browser só fala com o PK)
+        $deps['upload'] = [
+            'key' => ai_st_ticket_key($secret),
+            'part_max' => max(0, min(ai_ini_bytes('post_max_size') ?: PHP_INT_MAX, 64 << 20) - (64 << 10)),
+            'start' => function (string $b, string $k, string $name) use ($cpk) {
+                $r = ai_st_s3($cpk, 'POST', $b, $k, ['uploads' => ''], ['headers' => ['x-amz-meta-name' => rawurlencode(mb_substr($name, 0, 200)), 'x-amz-checksum-algorithm' => 'SHA256'], 'timeout' => 30]);
+                $x = $r['status'] === 200 ? s3_xml($r['body']) : null;
+                $u = $x ? (string)$x->UploadId : '';
+                return $u !== '' ? $u : ['error' => s3_error_msg($r)];
+            },
+            'part' => function (string $b, string $k, string $u, int $n, string $body, string $b64) use ($cpk) {
+                $r = ai_st_s3($cpk, 'PUT', $b, $k, ['partNumber' => (string)$n, 'uploadId' => $u], ['body' => $body, 'headers' => ['x-amz-checksum-sha256' => $b64], 'timeout' => 300]);
+                if ($r['status'] !== 200) return ['error' => s3_error_msg($r)];
+                $et = trim((string)($r['headers']['etag'] ?? ''), '"');
+                return $et !== '' ? $et : ['error' => 'o MinIO não devolveu o ETag'];
+            },
+            'done' => function (string $b, string $k, string $u, array $parts) use ($cpk) {
+                $r = ai_st_s3($cpk, 'POST', $b, $k, ['uploadId' => $u], ['body' => ai_st_complete_xml($parts), 'headers' => ['content-type' => 'application/xml'], 'timeout' => 600]);
+                return $r['status'] === 200 && !preg_match('~<Error>~', $r['body']) ? null : s3_error_msg($r);
+            },
+        ];
+    }
+    $ioIn = $method !== 'POST' ? [] : ($action === 'io_upload_part' ? ['_raw' => file_get_contents('php://input')] : ai_body());
+    try { $r = ai_io_api($pdo, $action, $method, $uid, $isAdmin, ai_names($pdo), $ioIn, $_GET, $deps); }
     catch (AiIoConflict $e) { http_response_code(409); header('Content-Type: application/json; charset=utf-8'); echo json_encode(['error' => $e->getMessage(), 'conflicts' => $e->conflicts], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES); exit; }
     catch (AiAnInvalid $e) { http_response_code(422); header('Content-Type: application/json; charset=utf-8'); echo json_encode(['error' => $e->getMessage(), 'errors' => $e->errors], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES); exit; }
     catch (AiPjError $e) { ai_err($e->getCode(), $e->getMessage()); }

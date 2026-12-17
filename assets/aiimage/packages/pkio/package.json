@@ -1,6 +1,6 @@
 {
   "name": "pkio",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "Importação e exportação de datasets (COCO, YOLO, Pascal VOC, LabelMe, só imagens) a partir de pastas do servidor, MinIO, S3, ZIP/TAR e Git/LFS, com relatório de duplicados, ficheiros inválidos e anotações inconsistentes. Só biblioteca padrão.",
   "requires": {"python": "3.6", "agent": "2.7.0", "min_free_mb": 50},
   "plugins": {

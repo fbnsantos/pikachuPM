@@ -330,6 +330,31 @@ def _load_json(path, root, probs):
 
 
 # ── detecção ──
+# Várias pastas de dataset debaixo da mesma origem (lote1/images, lote1/annotations, lote2/…): a "raiz" de um ficheiro é
+# a pasta acima de images/ ou annotations/; uma anotação procura primeiro a imagem com a mesma raiz.
+IMG_DIRS = {"images", "image", "imgs", "img", "jpegimages", "photos", "fotos", "imagens"}
+ANN_DIRS = {"annotations", "annotation", "labels", "label", "ann", "anns", "annots", "xml", "json", "anotacoes", "anotações"}
+
+
+def ds_root(rel):
+    d = os.path.dirname(rel)
+    return os.path.dirname(d) if os.path.basename(d).lower() in IMG_DIRS | ANN_DIRS else d
+
+
+def _same_root(cands, ref):
+    r = ds_root(ref)
+    return [p for p in cands if ds_root(p) == r]
+
+
+def _yolo_txt(files, images):
+    """.txt numa pasta de anotações com o mesmo nome (sem extensão) de uma imagem da mesma raiz → YOLO provável"""
+    keys = {(ds_root(p), os.path.splitext(os.path.basename(p))[0]) for p in images}
+    for f in files:
+        if f.lower().endswith(".txt") and os.path.basename(os.path.dirname(f)).lower() in ANN_DIRS and (ds_root(f), os.path.splitext(os.path.basename(f))[0]) in keys:
+            return f
+    return None
+
+
 def detect(root, files):
     """Formato provável a partir dos ficheiros (caminhos relativos). Devolve (formato, motivo)."""
     names = set(files)
@@ -366,6 +391,9 @@ def detect(root, files):
     yamls = [f for f in files if os.path.basename(f).lower() in ("data.yaml", "data.yml", "dataset.yaml")]
     if yamls or "classes.txt" in names or any(f.lower().endswith(".txt") and "/labels/" in "/" + f for f in files):
         return "yolo", yamls[0] if yamls else "labels/*.txt"
+    t = _yolo_txt(files, [f for f in files if os.path.splitext(f)[1].lower() in IMG_EXT])
+    if t:
+        return "yolo", t
     return "images", "sem ficheiros de anotação reconhecidos"
 
 
@@ -404,12 +432,13 @@ def read_coco(root, files, images, probs, ann_file=None):
             fn = im["file_name"].replace("\\", "/").lstrip("./")
             path = fn if fn in images else None
             if path is None:
-                for cand in images:
-                    if cand.endswith("/" + fn):
-                        path = cand
-                        break
-            if path is None and len(by_base.get(os.path.basename(fn), [])) == 1:
-                path = by_base[os.path.basename(fn)][0]
+                ends = [cand for cand in images if cand.endswith("/" + fn)]
+                same = _same_root(ends, jf)
+                path = same[0] if same else (ends[0] if len(ends) == 1 else None)
+            if path is None:
+                bs = by_base.get(os.path.basename(fn), [])
+                same = _same_root(bs, jf)
+                path = same[0] if len(same) == 1 else (bs[0] if len(bs) == 1 else None)
             if path is None:
                 probs.append(problem("error", "missing_image", jf, "imagem %s não encontrada" % fn, ref=im["id"]))
                 continue
@@ -637,12 +666,17 @@ def read_yolo(root, files, images, probs):
         s = os.path.splitext(p)[0]
         stem[s] = p
         stem.setdefault(re.sub(r"(^|/)images/", r"\1labels/", s, count=1), p)
+    by_root = {}
+    for p in images:
+        by_root.setdefault((ds_root(p), os.path.splitext(os.path.basename(p))[0]), p)
     out, unnamed = {p: [] for p in images}, set()
     for f in files:
         if not f.lower().endswith(".txt") or os.path.basename(f) in ("classes.txt", "obj.names") or f.lower().endswith(("readme.txt", "license.txt")):
             continue
         s = os.path.splitext(f)[0]
         path = stem.get(s) or stem.get(re.sub(r"(^|/)labels/", r"\1images/", s, count=1))
+        if path is None and os.path.basename(os.path.dirname(f)).lower() in ANN_DIRS:
+            path = by_root.get((ds_root(f), os.path.basename(s)))
         if path is None:
             if "/labels/" in "/" + f or os.path.dirname(f) == "labels":
                 probs.append(problem("warning", "orphan_label", f, "ficheiro de etiquetas sem imagem correspondente"))
@@ -774,7 +808,7 @@ def read_voc(root, files, images, probs):
         fn = (r.findtext("filename") or "").strip()
         c = by.get(fn) or by.get(os.path.splitext(os.path.basename(f))[0]) or []
         if len(c) > 1:
-            same = [p for p in c if os.path.dirname(p).replace("JPEGImages", "") == os.path.dirname(f).replace("Annotations", "")]
+            same = [p for p in c if os.path.dirname(p).replace("JPEGImages", "") == os.path.dirname(f).replace("Annotations", "")] or _same_root(c, f)
             c = same or c[:1]
         if not c:
             probs.append(problem("error", "missing_image", f, "imagem %s não encontrada" % (fn or "?")))

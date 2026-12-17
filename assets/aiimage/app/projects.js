@@ -46,27 +46,34 @@
         O processamento (importar, miniaturas) corre nos servidores emparelhados; o browser só envia e mostra.</div>
       <div class="alert alert-light border small py-2 mb-3"><b>Antes (uma vez, administrador):</b> um servidor emparelhado e online (<a href="#/servers">Servers</a>), o MinIO ligado (<a href="#/storage">Storage</a>)
         e o pacote <b>pkio</b> instalado nesse servidor (<a href="#/updates">Agent Updates → Pacotes</a>; o <b>pkmedia</b> também, para as miniaturas).
-        Para enviar pelo browser, uma ligação no menu <b>S3</b> do PK com um bucket de entrada (ex.: <code>entradas</code>).</div>
+        Para usar uma ligação S3 externa, uma ligação no menu <b>S3</b> do PK com o bucket onde estão as imagens.</div>
       ${step(1, 'Criar o projecto', `<b>Novo projecto</b> (nesta página) e, no separador <b>Colaboradores</b>, quem vai anotar com o papel <b>annotator</b> (ou superior). As permissões são verificadas no servidor.`)}
       ${step(2, 'Criar o dataset e as classes', `<a href="#/datasets">Datasets</a> → <b>Novo dataset</b>: escolhe o projecto, dá-lhe um nome e escreve as classes em
         <b>Ontologia — uma classe por linha</b> (ex.: <code>folha sã</code>, <code>míldio</code>). Atributos por classe (oclusão, etc.) editam-se em <a href="#/ontologies">Ontologies</a>.`)}
       ${step(3, 'Levar as imagens do computador para fora dele — escolhe um caminho', `
-        <div class="mb-2"><b>a) Pelo browser, sem instalar nada</b> (o mais simples): no menu principal do PK abre <b>S3</b>, escolhe a ligação e o bucket de entrada,
-          cria uma pasta (ex.: <code>vindima-2025/</code>) e carrega em <b>Ficheiros</b> para escolher as imagens (há um limite de tamanho por ficheiro, mostrado se for ultrapassado).
-          Pelo PK não se apagam nem substituem ficheiros.</div>
-        <div class="mb-2"><b>b) Copiar a pasta para o servidor</b> (muitas imagens ou ficheiros grandes): para dentro de <code>data/datasets</code> do agente, por exemplo
+        <div class="mb-2"><b>a) Num ZIP, pelo browser</b> (o mais simples, sem instalar nada): comprime a pasta (botão direito → <i>Comprimir para ZIP</i>) e envia-o no passo 4
+          (<b>Origem</b> <i>ZIP/TAR</i> → <b>Do teu computador</b>). O PK envia-o em partes para o MinIO, com verificação de cada parte, até 50 GB; nada é substituído nem apagado.</div>
+        <div class="mb-2"><b>b) Num bucket S3</b>: no menu principal do PK abre <b>S3</b>, escolhe a ligação e o bucket, cria uma pasta (ex.: <code>vindima-2025/</code>) e carrega em <b>Ficheiros</b>
+          (há um limite de tamanho por ficheiro). Se as imagens já estão num S3 (NAS, outro MinIO), basta a ligação. Pelo PK não se apagam nem substituem ficheiros.</div>
+        <div class="mb-2"><b>c) Copiar a pasta para o servidor</b> (dezenas de GB ou mais): para dentro de <code>data/datasets</code> do agente, por exemplo
           ${A.cmdBlock('', 'scp -r C:\\Fotos\\vindima-2025 utilizador@servidor:~/.local/share/pk-aiimage/data/datasets/')}
           (ou <code>rsync -av</code>, ou uma pasta de rede ligada lá pelo administrador do servidor).</div>
-        <div><b>c) Num ZIP</b>: um <code>.zip</code>/<code>.tar</code> copiado para <code>data/datasets</code> ou enviado para o MinIO também serve.</div>`)}
-      ${step(4, 'Importar para o dataset', `No dataset, <b>Importar</b> → <b>Origem</b>: <i>ligação S3</i> (ligação, bucket e o prefixo da pasta, ex.: <code>vindima-2025/</code>) ou <i>pasta do servidor</i>
-        (ex.: <code>vindima-2025</code>) ou <i>ZIP/TAR</i> · <b>Formato</b>: <i>só imagens</i> (ou COCO/YOLO/VOC/LabelMe se já tiverem anotações) · <b>Criar tarefa de importação</b>.
+        <div>Um <code>.zip</code>/<code>.tar</code> copiado para <code>data/datasets</code> ou já no MinIO também serve.</div>`)}
+      ${step(4, 'Importar para o dataset', `No dataset, <b>Importar</b> → <b>Origem</b>: <i>ZIP/TAR</i> (do teu computador, do servidor ou do MinIO), <i>ligação S3</i> ou <i>pasta do servidor</i>
+        (ex.: <code>vindima-2025</code>) · <b>Formato</b>: <i>reconhecer</i> (ou <i>só imagens</i>, COCO/YOLO/VOC/LabelMe) · <b>Criar tarefa de importação</b>.
+        <div class="mt-1">Na <i>ligação S3</i> o bucket e as pastas aparecem como sugestões; com um prefixo terminado em <code>/</code> (ex.: <code>voos/</code>) vês as subpastas e o que cada uma tem.
+          Com várias pastas do mesmo tipo (ex.: <code>lote1/images</code> + <code>lote1/annotations</code> + <code>_Manifest.csv</code>, <code>lote2/…</code>) marca-as: cria-se
+          <b>uma importação por pasta</b>, cada uma com o seu relatório (os nomes iguais em lotes diferentes não se misturam).</div>
         A tarefa corre no servidor; quando terminar abre o <b>Relatório</b> (duplicados, ficheiros inválidos) e carrega em <b>Aplicar</b>.
         As imagens ficam numa colecção de originais e entram na <b>versão de trabalho</b> do dataset. Nada muda antes de Aplicar.`)}
       ${step(5, 'Preparar as imagens (recomendado)', `<a href="#/explorer">Data Explorer</a> com o dataset no contexto (barra do topo) → <b>Preparar imagens</b>: o servidor gera miniaturas e pré-visualizações,
         e lê as dimensões. Sem isto também se anota, mas cada imagem abre mais devagar (o browser carrega o original).`)}
       ${step(6, 'Anotar', `<b>Ou</b> no Data Explorer filtra/selecciona as imagens e carrega em <b>Annotation Studio</b> (cria uma fila só com essas), <b>ou</b> abre directamente
         <a href="#/annotation">Annotation Studio</a> e carrega em <b>Anotar</b> (todas as imagens da versão de trabalho do contexto).
-        <div class="mt-1">No estúdio: <kbd>B</kbd> caixa (arrastar), <kbd>V</kbd> seleccionar/mover/redimensionar, <kbd>1</kbd>–<kbd>9</kbd> classe, roda = zoom, <kbd>H</kbd>/espaço = mão,
+        <div class="mt-1">No estúdio: <kbd>B</kbd> caixa (arrastar), <kbd>O</kbd> caixa orientada, <kbd>P</kbd> polígono (cliques; <kbd>Enter</kbd> fecha; <kbd>Shift</kbd>+<kbd>P</kbd> buraco),
+          <kbd>K</kbd> pontos-chave, <kbd>R</kbd> pincel e <kbd>X</kbd> borracha (máscaras; <kbd>M</kbd> alterna instância/semântica; <kbd>[</kbd> <kbd>]</kbd> tamanho),
+          <kbd>U</kbd> unir e <kbd>Shift</kbd>+<kbd>U</kbd> separar máscaras, <kbd>V</kbd> seleccionar/mover/redimensionar/editar vértices, camadas no painel da direita,
+          <kbd>1</kbd>–<kbd>9</kbd> classe, roda = zoom (imagens grandes carregam por tiles), <kbd>H</kbd>/espaço = mão,
           <kbd>A</kbd>/<kbd>D</kbd> imagem anterior/seguinte, <kbd>Ctrl</kbd>+<kbd>Z</kbd>/<kbd>Y</kbd> desfazer/refazer, <kbd>Del</kbd> retirar,
           <kbd>C</kbd> «completa» (todos os objectos marcados), <kbd>E</kbd> «sem objectos» (imagem vazia verificada), <kbd>?</kbd> todos os atalhos.
           Grava sozinho; se a rede falhar fica uma cópia no browser para recuperar. Se outra pessoa gravou a mesma imagem entretanto, aparece um aviso em vez de se sobrepor.</div>`)}

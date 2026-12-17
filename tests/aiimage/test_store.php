@@ -14,6 +14,18 @@ ok(!ai_st_config(['endpoint' => 'ftp://x', 'access_key' => 'k'], true)['enabled'
 $ca = ai_st_client(ai_st_config(['endpoint' => 'http://pk-side:9000', 'agent_endpoint' => 'http://10.0.0.5:9000', 'access_key' => 'k'], true), 's', true);
 ok($ca['endpoint'] === 'http://10.0.0.5:9000' && ai_st_client(ai_st_config(['endpoint' => 'http://pk-side:9000', 'access_key' => 'k'], true), 's', true)['endpoint'] === 'http://pk-side:9000',
    'URLs para os agentes assinados com o endpoint dos agentes (quando definido)');
+// disposição: um só bucket com pastas
+$f = ai_st_config(['endpoint' => 'http://m:9000', 'access_key' => 'k', 'bucket' => ' Lab ', 'prefix' => '/pk/ai/'], true);
+ok($f['bucket'] === 'lab' && $f['prefix'] === 'pk/ai', 'bucket único: minúsculas, pasta sem "/" nas pontas');
+ok(ai_st_config(['bucket' => 'a_b'])['bucket'] === '' && ai_st_config(['bucket' => '1.2.3.4'])['bucket'] === '' && ai_st_config(['bucket' => 'x', 'prefix' => 'p'])['prefix'] === ''
+   && ai_st_config(['bucket' => 'lab', 'prefix' => 'a/../b'])['prefix'] === '' && ai_st_config(['bucket' => 'lab', 'prefix' => 'a b'])['prefix'] === '', 'nomes de bucket/pasta inválidos → vazios');
+$cf = ai_st_client($f, 's');
+ok(ai_st_phys($cf, 'ai-raw', 'sha256/ba/78/' . hash('sha256', 'abc')) === ['lab', 'pk/ai/ai-raw/sha256/ba/78/' . hash('sha256', 'abc')] && ai_st_phys($cf, 'ai-models', '') === ['lab', 'pk/ai/ai-models/'],
+   'chave lógica → lab/pk/ai/<bucket lógico>/<chave>');
+$c5 = ai_st_client(ai_st_config(['endpoint' => 'http://m:9000', 'access_key' => 'k'], true), 's');
+ok(ai_st_phys($c5, 'ai-raw', 'x') === ['ai-raw', 'x'] && ai_st_where($f, 'ai-raw') === 'lab/pk/ai/ai-raw/' && ai_st_where(ai_st_config([]), 'ai-raw') === 'ai-raw', 'sem bucket único: 5 buckets, como antes');
+$u1 = ai_st_presign($cf, 'GET', 'ai-derived', 'a b.jpg', 60, [], 1700000000);
+ok(str_starts_with($u1, 'http://m:9000/lab/pk/ai/ai-derived/a%20b.jpg?') && $u1 === s3_presign($cf, 'GET', 'lab', 'pk/ai/ai-derived/a b.jpg', 60, [], 1700000000), 'URL assinado aponta para a pasta');
 
 // chaves
 $sha = hash('sha256', 'abc');

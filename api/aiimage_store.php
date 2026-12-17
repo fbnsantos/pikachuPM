@@ -14,6 +14,9 @@
 //     existente com outro conteúdo é recusada (409). O PK nunca apaga nem substitui objectos.
 //   • Duplicados por SHA-256: no ai-raw pela própria chave; nos outros buckets, se o mesmo conteúdo já existir
 //     noutro objecto, o PK faz uma cópia no servidor (CopyObject, ≤ 5 GiB) em vez de o agente o enviar.
+//   • Disposição física: 5 buckets (ai-raw, …) ou, com "bucket" na configuração, um só bucket existente com 5 pastas
+//     (<bucket>/[<pasta>/]ai-raw/…). O resto do PK, o índice, as permissões, os agentes e as refs "ai-raw/…" usam
+//     sempre os nomes lógicos; a tradução para o bucket/chave físicos faz-se só aqui (ai_st_phys).
 
 require_once __DIR__ . '/s3_lib.php';
 
@@ -34,7 +37,8 @@ const AI_ST_MAX_SIZE = 5 << 40;          // 5 TiB (máximo de um objecto S3)
 const AI_ST_COPY_MAX = 5 << 30;          // CopyObject num só pedido
 const AI_ST_URLS_PER_CALL = 200;         // URLs de partes por pedido do agente
 const AI_ST_CFG_DEFAULTS = ['endpoint' => '', 'agent_endpoint' => '', 'region' => 'us-east-1', 'access_key' => '', 'path_style' => 1,
-                            'verify_tls' => 1, 'part_mb' => 64, 'url_ttl' => 3600, 'cache_gb' => 50, 'cond_put' => 1];
+                            'verify_tls' => 1, 'part_mb' => 64, 'url_ttl' => 3600, 'cache_gb' => 50, 'cond_put' => 1,
+                            'bucket' => '', 'prefix' => ''];
 
 // ── configuração ──
 function ai_st_config(?array $raw, bool $hasSecret = false): array {
@@ -50,14 +54,72 @@ function ai_st_config(?array $raw, bool $hasSecret = false): array {
     $c['part_mb'] = max(8, min(512, (int)$c['part_mb']));
     $c['url_ttl'] = max(300, min(43200, (int)$c['url_ttl']));
     $c['cache_gb'] = max(0, min(100000, (int)$c['cache_gb']));
+    $c['bucket'] = ai_st_bucket_name_ok($b = strtolower(trim((string)$c['bucket']))) ? $b : '';
+    $c['prefix'] = ai_st_prefix_ok($p = trim(trim((string)$c['prefix']), '/')) ? $p : '';
+    if ($c['bucket'] === '') $c['prefix'] = '';
     $c['has_secret'] = $hasSecret;
     $c['enabled'] = $c['endpoint'] !== '' && $c['access_key'] !== '' && $hasSecret;
     return $c;
 }
+// Nome de bucket S3 (3–63, minúsculas, dígitos, "." e "-"; não pode parecer um IP)
+function ai_st_bucket_name_ok(string $b): bool {
+    return preg_match('/^[a-z0-9][a-z0-9.\-]{1,61}[a-z0-9]$/', $b) === 1 && !preg_match('/^\d+\.\d+\.\d+\.\d+$/', $b) && !str_contains($b, '..');
+}
+// Pasta base dentro do bucket ('' = raiz): segmentos simples, sem "." / ".." / "_pk"
+function ai_st_prefix_ok(string $p): bool {
+    if ($p === '') return true;
+    if (strlen($p) > 200 || !preg_match('~^[A-Za-z0-9._\-]+(/[A-Za-z0-9._\-]+)*$~', $p)) return false;
+    foreach (explode('/', $p) as $seg) if ($seg === '.' || $seg === '..') return false;
+    return true;
+}
 // Cliente para s3_lib. $forAgents: assina para o endereço que os agentes usam (a assinatura inclui o host).
+// pk_bucket/pk_prefix: disposição em pastas (vazio = um bucket por nome lógico).
 function ai_st_client(array $cfg, string $secret, bool $forAgents = false): array {
+    $b = (string)($cfg['bucket'] ?? '');
     return ['endpoint' => $forAgents && $cfg['agent_endpoint'] !== '' ? $cfg['agent_endpoint'] : $cfg['endpoint'], 'region' => $cfg['region'],
-            'access_key' => $cfg['access_key'], 'secret' => $secret, 'path_style' => $cfg['path_style'], 'verify_tls' => $cfg['verify_tls']];
+            'access_key' => $cfg['access_key'], 'secret' => $secret, 'path_style' => $cfg['path_style'], 'verify_tls' => $cfg['verify_tls'],
+            'pk_bucket' => $b, 'pk_prefix' => $b !== '' && ($cfg['prefix'] ?? '') !== '' ? $cfg['prefix'] . '/' : ''];
+}
+// Bucket/chave lógicos → físicos. Com um só bucket: [<bucket>, '<pasta>/<bucket lógico>/<chave>'].
+function ai_st_phys(array $c, string $b, string $k = ''): array {
+    if (($c['pk_bucket'] ?? '') === '') return [$b, $k];
+    return [$c['pk_bucket'], $c['pk_prefix'] . $b . '/' . $k];
+}
+// Onde ficam os dados, para mostrar ("ai-raw" ou "lab/pk/ai-raw/")
+function ai_st_where(array $cfg, string $b): string {
+    return ($cfg['bucket'] ?? '') === '' ? $b : $cfg['bucket'] . '/' . (($cfg['prefix'] ?? '') !== '' ? $cfg['prefix'] . '/' : '') . $b . '/';
+}
+// Pedidos a objectos (chave não vazia) com nomes lógicos
+function ai_st_s3(array $c, string $method, string $b, string $k, array $q = [], array $opt = []): array {
+    [$pb, $pk] = ai_st_phys($c, $b, $k);
+    if (isset($opt['headers']['x-amz-copy-source'])) {   // "/<bucket lógico>/<chave codificada>"
+        [$sb, $sk] = explode('/', ltrim($opt['headers']['x-amz-copy-source'], '/'), 2);
+        [$psb, $psk] = ai_st_phys($c, $sb, rawurldecode($sk));
+        $opt['headers']['x-amz-copy-source'] = '/' . $psb . '/' . s3_uri_encode($psk, false);
+    }
+    return s3_request($c, $method, $pb, $pk, $q, $opt);
+}
+function ai_st_presign(array $c, string $method, string $b, string $k, int $ttl, array $q = [], ?int $now = null): string {
+    [$pb, $pk] = ai_st_phys($c, $b, $k);
+    return s3_presign($c, $method, $pb, $pk, $ttl, $q, $now);
+}
+function ai_st_presign_h(array $c, string $method, string $b, string $k, int $ttl, array $q, array $h, ?int $now = null): array {
+    [$pb, $pk] = ai_st_phys($c, $b, $k);
+    return s3_presign_h($c, $method, $pb, $pk, $ttl, $q, $h, $now);
+}
+// ListObjectsV2 num bucket lógico → [resposta, s3_parse_list com chaves e pastas lógicas (sem a pasta base) ou null]
+function ai_st_list(array $c, string $b, array $q, int $timeout = 30): array {
+    [$pb, $base] = ai_st_phys($c, $b, '');
+    if ($base !== '') $q['prefix'] = $base . ($q['prefix'] ?? '');
+    $r = s3_request($c, 'GET', $pb, '', $q, ['timeout' => $timeout]);
+    if ($r['status'] !== 200) return [$r, null];
+    $l = s3_parse_list($r['body']);
+    if ($base !== '') {
+        $cut = fn($k) => str_starts_with($k, $base) ? substr($k, strlen($base)) : null;
+        $l['files'] = array_values(array_filter(array_map(function ($f) use ($cut) { $k = $cut($f['key']); return $k === null || $k === '' ? null : ['key' => $k] + $f; }, $l['files'])));
+        $l['folders'] = array_values(array_filter(array_map($cut, $l['folders']), fn($f) => $f !== null && $f !== ''));
+    }
+    return [$r, $l];
 }
 
 // ── chaves e conteúdo ──
@@ -148,7 +210,7 @@ function ai_st_fail(int $code, string $msg): array { return ['error' => $msg, 'c
 
 // Estado de um objecto no MinIO (HEAD) → null se não existe; ['sha256' (dos metadados ou null), 'size'] ou erro
 function ai_st_head(array $cpk, string $bucket, string $key): ?array {
-    $r = s3_request($cpk, 'HEAD', $bucket, $key, [], ['timeout' => 20]);
+    $r = ai_st_s3($cpk, 'HEAD', $bucket, $key, [], ['timeout' => 20]);
     if ($r['status'] === 404) return null;
     if ($r['status'] !== 200) return ai_st_fail(502, s3_error_msg($r));
     $sha = strtolower((string)($r['headers']['x-amz-meta-sha256'] ?? ''));
@@ -216,7 +278,7 @@ function ai_st_op(array $S, string $op, array $in): array {
         if ($src && (int)$src['size'] === $size && $size <= AI_ST_COPY_MAX && !($src['bucket'] === $b && $src['key'] === $key)) {
             $hd = ['x-amz-copy-source' => '/' . $src['bucket'] . '/' . s3_uri_encode($src['key'], false), 'x-amz-metadata-directive' => 'REPLACE']
                 + ai_st_meta_headers($sha, $name, $ctype);
-            $r = s3_request($cpk, 'PUT', $b, $key, [], ['headers' => $hd, 'timeout' => 600]);
+            $r = ai_st_s3($cpk, 'PUT', $b, $key, [], ['headers' => $hd, 'timeout' => 600]);
             if ($r['status'] === 200 && !preg_match('~<Error>~', $r['body'])) {
                 $h = ai_st_head($cpk, $b, $key);
                 if (is_array($h) && !isset($h['error']) && $h['size'] === $size) {
@@ -230,12 +292,12 @@ function ai_st_op(array $S, string $op, array $in): array {
         $meta = ai_st_meta_headers($sha, $name, $ctype);
         $cond = $cfg['cond_put'] ? ['if-none-match' => '*'] : [];
         if ($size <= $part) {
-            [$url, $hdr] = s3_presign_h($cag, 'PUT', $b, $key, $ttl, [], $meta + $cond + ['x-amz-checksum-sha256' => ai_st_b64($sha)], $now);
+            [$url, $hdr] = ai_st_presign_h($cag, 'PUT', $b, $key, $ttl, [], $meta + $cond + ['x-amz-checksum-sha256' => ai_st_b64($sha)], $now);
             $t = ai_st_ticket($tk, ['m' => 's', 'b' => $b, 'k' => $key, 's' => $sha, 'z' => $size, 'n' => $name, 'c' => $ctype, 'exp' => $now + 86400]);
             return ['status' => 'upload', 'mode' => 'single', 'bucket' => $b, 'key' => $key, 'url' => $url, 'headers' => $hdr, 'ticket' => $t];
         }
         if ($part !== ($in['part_size'] ?? null)) return ['status' => 'part_size', 'part_size' => $part];   // o agente recalcula os SHA-256 das partes
-        $r = s3_request($cpk, 'POST', $b, $key, ['uploads' => ''], ['headers' => $meta + ['x-amz-checksum-algorithm' => 'SHA256'], 'timeout' => 30]);
+        $r = ai_st_s3($cpk, 'POST', $b, $key, ['uploads' => ''], ['headers' => $meta + ['x-amz-checksum-algorithm' => 'SHA256'], 'timeout' => 30]);
         $x = $r['status'] === 200 ? s3_xml($r['body']) : null;
         $uid = $x ? (string)$x->UploadId : '';
         if ($uid === '') return ai_st_fail(502, 'iniciar o envio multipart falhou: ' . s3_error_msg($r));
@@ -259,7 +321,7 @@ function ai_st_op(array $S, string $op, array $in): array {
         foreach (array_slice((array)($in['part_sha'] ?? []), 0, AI_ST_URLS_PER_CALL, true) as $i => $b64) {
             $i = (int)$i;
             if ($i < 1 || $i > $n || !ai_st_b64_ok($b64)) return ai_st_fail(400, "parte $i inválida");
-            [$url, $hdr] = s3_presign_h($cag, 'PUT', $t['b'], $t['k'], $ttl, ['partNumber' => (string)$i, 'uploadId' => $t['u']], ['x-amz-checksum-sha256' => $b64], $now);
+            [$url, $hdr] = ai_st_presign_h($cag, 'PUT', $t['b'], $t['k'], $ttl, ['partNumber' => (string)$i, 'uploadId' => $t['u']], ['x-amz-checksum-sha256' => $b64], $now);
             $urls[(string)$i] = ['url' => $url, 'headers' => $hdr];
         }
         return ['urls' => $urls];
@@ -278,7 +340,7 @@ function ai_st_op(array $S, string $op, array $in): array {
             }
             ksort($parts);
             if (array_keys($parts) !== range(1, $n)) return ai_st_fail(400, "faltam partes (esperadas $n)");
-            $r = s3_request($cpk, 'POST', $t['b'], $t['k'], ['uploadId' => $t['u']], ['body' => ai_st_complete_xml(array_values($parts)), 'headers' => ['content-type' => 'application/xml'], 'timeout' => 600]);
+            $r = ai_st_s3($cpk, 'POST', $t['b'], $t['k'], ['uploadId' => $t['u']], ['body' => ai_st_complete_xml(array_values($parts)), 'headers' => ['content-type' => 'application/xml'], 'timeout' => 600]);
             if ($r['status'] !== 200 || preg_match('~<Error>~', $r['body'])) {
                 $h = ai_st_head($cpk, $t['b'], $t['k']);   // pedido repetido (a resposta anterior perdeu-se)?
                 if (!is_array($h) || isset($h['error']) || $h['sha256'] !== $t['s']) return ai_st_fail(502, 'concluir o envio falhou: ' . s3_error_msg($r));
@@ -309,7 +371,7 @@ function ai_st_op(array $S, string $op, array $in): array {
             if ($h['sha256']) $index($b, $key, $h['sha256'], $h['size'], $h['name'], '');
         }
         $out = ['bucket' => $b, 'key' => $key, 'size' => (int)$o['size'], 'sha256' => $o['sha256'] ?? null];
-        if ($op === 'get') $out['url'] = s3_presign($cag, 'GET', $b, $key, $ttl, [], $now);
+        if ($op === 'get') $out['url'] = ai_st_presign($cag, 'GET', $b, $key, $ttl, [], $now);
         return $out;
     }
 
@@ -319,9 +381,8 @@ function ai_st_op(array $S, string $op, array $in): array {
         if (!ai_st_bucket_ok($b) || strlen($pre) > 900 || preg_match('/[\x00-\x1f]/', $pre)) return ai_st_fail(400, 'bucket/prefixo inválidos');
         if ($e = $need($b, 'read')) return $e;
         $q = ['list-type' => '2', 'max-keys' => '1000'] + ($pre !== '' ? ['prefix' => $pre] : []) + (!empty($in['token']) ? ['continuation-token' => (string)$in['token']] : []);
-        $r = s3_request($cpk, 'GET', $b, '', $q, ['timeout' => 30]);
-        if ($r['status'] !== 200) return ai_st_fail(502, s3_error_msg($r));
-        $l = s3_parse_list($r['body']);
+        [$r, $l] = ai_st_list($cpk, $b, $q);
+        if (!$l) return ai_st_fail(502, s3_error_msg($r));
         return ['objects' => array_values(array_filter(array_map(fn($f) => ['key' => $f['key'], 'size' => $f['size']], $l['files']), fn($f) => !str_starts_with($f['key'], '_pk/'))),
                 'next' => $l['truncated'] ? $l['next'] : null];
     }
@@ -332,28 +393,41 @@ function ai_st_op(array $S, string $op, array $in): array {
 // Teste de conectividade: credenciais (ListBuckets), cada bucket (HEAD), escrita condicional, versões do ai-raw, API de administração
 function ai_st_test(array $cfg, string $secret): array {
     $c = ai_st_client($cfg, $secret);
+    $one = $c['pk_bucket'] !== '';
     $t0 = microtime(true);
-    $out = ['ok' => false, 'steps' => []];
+    $out = ['ok' => false, 'steps' => [], 'layout' => $one ? 'folders' : 'buckets'];
     $step = function ($id, $ok, $msg) use (&$out) { $out['steps'][] = ['id' => $id, 'ok' => $ok, 'msg' => $msg]; return $ok; };
-    $r = s3_request($c, 'GET', '', '', [], ['timeout' => 15]);
-    $ms = (int)round((microtime(true) - $t0) * 1000);
-    if (!$step('auth', $r['status'] === 200, $r['status'] === 200 ? "ligação e credenciais ok ($ms ms)" : s3_error_msg($r))) return $out;
-    $names = array_column(s3_parse_buckets($r['body']), 'name');
-    $missing = array_values(array_diff(array_keys(AI_ST_BUCKETS), $names));
-    $step('buckets', !$missing, $missing ? 'em falta: ' . implode(', ', $missing) . ' (botão "Criar buckets em falta")' : 'os 5 buckets existem');
+    if ($one) {   // um só bucket: basta poder listar a pasta base (ListBuckets e HEAD do bucket podem estar vedados)
+        [$r] = ai_st_list($c, 'ai-raw', ['list-type' => '2', 'max-keys' => '1'], 15);
+        $ms = (int)round((microtime(true) - $t0) * 1000);
+        $where = $c['pk_bucket'] . '/' . $c['pk_prefix'];
+        if (!$step('auth', $r['status'] === 200, $r['status'] === 200 ? "ligação e credenciais ok ($ms ms)"
+            : s3_error_msg($r) . ($r['status'] === 404 ? " — o bucket {$c['pk_bucket']} não existe" : ($r['status'] === 403 ? " — a access key não pode listar $where" : '')))) return $out;
+        $step('buckets', true, "um só bucket: pastas " . implode(', ', array_map(fn($b) => $where . $b . '/', array_keys(AI_ST_BUCKETS))) . ' (criam-se com o primeiro ficheiro)');
+        $missing = [];
+    } else {
+        $r = s3_request($c, 'GET', '', '', [], ['timeout' => 15]);
+        $ms = (int)round((microtime(true) - $t0) * 1000);
+        if (!$step('auth', $r['status'] === 200, $r['status'] === 200 ? "ligação e credenciais ok ($ms ms)" : s3_error_msg($r))) return $out;
+        $names = array_column(s3_parse_buckets($r['body']), 'name');
+        $missing = array_values(array_diff(array_keys(AI_ST_BUCKETS), $names));
+        $step('buckets', !$missing, $missing ? 'em falta: ' . implode(', ', $missing) . ' (botão "Criar buckets em falta" — ou, se só podes usar um bucket existente, indica-o em "Bucket único")' : 'os 5 buckets existem');
+    }
     if (!in_array('ai-experiments', $missing, true)) {
         $hd = ['if-none-match' => '*', 'x-amz-checksum-sha256' => ai_st_b64(hash('sha256', 'pk'))];
-        $w1 = s3_request($c, 'PUT', 'ai-experiments', '_pk/probe', [], ['body' => 'pk', 'headers' => $hd]);
-        $w2 = $w1['status'] === 200 || $w1['status'] === 412 ? s3_request($c, 'PUT', 'ai-experiments', '_pk/probe', [], ['body' => 'pk', 'headers' => $hd]) : $w1;
+        $w1 = ai_st_s3($c, 'PUT', 'ai-experiments', '_pk/probe', [], ['body' => 'pk', 'headers' => $hd]);
+        $w2 = $w1['status'] === 200 || $w1['status'] === 412 ? ai_st_s3($c, 'PUT', 'ai-experiments', '_pk/probe', [], ['body' => 'pk', 'headers' => $hd]) : $w1;
         if ($w1['status'] !== 200 && $w1['status'] !== 412) $step('write', false, 'escrita: ' . s3_error_msg($w1));
         else $step('write', true, $w2['status'] === 412 ? 'escrita ok; "If-None-Match" respeitado (o MinIO não substitui objectos)'
                                                          : 'escrita ok; ATENÇÃO: este MinIO ignora "If-None-Match" — a protecção contra substituição fica só no PK (versões no ai-raw)');
         $out['cond_put'] = $w2['status'] === 412;
     }
     if (!in_array('ai-raw', $missing, true)) {
-        $v = s3_request($c, 'GET', 'ai-raw', '', ['versioning' => ''], ['timeout' => 15]);
+        $vb = $one ? $c['pk_bucket'] : 'ai-raw';
+        $v = s3_request($c, 'GET', $vb, '', ['versioning' => ''], ['timeout' => 15]);
         $on = $v['status'] === 200 && str_contains($v['body'], '<Status>Enabled</Status>');
-        $step('versioning', $on, $on ? 'ai-raw com versões activas (nada se perde mesmo com acesso directo ao MinIO)' : 'ai-raw sem versões activas (o botão "Criar buckets em falta" activa-as)');
+        $step('versioning', $on, $on ? "$vb com versões activas (nada se perde mesmo com acesso directo ao MinIO)"
+            : "$vb sem versões activas" . ($v['status'] === 403 ? ' (a access key não pode consultar as versões — pede-o ao administrador do MinIO)' : ' (o botão "Criar buckets em falta" tenta activá-las)'));
     }
     $a = ai_st_admin($cfg, $secret, 'info');
     $step('admin', isset($a['json']), isset($a['json']) ? 'API de administração do MinIO acessível (capacidade dos discos)' : 'sem API de administração (' . ($a['error'] ?? '?') . ') — capacidade calculada pelas listagens');
@@ -365,9 +439,10 @@ function ai_st_test(array $cfg, string $secret): array {
 function ai_st_create_buckets(array $cfg, string $secret): array {
     $c = ai_st_client($cfg, $secret);
     $out = [];
-    $lc = '<LifecycleConfiguration><Rule><ID>pk-abort-incomplete-multipart</ID><Status>Enabled</Status><Filter><Prefix></Prefix></Filter>'
+    $lcx = fn(string $pre) => '<LifecycleConfiguration><Rule><ID>pk-abort-incomplete-multipart</ID><Status>Enabled</Status><Filter><Prefix>' . htmlspecialchars($pre, ENT_XML1) . '</Prefix></Filter>'
         . '<AbortIncompleteMultipartUpload><DaysAfterInitiation>7</DaysAfterInitiation></AbortIncompleteMultipartUpload></Rule></LifecycleConfiguration>';
-    foreach (array_keys(AI_ST_BUCKETS) as $b) {
+    $one = $c['pk_bucket'] !== '';
+    foreach ($one ? [$c['pk_bucket']] : array_keys(AI_ST_BUCKETS) as $b) {
         $h = s3_request($c, 'HEAD', $b, '', [], ['timeout' => 15]);
         $msg = [];
         if ($h['status'] === 404) {
@@ -375,16 +450,23 @@ function ai_st_create_buckets(array $cfg, string $secret): array {
             $r = s3_request($c, 'PUT', $b, '', [], ['body' => $body, 'timeout' => 30]);
             if ($r['status'] !== 200) { $out[$b] = ['ok' => false, 'msg' => 'criar: ' . s3_error_msg($r)]; continue; }
             $msg[] = 'criado';
-        } elseif ($h['status'] !== 200) { $out[$b] = ['ok' => false, 'msg' => s3_error_msg($h)]; continue; }
+        } elseif ($h['status'] === 403 && $one) $msg[] = 'existe (sem permissão para o consultar — normal numa access key limitada a pastas)';
+        elseif ($h['status'] !== 200) { $out[$b] = ['ok' => false, 'msg' => s3_error_msg($h)]; continue; }
         else $msg[] = 'já existia';
-        if ($b === 'ai-raw') {
+        if ($b === 'ai-raw' || $one) {   // num bucket partilhado, as versões valem para o bucket inteiro (não apaga nada)
             $r = s3_request($c, 'PUT', $b, '', ['versioning' => ''], ['body' => '<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>', 'timeout' => 15]);
             $msg[] = $r['status'] === 200 ? 'versões activas' : 'versões: ' . s3_error_msg($r);
         }
+        if ($one) {   // não substitui regras de ciclo de vida que o bucket já tenha
+            $g = s3_request($c, 'GET', $b, '', ['lifecycle' => ''], ['timeout' => 15]);
+            if ($g['status'] === 200) { $msg[] = 'o bucket já tem regras de ciclo de vida (não alteradas)'; $out[$b] = ['ok' => true, 'msg' => implode('; ', $msg)]; continue; }
+        }
+        $lc = $lcx($one ? $c['pk_prefix'] : '');
         $r = s3_request($c, 'PUT', $b, '', ['lifecycle' => ''], ['body' => $lc, 'headers' => ['content-md5' => base64_encode(md5($lc, true))], 'timeout' => 15]);
         $msg[] = $r['status'] === 200 ? 'envios abandonados limpos ao fim de 7 dias' : 'ciclo de vida: ' . s3_error_msg($r);
         $out[$b] = ['ok' => true, 'msg' => implode('; ', $msg)];
     }
+    if ($one) $out[$c['pk_bucket']]['msg'] .= '; as pastas ' . implode(', ', array_keys(AI_ST_BUCKETS)) . ' criam-se com o primeiro ficheiro';
     return $out;
 }
 // API de administração do MinIO (madmin, JSON simples): info (discos) e datausageinfo (uso por bucket)
@@ -413,9 +495,10 @@ function ai_st_usage(array $cfg, string $secret, float $deadline): array {
     $bu = isset($u['json']) ? (array)($u['json']['bucketsUsageInfo'] ?? $u['json']['bucketsUsage'] ?? []) : null;
     $c = ai_st_client($cfg, $secret);
     foreach (array_keys(AI_ST_BUCKETS) as $b) {
-        if ($bu !== null && isset($bu[$b])) { $out['buckets'][$b] = ['bytes' => (int)($bu[$b]['size'] ?? 0), 'objects' => (int)($bu[$b]['objectsCount'] ?? 0), 'source' => 'admin']; continue; }
+        if ($c['pk_bucket'] === '' && $bu !== null && isset($bu[$b])) { $out['buckets'][$b] = ['bytes' => (int)($bu[$b]['size'] ?? 0), 'objects' => (int)($bu[$b]['objectsCount'] ?? 0), 'source' => 'admin']; continue; }
         $out['source'] = 'list';
-        $x = s3_bucket_usage($c, $b, '', $deadline);
+        [$pb, $pp] = ai_st_phys($c, $b, '');
+        $x = s3_bucket_usage($c, $pb, $pp, $deadline);
         $out['buckets'][$b] = ['bytes' => $x['bytes'], 'objects' => $x['objects'], 'source' => 'list', 'partial' => $x['partial'], 'error' => $x['error']];
         if ($x['partial']) $out['partial'] = true;
     }

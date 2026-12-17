@@ -44,7 +44,7 @@ def free_port():
 
 
 AK, SK, REGION = "pkagent", "minio-secret-XYZ-123", "us-east-1"
-M = {"buckets": {}, "uploads": {}, "log": [], "fail_part": set(), "drop_get": set(), "tamper": set(), "lifecycle": {}, "versioning": {}}
+M = {"buckets": {}, "uploads": {}, "log": [], "fail_part": set(), "drop_get": set(), "tamper": set(), "lifecycle": {}, "versioning": {}, "only": None}
 LOCK = threading.Lock()
 
 
@@ -128,6 +128,8 @@ class S3(http.server.BaseHTTPRequestHandler):
             return self.err(405, "MethodNotAllowed")
         parts = path.lstrip("/").split("/", 1)
         b, key = parts[0], (parts[1] if len(parts) > 1 else "")
+        if M["only"] and b != M["only"]:   # access key limitada a um bucket (como uma política MinIO só para esse bucket)
+            return self.err(403, "AccessDenied")
         if path.startswith("/minio/admin/v3/"):
             what = path.rsplit("/", 1)[-1]
             if what == "info":
@@ -246,6 +248,8 @@ class S3(http.server.BaseHTTPRequestHandler):
             return self.reply(200)
         if not exists:
             return self.err(404, "NoSuchBucket")
+        if "lifecycle" in qd:
+            return self.reply(200, M["lifecycle"][b]) if b in M["lifecycle"] else self.err(404, "NoSuchLifecycleConfiguration")
         if "versioning" in qd:
             return self.reply(200, "<VersioningConfiguration>%s</VersioningConfiguration>" % ("<Status>Enabled</Status>" if M["versioning"].get(b) else ""))
         if qd.get("list-type") == "2":
@@ -298,6 +302,7 @@ def main():
             except OSError:
                 time.sleep(0.1)
         run(T, s3p, pkp, st_dir)
+        run_folders(T, s3p)
     finally:
         php.terminate()
         srv.shutdown()
@@ -625,6 +630,88 @@ def full_job(T, so):
     ok(j.get("status") == "failed" and j.get("stop_reason") == "stage" and "sem permissão de escrita" in (j.get("stage_error") or "")
        and "x/uuid-ro/summary.json" not in M["buckets"]["ai-derived"],
        "resultado sem permissão → tarefa falhada com o motivo da transferência (%s: %s)" % (j.get("stop_reason"), (j.get("stage_error") or "")[:80]))
+
+
+def run_folders(T, s3p):
+    """Um só bucket existente (a access key não pode criar nem ver outros): os 5 buckets lógicos são pastas lab/pk/<nome>/."""
+    print("\n-- um só bucket com pastas (lab/pk/ai-raw/…) --")
+    import pkagent_objstore as so  # noqa: E402  (já carregado por run())
+    M["buckets"]["lab"] = {"doc/x.txt": {"data": b"do utilizador", "meta": {}, "etag": hashlib.md5(b"do utilizador").hexdigest()}}
+    M["only"] = "lab"
+    st_dir = os.path.join(T, "pk2")
+    os.makedirs(st_dir)
+    levels = {"": {"ai-raw": "write", "ai-datasets": "write", "ai-derived": "write", "ai-models": "write", "ai-experiments": "write"}}
+    with open(os.path.join(st_dir, "pk.json"), "w") as f:
+        json.dump({"cfg": {"endpoint": "http://127.0.0.1:%d" % s3p, "access_key": AK, "region": REGION, "part_mb": 8, "url_ttl": 600,
+                           "cache_gb": 1, "path_style": 1, "bucket": "lab", "prefix": "/pk/"}, "secret": SK, "levels": levels}, f)
+    pkp = free_port()
+    php = subprocess.Popen(["php", "-S", "127.0.0.1:%d" % pkp, os.path.join(ROOT, "tests", "aiimage", "store_router.php")],
+                           env=dict(os.environ, ST_DIR=st_dir), stdout=subprocess.DEVNULL, stderr=open(os.path.join(T, "php2.log"), "w"))
+    try:
+        for _ in range(50):
+            try:
+                socket.create_connection(("127.0.0.1", pkp), 0.2).close()
+                break
+            except OSError:
+                time.sleep(0.1)
+        pk = "http://127.0.0.1:%d/api" % pkp
+
+        def admin(action):
+            with urllib.request.urlopen(urllib.request.Request(pk + "?action=" + action, data=b"{}", method="POST"), timeout=60) as r:
+                return json.loads(r.read())
+        n_buckets = len(M["buckets"])
+        t = admin("admin_test")
+        st = {x["id"]: x for x in t["steps"]}
+        ok(t["ok"] and t["layout"] == "folders" and st["auth"]["ok"] and "lab/pk/ai-raw/" in st["buckets"]["msg"] and st["write"]["ok"] and t.get("cond_put") is True,
+           "teste: sem ListBuckets nem outros buckets (403), a ligação passa pela pasta lab/pk/ (%s)" % "; ".join(x["msg"] for x in t["steps"] if not x["ok"]))
+        ok("pk/ai-experiments/_pk/probe" in M["buckets"]["lab"], "a sonda de escrita fica em lab/pk/ai-experiments/_pk/")
+        bk = admin("admin_buckets")
+        ok(list(bk) == ["lab"] and bk["lab"]["ok"] and len(M["buckets"]) == n_buckets and M["versioning"].get("lab")
+           and "<Prefix>pk/</Prefix>" in M["lifecycle"].get("lab", ""), "preparar: não cria buckets; versões no lab; ciclo de vida só na pasta pk/ (%s)" % bk)
+        M["lifecycle"]["lab"] = "<LifecycleConfiguration><Rule><ID>do-utilizador</ID></Rule></LifecycleConfiguration>"
+        bk = admin("admin_buckets")
+        ok("não alteradas" in bk["lab"]["msg"] and "do-utilizador" in M["lifecycle"]["lab"], "regras de ciclo de vida já existentes no bucket não são substituídas")
+
+        cl = so.Client(cfg={"api_url": pk, "token": "pka_test"})
+        src = os.path.join(T, "fotos2")
+        os.makedirs(src)
+        for n, data in (("p.jpg", b"P" * 3000), ("q.jpg", b"Q" * 4000)):
+            with open(os.path.join(src, n), "wb") as f:
+                f.write(data)
+        r = so.ingest(cl, [src], "pastas", "1")
+        sp = hashlib.sha256(b"P" * 3000).hexdigest()
+        lab = M["buckets"]["lab"]
+        ok(r["stats"]["stored"] == 2 and "pk/ai-raw/sha256/%s/%s/%s" % (sp[:2], sp[2:4], sp) in lab and "pk/ai-datasets/pastas/1/manifest.jsonl" in lab,
+           "ingest: originais em lab/pk/ai-raw/sha256/… e manifesto em lab/pk/ai-datasets/…")
+        ok(lab["doc/x.txt"]["data"] == b"do utilizador", "os ficheiros do utilizador no mesmo bucket ficam intactos")
+        lst = so.list_objects(cl, "ai-raw", "sha256/")
+        ok(sorted(o["key"] for o in lst) == sorted("sha256/%s/%s/%s" % (h[:2], h[2:4], h) for h in (sp, hashlib.sha256(b"Q" * 4000).hexdigest())),
+           "listagem devolve chaves lógicas (sem lab/pk/ai-raw/)")
+        d = so.upload(cl, os.path.join(src, "p.jpg"), "ai-derived", "c/p.jpg")
+        ok(d["status"] == "copied" and lab.get("pk/ai-derived/c/p.jpg", {}).get("data") == b"P" * 3000, "cópia no servidor entre pastas (CopyObject com origem traduzida)")
+        big = os.path.join(T, "w3.bin")
+        with open(big, "wb") as f:
+            f.write(os.urandom(18 << 20))
+        d = so.upload(cl, big, "ai-models", "m/w3.bin")
+        with open(big, "rb") as f:
+            ok(d["status"] == "stored" and lab.get("pk/ai-models/m/w3.bin", {}).get("data") == f.read(), "multipart (3 partes) na pasta lab/pk/ai-models/")
+        out = os.path.join(T, "dl3.bin")
+        d = so.download(cl, out, "ai-models", "m/w3.bin", cache=False)
+        with open(out, "rb") as f, open(big, "rb") as g:
+            ok(f.read() == g.read() and d["key"] == "m/w3.bin", "leitura por URL assinado na pasta, verificada pelo SHA-256")
+        g = cl.call("stat", sha256=sp)
+        ok(g["bucket"] == "ai-raw" and g["size"] == 3000, "stat pelo SHA-256 no ai-raw")
+        try:
+            so.upload(cl, os.path.join(src, "q.jpg"), "ai-derived", "c/p.jpg")
+            ok(False, "substituição devia ser recusada")
+        except so.StoreError as e:
+            ok("não se substituem" in str(e) and lab["pk/ai-derived/c/p.jpg"]["data"] == b"P" * 3000, "também nas pastas: chave existente com outro conteúdo → recusado")
+        u = admin("admin_usage")
+        ok(u["buckets"]["ai-raw"]["objects"] == 2 and u["buckets"]["ai-raw"]["bytes"] == 7000 and u["buckets"]["ai-models"]["bytes"] == 18 << 20 and u["disks"] is None,
+           "uso por pasta pela listagem (sem API de administração)")
+    finally:
+        php.terminate()
+        M["only"] = None
 
 
 if __name__ == "__main__":

@@ -2906,7 +2906,7 @@ if (in_array($action, AI_DS_ACTIONS, true)) {
                 if ($h !== null) return $h['sha256'] === $sha ? null : 'exists';
                 $hd = ai_st_meta_headers($sha, basename($k), 'application/x-ndjson') + ['x-amz-checksum-sha256' => ai_st_b64($sha)]
                     + ($scfg['cond_put'] ? ['if-none-match' => '*'] : []);
-                $r = s3_request($cpk, 'PUT', $b, $k, [], ['body' => $body, 'headers' => $hd, 'timeout' => 120]);
+                $r = ai_st_s3($cpk, 'PUT', $b, $k, [], ['body' => $body, 'headers' => $hd, 'timeout' => 120]);
                 if ($r['status'] === 412) return 'exists';
                 if ($r['status'] !== 200) return s3_error_msg($r);
                 (new AiStPdoRepo($pdo))->add(['bucket' => $b, 'key' => $k, 'sha256' => $sha, 'size' => strlen($body), 'name' => basename($k), 'ctype' => 'application/x-ndjson', 'user_id' => $uid]);
@@ -3225,8 +3225,16 @@ switch ($action) {
         $raw = (array)($in['config'] ?? []);
         foreach (['endpoint', 'agent_endpoint'] as $k) if (trim((string)($raw[$k] ?? '')) !== '' && $c[$k] === '') ai_err(422, "$k inválido (http(s)://servidor:porta)");
         if (trim((string)($raw['access_key'] ?? '')) !== '' && $c['access_key'] === '') ai_err(422, 'access key inválida');
+        if (trim((string)($raw['bucket'] ?? '')) !== '' && $c['bucket'] === '') ai_err(422, 'nome de bucket inválido (3–63 caracteres: minúsculas, dígitos, "." e "-")');
+        if (trim((string)($raw['prefix'] ?? ''), " /") !== '' && $c['bucket'] !== '' && $c['prefix'] === '') ai_err(422, 'pasta inválida (ex.: pk ou lab/pk — letras, dígitos, ".", "_" e "-")');
+        [$old] = ai_st_load($pdo);
+        $moved = $old['bucket'] !== $c['bucket'] || $old['prefix'] !== $c['prefix'];
+        if ($moved && empty($in['confirm_layout'])
+            && (int)$pdo->query("SELECT COUNT(*) FROM aiimg_store_objects")->fetchColumn() > 0)
+            ai_err(409, 'Já há objectos no índice: mudar o bucket/pasta faz o PK procurá-los noutro sítio (não os move). Confirma para continuar.');
         unset($c['has_secret'], $c['enabled']);
         ai_set_setting($pdo, 'store_config', json_encode($c, JSON_UNESCAPED_SLASHES));
+        if ($moved) ai_set_setting($pdo, 'store_usage', null);   // o uso calculado era do sítio anterior
         $sec = (string)($in['secret'] ?? '');
         if ($sec !== '') {
             if (strlen($sec) > 256 || preg_match('/[\x00-\x1f]/', $sec)) ai_err(422, 'secret key inválida');
@@ -3298,9 +3306,8 @@ switch ($action) {
         if (!ai_st_bucket_ok($b) || strlen($pre) > 900 || preg_match('/[\x00-\x1f]/', $pre)) ai_err(400, 'bucket/prefixo inválidos');
         if (!ai_st_can(ai_st_level(ai_st_rules($pdo), $uid, $isAdmin, $b), 'read')) ai_err(403, "Sem permissão de leitura em $b");
         $q = ['list-type' => '2', 'delimiter' => '/', 'max-keys' => '500'] + ($pre !== '' ? ['prefix' => $pre] : []) + (!empty($_GET['token']) ? ['continuation-token' => (string)$_GET['token']] : []);
-        $r = s3_request(ai_st_client($scfg, $secret), 'GET', $b, '', $q, ['timeout' => 30]);
-        if ($r['status'] !== 200) ai_err(502, s3_error_msg($r));
-        $l = s3_parse_list($r['body']);
+        [$r, $l] = ai_st_list(ai_st_client($scfg, $secret), $b, $q);
+        if (!$l) ai_err(502, s3_error_msg($r));
         $l['files'] = array_values(array_filter($l['files'], fn($f) => !str_starts_with($f['key'], '_pk/')));
         $l['folders'] = array_values(array_filter($l['folders'], fn($f) => $f !== '_pk/'));
         if ($l['files']) {
@@ -3341,7 +3348,7 @@ switch ($action) {
         header('Content-Length: ' . $h['size']);
         header("Content-Disposition: attachment; filename*=UTF-8''" . rawurlencode($fname));
         header("Content-Security-Policy: sandbox");
-        $r = s3_request($c, 'GET', $b, $k, [], ['timeout' => 600, 'sink' => function ($chunk) { echo $chunk; flush(); return true; }]);
+        $r = ai_st_s3($c, 'GET', $b, $k, [], ['timeout' => 600, 'sink' => function ($chunk) { echo $chunk; flush(); return true; }]);
         exit;
     }
     case 'monitor': {   // alertas (abertos + resolvidos nas últimas 48 h) e configuração

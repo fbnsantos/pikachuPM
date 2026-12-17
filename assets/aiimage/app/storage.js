@@ -68,7 +68,9 @@
         ${f('endpoint', 'Endpoint (usado pelo PK)', 'ex.: https://minio.lab:9000')}
         ${f('agent_endpoint', 'Endpoint para os agentes (opcional)', 'se os servidores chegam ao MinIO por outro endereço (os URLs assinados incluem o endereço)')}
         ${f('region', 'Região', 'MinIO: us-east-1, salvo configuração própria')}
-        ${f('access_key', 'Access key', 'utilizador do MinIO com acesso aos 5 buckets (e, opcional, admin:ServerInfo para a capacidade)')}
+        ${f('bucket', 'Bucket único (opcional)', 'vazio = 5 buckets (ai-raw, ai-datasets, …). Se a access key só pode usar um bucket existente, indica-o: os 5 passam a pastas dentro dele')}
+        ${f('prefix', 'Pasta dentro do bucket (opcional)', 'ex.: pk ou lab/aiimage → ' + esc((c.bucket || 'bucket') + '/') + '<i>pasta</i>/ai-raw/…')}
+        ${f('access_key', 'Access key', c.bucket ? 'utilizador do MinIO com leitura e escrita nessa pasta do bucket' : 'utilizador do MinIO com acesso aos 5 buckets (e, opcional, admin:ServerInfo para a capacidade)')}
         <div class="col-md-6"><label class="form-label small mb-0">Secret key</label>
           <input class="form-control form-control-sm" name="secret" type="password" autocomplete="new-password" placeholder="${c.has_secret ? '•••••••• guardada (deixa vazio para manter)' : 'obrigatória'}">
           <div class="ai-meta">guardada cifrada no PK; nunca é enviada ao browser nem aos agentes</div></div>
@@ -79,7 +81,7 @@
         <div class="col-12 d-flex gap-2 align-items-center">
           <button class="btn btn-primary btn-sm" data-act="save">Guardar</button>
           <button class="btn btn-outline-secondary btn-sm" data-act="test"${c.has_secret ? '' : ' disabled'}><i class="bi bi-activity"></i> Testar</button>
-          <button class="btn btn-outline-secondary btn-sm" data-act="buckets"${c.enabled ? '' : ' disabled'}><i class="bi bi-plus-square"></i> Criar buckets em falta</button>
+          <button class="btn btn-outline-secondary btn-sm" data-act="buckets"${c.enabled ? '' : ' disabled'}><i class="bi bi-plus-square"></i> ${c.bucket ? 'Preparar bucket' : 'Criar buckets em falta'}</button>
           ${c.has_secret ? '<button class="btn btn-link btn-sm text-danger ms-auto" data-act="clear">Remover secret</button>' : ''}
           <span class="small" id="stConnMsg">${esc(msg.conn || '')}</span></div>
       </form>
@@ -94,7 +96,7 @@
     const rows = Object.entries(info.buckets).map(([b, desc]) => {
       const x = u?.buckets?.[b];
       return `<tr><td><a href="#" data-act="open" data-bucket="${esc(b)}"><code>${esc(b)}</code></a>${b === 'ai-raw' ? ' <i class="bi bi-lock" title="imutável"></i>' : ''}</td>
-        <td class="small">${esc(desc)}</td><td class="text-end">${x ? fmtB(x.bytes) + (x.partial ? '+' : '') : '—'}</td><td class="text-end">${x ? x.objects.toLocaleString('pt-PT') + (x.partial ? '+' : '') : '—'}</td>
+        <td class="small">${esc(desc)}${info.config.bucket ? `<div class="ai-meta">em <code>${esc(info.config.bucket + '/' + (info.config.prefix ? info.config.prefix + '/' : '') + b + '/')}</code></div>` : ''}</td><td class="text-end">${x ? fmtB(x.bytes) + (x.partial ? '+' : '') : '—'}</td><td class="text-end">${x ? x.objects.toLocaleString('pt-PT') + (x.partial ? '+' : '') : '—'}</td>
         <td><span class="badge bg-${LVB[mine[b]]}">${LV[mine[b]]}</span></td></tr>`;
     }).join('');
     return `<div class="ai-stat mb-3"><div class="fw-semibold mb-2 d-flex align-items-center"><i class="bi bi-pie-chart me-1"></i> Capacidade e buckets
@@ -205,7 +207,12 @@
         const cfg = {};
         f.querySelectorAll('input[name]').forEach(i => { if (i.name !== 'secret') cfg[i.name] = i.type === 'checkbox' ? (i.checked ? 1 : 0) : i.value; });
         if (act === 'clear' && !confirm('Remover a secret? Os agentes deixam de conseguir transferir até a voltares a definir.')) return;
-        await A.api('store_config', {config: cfg, secret: f.secret.value, clear_secret: act === 'clear'});
+        const body = {config: cfg, secret: f.secret.value, clear_secret: act === 'clear'};
+        try { await A.api('store_config', body); }
+        catch (e) {
+          if (!/Confirma para continuar/.test(e.message) || !confirm(e.message)) throw e;
+          await A.api('store_config', Object.assign(body, {confirm_layout: 1}));
+        }
         msg.conn = 'Guardado.'; msg.test = null;
         return load();
       }

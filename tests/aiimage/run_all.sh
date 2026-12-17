@@ -6,6 +6,7 @@ echo "== lint =="
 php -l api/aiimage.php >/dev/null && php -l api/aiimage_store.php >/dev/null && php -l api/s3_lib.php >/dev/null && php -l tabs/aiimage.php >/dev/null || rc=1
 python3 -c "import ast,sys; [ast.parse(open(f).read(), f) for f in sys.argv[1:]]" assets/aiimage/*.py assets/aiimage/packages/*/*.py tests/aiimage/*.py tests/aiimage/fixtures/fake_sys.py || rc=1
 PYTHONDONTWRITEBYTECODE=1 python3 assets/aiimage/pk_aiimage_agent.py --selftest >/dev/null || rc=1
+php tests/aiimage/test_api_consts.php || rc=1
 echo "== recursos do servidor do PK (/proc simulado) =="
 php tests/aiimage/test_pk_stats.php || rc=1
 echo "== verificações obrigatórias das releases/pacotes =="

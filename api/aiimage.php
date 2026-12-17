@@ -1251,6 +1251,13 @@ const AI_JOB_UUID = '/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0
 const AI_JOB_RUN = '/^[0-9a-f]{32}$/';
 const AI_JOB_REF_KINDS = ['s3', 'path', 'model', 'dataset', 'job', 'url'];
 const AI_JOB_TAG = '/^[\w.\-]{1,30}$/u';
+// colunas lidas pela API (top-level: uma const só existe depois de a execução passar por ela — os pedidos agent_* saem antes do fim do ficheiro)
+const AI_INSTALL_COLS = "id, server_id, rid, version, mode, params_json, status, requested_by, requested_at, approved_by, approved_at, dry_run_id, recover_of,
+                         sent_at, started_at, ended_at, progress_json, error";
+const AI_JOB_COLS = 'id, uuid, type, name, params_json, priority, req_json, pin_server_id, server_id, status, run_id, last_run, recover_of, cancel_requested,
+                     timeout_s, inputs_json, outputs_json, max_attempts, auto_recover, attempts, failures, progress_json, error, exit_code, created_by,
+                     created_at, assigned_at, started_at, ended_at, lease_expires, last_report,
+                     category, preemptible, preempt_requested, preemptions, planned_server_id, planned_gpus, planned_at, sched_note';
 
 function ai_uuid4(): string {
     $b = random_bytes(16);
@@ -2581,8 +2588,6 @@ function ai_disk_recipes(PDO $pdo): array {
     }
     return $out;
 }
-const AI_INSTALL_COLS = "id, server_id, rid, version, mode, params_json, status, requested_by, requested_at, approved_by, approved_at, dry_run_id, recover_of,
-                         sent_at, started_at, ended_at, progress_json, error";
 function ai_install_public(array $i, array $names): array {
     return ['id' => (int)$i['id'], 'server_id' => (int)$i['server_id'], 'rid' => $i['rid'], 'version' => $i['version'], 'mode' => $i['mode'],
             'params' => $i['params_json'] ? json_decode($i['params_json'], true) : (object)[], 'status' => $i['status'],
@@ -2829,10 +2834,6 @@ function ai_jobs_poll(PDO $pdo, array $s, array $in, array $rt): array {
                                                            'reason' => (int)$j['cancel_requested'] ? 'cancelada no PK' : 'suspensa pelo escalonador (tarefa interactiva)'];
     return array_filter($out);
 }
-const AI_JOB_COLS = 'id, uuid, type, name, params_json, priority, req_json, pin_server_id, server_id, status, run_id, last_run, recover_of, cancel_requested,
-                     timeout_s, inputs_json, outputs_json, max_attempts, auto_recover, attempts, failures, progress_json, error, exit_code, created_by,
-                     created_at, assigned_at, started_at, ended_at, lease_expires, last_report,
-                     category, preemptible, preempt_requested, preemptions, planned_server_id, planned_gpus, planned_at, sched_note';
 function ai_job_public(array $j, array $names, int $uid, bool $isAdmin, array $owners): array {
     return ['id' => (int)$j['id'], 'uuid' => $j['uuid'], 'type' => $j['type'], 'name' => $j['name'], 'params' => ai_job_json($j['params_json'], true),
             'priority' => (int)$j['priority'], 'requirements' => ai_job_json($j['req_json'], true),

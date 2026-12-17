@@ -4,7 +4,7 @@
   let el = null;
   const ST = {draft: ['secondary', 'rascunho'], testing: ['info', 'em teste'], approved: ['success', 'aprovada'], retired: ['dark', 'retirada']};
   const EV = {installed: 'instalada', healthy: 'saudável', rollback: 'rollback', failed: 'falhou', deferred: 'adiada', adopted: 'registada',
-              paired: 'emparelhado', test: 'em teste', paused: 'suspenso', resumed: 'retomado', retry: 'nova tentativa', revoked: 'revogado', crash: 'terminou',
+              paired: 'emparelhado', test: 'em teste', paused: 'suspenso', resumed: 'retomado', retry: 'nova tentativa', forced: 'instalação forçada', revoked: 'revogado', crash: 'terminou',
               pkginstalled: 'pacote instalado', pkgfailed: 'pacote falhou', pkgremoved: 'pacote desactivado',
               maintenance: 'manutenção', maint_off: 'fim da manutenção',
               install: 'receita ok', installfail: 'receita falhou', instreq: 'instalação pedida', instok: 'instalação aprovada'};
@@ -79,6 +79,7 @@
           <td class="small">${lastHtml(s)}</td>
           <td class="text-end text-nowrap">
             <button class="btn btn-sm btn-link" data-act="history" data-id="${s.id}"><i class="bi bi-clock-history"></i> Histórico</button>
+            ${s.can_manage && s.runtime?.release?.deferred && s.runtime.release.deferred === s.target_version ? `<button class="btn btn-sm btn-outline-danger" data-act="force" data-id="${s.id}" title="Instala já, sem esperar pelos trabalhos/GPU. Os processos em curso não são terminados; só o agente de comunicação reinicia.">Forçar instalação</button>` : ''}
             ${s.can_manage && s.failed_version ? `<button class="btn btn-sm btn-outline-warning" data-act="retry" data-id="${s.id}">Tentar de novo</button>` : ''}
             ${s.can_manage && pkgFailed(s).length ? `<button class="btn btn-sm btn-outline-warning" data-act="retrypkg" data-id="${s.id}">Repetir pacotes</button>` : ''}
             ${s.can_manage ? `<button class="btn btn-sm btn-outline-secondary" data-act="pause" data-id="${s.id}" data-p="${s.updates_paused ? 0 : 1}">${s.updates_paused ? '<i class="bi bi-play-fill"></i> Retomar' : '<i class="bi bi-pause-fill"></i> Suspender'}</button>` : ''}
@@ -199,6 +200,7 @@
           if (!confirm('Reactivar este pacote? Volta a rascunho: depois aprova-o para voltar a ser instalado nos servidores.')) return;
           await A.api('package_reactivate', {id}); break;
         case 'history': history(id); return;
+        case 'force': if (!confirm('Instalar já a release neste servidor, mesmo com trabalhos ou processos na GPU em curso?\n\nOs processos não são terminados; só o agente de comunicação reinicia.')) return; await A.api('force_update', {id}); break;
         case 'retry': await A.api('retry_update', {id}); break;
         case 'retrypkg': await A.api('retry_update', {id, packages: true}); break;
         case 'pkgcreate': {

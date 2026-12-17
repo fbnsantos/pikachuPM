@@ -623,7 +623,7 @@ try {
 
 // ── Schema ───────────────────────────────────────────────────────
 // Só corre quando AI_SCHEMA muda (sobe-o ao alterar tabelas/colunas abaixo); o normal é uma consulta por pedido.
-const AI_SCHEMA = '20';
+const AI_SCHEMA = '21';
 $aiSchemaOk = false;
 try { $aiSchemaOk = $pdo->query("SELECT v FROM aiimg_settings WHERE k='schema'")->fetchColumn() === AI_SCHEMA; } catch (PDOException $e) {}
 if (!$aiSchemaOk) {
@@ -660,6 +660,7 @@ foreach ([
     'failed_version'  => "VARCHAR(32) NULL",          // não oferecer esta versão (falhou neste servidor)
     'clear_failed'    => "VARCHAR(32) NULL",          // "Tentar de novo": diz ao agente para esquecer a falha
     'clear_pkg_failed'=> "TINYINT(1) NOT NULL DEFAULT 0",   // idem para pacotes
+    'force_update'    => "VARCHAR(32) NULL",          // «Forçar actualização»: versão a instalar mesmo com trabalhos/GPU em curso (só neste servidor)
     'tags'            => "VARCHAR(700) NULL",         // JSON ["gpu", "lab"]
     'maintenance'     => "TINYINT(1) NOT NULL DEFAULT 0",   // modo de manutenção: sem trabalhos novos nem actualizações automáticas
     'maintenance_note'=> "VARCHAR(200) NULL",
@@ -2372,7 +2373,7 @@ if (str_starts_with($action, 'agent_')) {
         if ($proto >= 2) {
             if ($target['manifest_sha'] !== $relSha && ($rel['pending'] ?? null) !== $target['version'])
                 $res['release'] = ['version' => $target['version'], 'manifest' => $target['manifest'],
-                                   'signature' => $target['signature'], 'urgent' => (bool)$target['urgent']];
+                                   'signature' => $target['signature'], 'urgent' => (bool)$target['urgent'] || ($s['force_update'] ?? null) === $target['version']];
         } elseif ($ver !== $target['version']) {   // 1.0 → migra pelo canal antigo (sha256 + compile)
             $script = ai_fill(ai_release_files($pdo, (int)$target['id']), $s, '');
             $res['update'] = ['version' => $target['version'], 'sha256' => hash('sha256', $script)];
@@ -2570,7 +2571,7 @@ function ai_public(PDO $pdo, array $s, int $uid, array $names, bool $isAdmin, ?a
         'target_version' => $t['version'] ?? null, 'target_why' => $why, 'available_version' => $ap[0]['version'] ?? null,
         'last_ok' => $last['ok'] ?? null, 'last_error' => $last['error'] ?? null,
         'up_to_date' => $t ? ($t['manifest_sha'] === $s['release_sha']) : null,
-        'updates_paused' => (bool)$s['updates_paused'], 'failed_version' => $s['failed_version'],
+        'updates_paused' => (bool)$s['updates_paused'], 'failed_version' => $s['failed_version'], 'force_update' => $s['force_update'] ?? null,
         'metrics' => $s['metrics_json'] ? json_decode($s['metrics_json'], true) : null, 'runtime' => $rt,
         'last_ip' => $s['last_ip'], 'last_seen' => $s['last_seen'], 'paired_at' => $s['paired_at'],
         'tags' => $s['tags'] ? (json_decode($s['tags'], true) ?: []) : [],
@@ -3853,6 +3854,15 @@ switch ($action) {
         $pdo->prepare("UPDATE aiimg_servers SET updates_paused=? WHERE id=?")->execute([$p, $s['id']]);
         ai_history($pdo, (int)$s['id'], $p ? 'paused' : 'resumed', null, null, $p ? 'actualizações suspensas no PK' : 'actualizações retomadas no PK');
         ai_json(['ok' => true]);
+    }
+    case 'force_update': {   // instala já a release alvo neste servidor, mesmo ocupado (os processos em curso não são terminados; só o agente de comunicação reinicia)
+        $POST();
+        $s = ai_server($pdo, (int)($in['id'] ?? 0), $uid, $isAdmin);
+        [$t, $why] = ai_target($pdo, $s);
+        if (!$t || $t['manifest_sha'] === $s['release_sha']) ai_json(['error' => $t ? 'Este servidor já está na versão alvo' : (string)$why], 409);
+        $pdo->prepare("UPDATE aiimg_servers SET force_update=? WHERE id=?")->execute([$t['version'], $s['id']]);
+        ai_history($pdo, (int)$s['id'], 'forced', $t['version'], null, 'instalação forçada pedida no PK (com trabalhos em curso)');
+        ai_json(['ok' => true, 'version' => $t['version']]);
     }
     case 'retry_update': {
         $POST();

@@ -353,7 +353,10 @@ def submit(plugin_id, plugin, params=None, name=None, reserve=None, jid=None, ti
              "outputs": with_paths(dj.get("outputs"), s_out), "resume": dj.get("resume")}
     with open(pkagent_tasks.jpath(jid, "params.json"), "w") as f:
         json.dump(clean, f)
-    env = _base_env({"HOME": workdir, "TMPDIR": workdir})
+    # HOME aponta para a pasta de trabalho: sem isto o objstore.Client não encontra agent.json (token) e falha com
+    # "agente não emparelhado". Só em processo local (o contentor Docker não tem acesso à configuração do agente).
+    env = _base_env({"HOME": workdir, "TMPDIR": workdir, "PK_AIIMAGE_CONFIG_DIR": boot.CONFIG_DIR,
+                     "PK_AIIMAGE_INSTALL_DIR": boot.INSTALL_DIR})
     runtime = {"type": "process", "env": spec["runtime"]}
     if spec["runtime"] == "docker":
         cmd, runtime, rspec = _docker_cmd(jid, plugin, spec, res, rspec, workdir, runner)

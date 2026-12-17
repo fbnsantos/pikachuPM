@@ -50,12 +50,60 @@ function ai_ds_prov($v): array {
     return $o;
 }
 // {classes: [{id, name, color, parent, description}]} — ids inteiros únicos (atribuídos se faltarem), nomes únicos
+// Ontologia (dataset ou biblioteca do projecto): classes com hierarquia (parent, sem ciclos), aliases (outros nomes
+// ou códigos da mesma classe), sinónimos (termos de outras línguas/áreas), atributos tipados, papel e relações entre
+// classes. Os ids são estáveis (as anotações guardam o id) e nunca se reutilizam para outra coisa.
+const AI_ON_ROLES = ['object' => 'objecto', 'unknown' => 'objecto de classe desconhecida', 'ignore' => 'região a ignorar'];
+const AI_ON_ATTR_TYPES = ['bool' => 'sim/não', 'int' => 'inteiro', 'float' => 'número', 'enum' => 'lista de valores', 'text' => 'texto'];
+const AI_ON_RELATIONS = ['part_of' => 'é parte de', 'has_part' => 'tem como parte', 'co_occurs' => 'aparece com', 'similar_to' => 'parecido com',
+                         'confused_with' => 'confunde-se com', 'excludes' => 'exclui (nunca é também)'];
+function ai_ds_strlist($v, string $what, string $cn, int $max = 30): array {
+    if ($v === null || $v === '' || $v === []) return [[], null];
+    if (is_string($v)) $v = preg_split('/\s*[,;\n]\s*/u', $v);
+    if (!is_array($v) || count($v) > $max) return [null, "Ontologia: $what de $cn: lista de até $max"];
+    $o = $seen = [];
+    foreach ($v as $s) {
+        if (!is_string($s)) return [null, "Ontologia: $what de $cn: só texto"];
+        $s = trim((string)preg_replace('/\s+/u', ' ', $s));
+        if ($s === '') continue;
+        if (mb_strlen($s) > 100) return [null, "Ontologia: $what de $cn: \"" . mb_substr($s, 0, 30) . '…" é longo (máx. 100)'];
+        if (isset($seen[mb_strtolower($s)])) continue;
+        $seen[mb_strtolower($s)] = true;
+        $o[] = $s;
+    }
+    return [$o, null];
+}
+function ai_ds_attrs($v, string $cn): array {
+    if ($v === null || $v === []) return [[], null];
+    if (!is_array($v) || count($v) > 50) return [null, "Ontologia: atributos de $cn: lista de até 50"];
+    $o = $seen = [];
+    foreach ($v as $a) {
+        if (is_string($a)) $a = ['name' => $a];
+        $n = is_array($a) ? (string)($a['name'] ?? '') : '';
+        if (!preg_match('/^[A-Za-z_][A-Za-z0-9_.-]{0,63}$/', $n)) return [null, "Ontologia: atributo inválido em $cn (nome: letras, números, _ . -)"];
+        if (isset($seen[$n])) return [null, "Ontologia: atributo repetido em $cn: $n"];
+        $t = (string)($a['type'] ?? 'text');
+        if (!isset(AI_ON_ATTR_TYPES[$t])) return [null, "Ontologia: tipo do atributo $n em $cn: " . implode(', ', array_keys(AI_ON_ATTR_TYPES))];
+        $x = ['name' => $n, 'type' => $t];
+        if ($t === 'enum') {
+            [$vals, $e] = ai_ds_strlist($a['values'] ?? null, "valores de $n", $cn, 100);
+            if ($e) return [null, $e];
+            if (!$vals) return [null, "Ontologia: o atributo $n em $cn é uma lista: indica os valores"];
+            $x['values'] = $vals;
+        }
+        if (!empty($a['required'])) $x['required'] = true;
+        if (($d = ai_pj_text($a['description'] ?? '', 200)) !== '') $x['description'] = $d;
+        $seen[$n] = true;
+        $o[] = $x;
+    }
+    return [$o, null];
+}
 function ai_ds_ontology($v): array {
     $list = is_array($v) ? ($v['classes'] ?? (array_keys($v) === range(0, count($v) - 1) ? $v : null)) : null;
     if ($v === null || $v === '' || $v === []) return [['classes' => []], null];
     if (!is_array($list)) return [null, 'Ontologia: lista de classes em falta'];
     if (count($list) > 2000) return [null, 'Ontologia: no máximo 2000 classes'];
-    $out = $names = $ids = [];
+    $out = $names = $ids = $terms = [];
     $next = 0;
     foreach ($list as $c) if (is_array($c) && isset($c['id']) && is_int($c['id'])) $next = max($next, $c['id'] + 1);
     foreach ($list as $i => $c) {
@@ -68,13 +116,58 @@ function ai_ds_ontology($v): array {
         if (!is_int($id) || $id < 0 || $id > 1000000 || isset($ids[$id])) return [null, "Ontologia: id inválido ou repetido em $n"];
         $col = (string)($c['color'] ?? '');
         if ($col !== '' && !preg_match('/^#[0-9a-fA-F]{6}$/', $col)) return [null, "Ontologia: cor inválida em $n (#rrggbb)"];
+        $role = (string)($c['role'] ?? 'object');
+        if (!isset(AI_ON_ROLES[$role])) return [null, "Ontologia: papel de $n: " . implode(', ', array_keys(AI_ON_ROLES))];
+        [$al, $e] = ai_ds_strlist($c['aliases'] ?? null, 'aliases', $n);
+        if ($e) return [null, $e];
+        [$sy, $e] = ai_ds_strlist($c['synonyms'] ?? null, 'sinónimos', $n);
+        if ($e) return [null, $e];
+        [$at, $e] = ai_ds_attrs($c['attributes'] ?? null, $n);
+        if ($e) return [null, $e];
         $names[mb_strtolower($n)] = $ids[$id] = true;
+        $terms[] = [$id, $n, $al, $sy];
         $out[] = array_filter(['id' => $id, 'name' => $n, 'color' => $col !== '' ? strtolower($col) : null, 'parent' => $c['parent'] ?? null,
-                               'description' => ai_pj_text($c['description'] ?? '', 300) ?: null], fn($x) => $x !== null);
+                               'description' => ai_pj_text($c['description'] ?? '', 300) ?: null, 'role' => $role !== 'object' ? $role : null,
+                               'aliases' => $al ?: null, 'synonyms' => $sy ?: null, 'attributes' => $at ?: null], fn($x) => $x !== null);
     }
-    foreach ($out as $c) if (isset($c['parent']) && (!is_int($c['parent']) || !isset($ids[$c['parent']]) || $c['parent'] === $c['id']))
-        return [null, 'Ontologia: classe-mãe inexistente em ' . $c['name']];
-    return [['classes' => $out], null];
+    $par = [];
+    foreach ($out as $c) {
+        if (isset($c['parent']) && (!is_int($c['parent']) || !isset($ids[$c['parent']]) || $c['parent'] === $c['id']))
+            return [null, 'Ontologia: classe-mãe inexistente em ' . $c['name']];
+        if (isset($c['parent'])) $par[$c['id']] = $c['parent'];
+    }
+    foreach ($out as $c) {   // hierarquia sem ciclos
+        $seen = [$c['id'] => true];
+        for ($x = $par[$c['id']] ?? null; $x !== null; $x = $par[$x] ?? null) {
+            if (isset($seen[$x])) return [null, 'Ontologia: ciclo na hierarquia em ' . $c['name']];
+            $seen[$x] = true;
+        }
+    }
+    // nomes e aliases identificam uma só classe; um sinónimo não pode ser o nome/alias de outra
+    $own = [];
+    foreach ($terms as [$id, $n, $al]) foreach (array_merge([$n], $al) as $t) {
+        $k = mb_strtolower($t);
+        if (isset($own[$k]) && $own[$k][0] !== $id) return [null, "Ontologia: \"$t\" é nome ou alias de duas classes ({$own[$k][1]} e $n)"];
+        $own[$k] = [$id, $n];
+    }
+    foreach ($terms as [$id, $n, , $sy]) foreach ($sy as $t)
+        if (isset($own[mb_strtolower($t)]) && $own[mb_strtolower($t)][0] !== $id) return [null, "Ontologia: o sinónimo \"$t\" de $n é o nome ou alias de " . $own[mb_strtolower($t)][1]];
+    $rels = [];
+    $rl = is_array($v) && isset($v['classes']) ? ($v['relations'] ?? []) : [];
+    if (!is_array($rl) || count($rl) > 5000) return [null, 'Ontologia: relações: lista de até 5000'];
+    $seenR = [];
+    foreach ($rl as $r) {
+        if (!is_array($r) || !is_int($r['from'] ?? null) || !is_int($r['to'] ?? null) || !isset($ids[$r['from']]) || !isset($ids[$r['to']]))
+            return [null, 'Ontologia: relação com uma classe inexistente'];
+        $t = (string)($r['type'] ?? '');
+        if (!isset(AI_ON_RELATIONS[$t])) return [null, 'Ontologia: tipo de relação: ' . implode(', ', array_keys(AI_ON_RELATIONS))];
+        if ($r['from'] === $r['to']) return [null, 'Ontologia: uma relação liga duas classes diferentes'];
+        $k = "{$r['from']}|$t|{$r['to']}";
+        if (isset($seenR[$k])) continue;
+        $seenR[$k] = true;
+        $rels[] = array_filter(['from' => $r['from'], 'type' => $t, 'to' => $r['to'], 'note' => ai_pj_text($r['note'] ?? '', 200) ?: null], fn($x) => $x !== null);
+    }
+    return [$rels ? ['classes' => $out, 'relations' => $rels] : ['classes' => $out], null];
 }
 function ai_ds_date($v): array {
     $s = trim(is_scalar($v) ? (string)$v : '');
@@ -393,7 +486,7 @@ function ai_ds_api(PDO $pdo, string $action, string $method, int $uid, bool $isA
                         'shared' => $d['via_mode'] === 'shared', 'via' => $d['via_project'] ? ($pc[(int)$d['via_project']]['name'] ?? '') : null,
                         'owner' => $uname($d['owner_id']), 'modality' => $d['modality'], 'tags' => json_decode((string)$d['tags_json'], true) ?: [],
                         'latest' => $last ? ['number' => (int)$last['number'], 'items' => (int)$last['item_count'], 'at' => $last['published_at']] : null,
-                        'draft_id' => $draft ? (int)$draft['id'] : null, 'updated_at' => $d['updated_at']];
+                        'draft_id' => $draft ? (int)$draft['id'] : null, 'updated_at' => $d['updated_at'], 'aggregate' => function_exists('ai_agg_is') && ai_agg_is($pdo, (int)$d['id'])];
         }
         usort($dsOut, fn($a, $b) => strcasecmp($a['name'], $b['name']));
         return ['projects' => $projects, 'collections' => array_map(fn($c) => ['id' => (int)$c['id'], 'name' => $c['name'], 'description' => (string)$c['description'],
@@ -564,6 +657,7 @@ function ai_ds_api(PDO $pdo, string $action, string $method, int $uid, bool $isA
         if ($e) ai_pj_fail(422, $e);
         [$ont, $e] = ai_ds_ontology($in['ontology'] ?? null);
         if ($e) ai_pj_fail(422, $e);
+        if (function_exists('ai_on_guard_dataset_ontology')) $ont = ai_on_guard_dataset_ontology($pdo, $c, $ont);
         $prov = ai_ds_prov($in['provenance'] ?? []);
         $owner = $c ? (int)$c['d']['owner_id'] : $uid;
         if (isset($in['owner_id']) && (int)$in['owner_id'] !== $owner) {
@@ -618,7 +712,8 @@ function ai_ds_api(PDO $pdo, string $action, string $method, int $uid, bool $isA
                     'owner_id' => (int)$d['owner_id'], 'owner' => $uname($d['owner_id']), 'modality' => $d['modality'], 'tags' => json_decode((string)$d['tags_json'], true) ?: [],
                     'provenance' => json_decode((string)$d['provenance_json'], true) ?: (object)[], 'ontology' => json_decode((string)$d['ontology_json'], true) ?: ['classes' => []],
                     'created_by' => $d['created_by'] === null ? '' : $uname($d['created_by']), 'created_at' => $d['created_at'], 'updated_at' => $d['updated_at'],
-                    'shared_with' => $shared, 'via' => $c['via'] ? $c['via']['p']['name'] : null, 'caps' => $c['caps']],
+                    'shared_with' => $shared, 'via' => $c['via'] ? $c['via']['p']['name'] : null, 'caps' => $c['caps'],
+                    'aggregate' => function_exists('ai_agg_is') && ai_agg_is($pdo, $c['id'])],
                 'versions' => $vers, 'users' => $users];
     }
     case 'dataset_delete': {   // só sem versões publicadas (essas são imutáveis); ficheiros nunca se apagam
@@ -649,6 +744,7 @@ function ai_ds_api(PDO $pdo, string $action, string $method, int $uid, bool $isA
             ->execute([$c['id'], $base ? $from : null, $base['group_by'] ?? null, $base['split_json'] ?? null, $uid, $now]);
         $vid = (int)$pdo->lastInsertId();
         if ($base) $pdo->prepare("INSERT INTO aiimg_ds_members (version_id, item_id, split) SELECT ?, item_id, split FROM aiimg_ds_members WHERE version_id=?")->execute([$vid, $from]);
+        if ($base && function_exists('ai_agg_copy_members')) ai_agg_copy_members($pdo, $from, $vid);
         ai_pj_audit($pdo, $uid, (int)$c['d']['project_id'], 'dataset.draft', "dataset:{$c['id']}", ['name' => $c['d']['name'], 'from' => $base ? 'v' . $base['number'] : null]);
         $pdo->commit();
         return ['ok' => true, 'id' => $vid];
@@ -692,6 +788,7 @@ function ai_ds_api(PDO $pdo, string $action, string $method, int $uid, bool $isA
         $c = ai_ds_version_ctx($pdo, (int)($in['version_id'] ?? 0), $uid, $isAdmin);
         ai_ds_need($pdo, $c, 'edit_refs', $uid, 'ds_members_add');
         ai_ds_draft($c);
+        if (function_exists('ai_agg_is') && ai_agg_is($pdo, $c['id'])) ai_pj_fail(409, 'Num dataset agregado as imagens entram pelas origens (Acrescentar origem), para se saber de onde vêm as anotações');
         $vid = (int)$c['v']['id'];
         $split = (string)($in['split'] ?? 'none');
         if (!isset(AI_DS_SPLITS[$split])) ai_pj_fail(422, 'Split desconhecido');
@@ -798,6 +895,7 @@ function ai_ds_api(PDO $pdo, string $action, string $method, int $uid, bool $isA
             ai_pj_fail(409, 'Fuga de dados entre splits: ' . ($leak['same_image'] ? "{$leak['same_image']} imagem(ns) iguais em splits diferentes; " : '')
                            . (($leak['combo']['groups'] ?? 0) ? "{$leak['combo']['groups']} grupo(s) de " . implode('+', array_map(fn($k) => AI_DS_GROUPS[$k], $gb)) . ' em mais de um split' : '')
                            . '. Corrige (divisão automática) ou publica aceitando explicitamente.');
+        $aggHdr = function_exists('ai_agg_publish_header') ? ai_agg_publish_header($pdo, $c, $in, $now) : null;
         if (empty($store['put'])) ai_pj_fail(409, 'O armazenamento MinIO não está configurado (página Storage): o manifesto tem de ficar no MinIO');
         $n0 = 1 + (int)(ai_pj_row($pdo, "SELECT MAX(number) AS n FROM aiimg_ds_versions WHERE dataset_id=?", [$c['id']])['n'] ?? 0);
         $proj = ai_pj_row($pdo, "SELECT id, name FROM aiimg_projects WHERE id=?", [(int)$d['project_id']]);
@@ -817,6 +915,7 @@ function ai_ds_api(PDO $pdo, string $action, string $method, int $uid, bool $isA
                        'items' => $cnt['total'], 'splits' => array_intersect_key($cnt, ['train' => 1, 'val' => 1, 'test' => 1]),
                        'group_by' => $gb, 'split' => json_decode((string)$v['split_json'], true), 'leakage_accepted' => $leak['blocking'] && $accept,
                        'raw_bucket' => 'ai-raw', 'raw_key' => 'sha256/<aa>/<bb>/<sha256>', 'published_by' => $uname($uid), 'published_at' => $now];
+            if ($aggHdr) $header['aggregate'] = $aggHdr;
             $hj = ai_ds_json($header);
             $body = $hj . "\n" . $lines;
             $sha = hash('sha256', $body);
@@ -836,6 +935,7 @@ function ai_ds_api(PDO $pdo, string $action, string $method, int $uid, bool $isA
             ->execute([$c['id'], $vid, $v['group_by'], $v['split_json'], $uid, $now]);
         $nd = (int)$pdo->lastInsertId();
         $pdo->prepare("INSERT INTO aiimg_ds_members (version_id, item_id, split) SELECT ?, item_id, split FROM aiimg_ds_members WHERE version_id=?")->execute([$nd, $vid]);
+        if ($aggHdr) ai_agg_copy_members($pdo, $vid, $nd);
         $pdo->prepare("UPDATE aiimg_datasets SET updated_at=? WHERE id=?")->execute([$now, $c['id']]);
         ai_pj_audit($pdo, $uid, (int)$d['project_id'], 'dataset.publish', "dataset:{$c['id']}", ['name' => $d['name'], 'version' => $n, 'items' => $cnt['total'],
                     'manifest' => "ai-datasets/$key", 'sha256' => $sha] + ($leak['blocking'] ? ['leakage_accepted' => true] : []));

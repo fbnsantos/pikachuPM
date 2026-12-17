@@ -48,7 +48,8 @@ require_once __DIR__ . '/aiimage_store.php';   // armazenamento MinIO do AI Imag
 require_once __DIR__ . '/aiimage_projects.php';   // Projects: papéis, permissões por projecto, referências partilhadas, auditoria
 require_once __DIR__ . '/aiimage_datasets.php';
 require_once __DIR__ . '/aiimage_annotations.php';
-require_once __DIR__ . '/aiimage_io.php';   // importação/exportação de datasets (tarefas pkio.ds_import / pkio.ds_export)   // Dataset Manager: colecções de originais, datasets, versões, splits, manifestos
+require_once __DIR__ . '/aiimage_io.php';
+require_once __DIR__ . '/aiimage_ontology.php';   // ontologias, correspondências, cobertura das anotações, datasets agregados   // importação/exportação de datasets (tarefas pkio.ds_import / pkio.ds_export)   // Dataset Manager: colecções de originais, datasets, versões, splits, manifestos
 
 function ai_err(int $code, string $msg): void {
     http_response_code($code);
@@ -611,7 +612,7 @@ try {
 
 // ── Schema ───────────────────────────────────────────────────────
 // Só corre quando AI_SCHEMA muda (sobe-o ao alterar tabelas/colunas abaixo); o normal é uma consulta por pedido.
-const AI_SCHEMA = '14';
+const AI_SCHEMA = '15';
 $aiSchemaOk = false;
 try { $aiSchemaOk = $pdo->query("SELECT v FROM aiimg_settings WHERE k='schema'")->fetchColumn() === AI_SCHEMA; } catch (PDOException $e) {}
 if (!$aiSchemaOk) {
@@ -919,6 +920,7 @@ ai_pj_schema($pdo);   // Projects (schema 11): projectos, membros, registos de d
 ai_ds_schema($pdo);   // Dataset Manager (schema 12): colecções, itens, datasets, versões, membros (splits)
 ai_io_schema($pdo);   // importações/exportações (schema 14)
 ai_an_schema($pdo);   // anotações (schema 13): revisões no formato pk-aiimage-annotation 1.x, dimensões das imagens
+ai_on_schema($pdo);   // ontologias, correspondências, cobertura, agregados (schema 15)
 $pdo->prepare("REPLACE INTO aiimg_settings (k, v) VALUES ('schema', ?)")->execute([AI_SCHEMA]);
 }
 
@@ -2977,6 +2979,11 @@ if (in_array($action, AI_DS_ACTIONS, true) || in_array($action, AI_AN_ACTIONS, t
 
 // Importação/exportação de datasets (api/aiimage_io.php): as tarefas correm nos servidores (pacote pkio); o PK cria-as,
 // lê os relatórios no MinIO e aplica. Ligações S3 externas: o PK lista e pré-assina (24 h) — o segredo nunca sai daqui.
+// Ontologias, correspondências, cobertura e datasets agregados (api/aiimage_ontology.php): permissões do projecto verificadas lá
+if (in_array($action, AI_ON_ACTIONS, true)) {
+    try { ai_json(ai_on_api($pdo, $action, $method, $uid, $isAdmin, ai_names($pdo), $method === 'POST' ? ai_body() : [], $_GET)); }
+    catch (AiPjError $e) { ai_err($e->getCode(), $e->getMessage()); }
+}
 if ($action === 'io_download') {   // GET ?id — arquivo de uma exportação (até 256 MB pelo PK; maiores pelos agentes)
     try { [$b, $k, $fname] = ai_io_download_target($pdo, (int)($_GET['id'] ?? 0), $uid, $isAdmin); }
     catch (AiPjError $e) { ai_err($e->getCode(), $e->getMessage()); }

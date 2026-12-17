@@ -18,7 +18,9 @@
     'dataset.discard': 'descartou a versão de trabalho de', 'dataset.add': 'acrescentou imagens a', 'dataset.remove': 'retirou imagens de', 'dataset.split': 'mudou splits em',
     'dataset.autosplit': 'dividiu automaticamente', 'dataset.publish': 'publicou uma versão de', 'dataset.delete': 'apagou o dataset',
     'annotation.put': 'gravou anotações em', 'annotation.review': 'reviu anotações de',
-    'io.import': 'criou uma importação', 'io.apply': 'aplicou uma importação', 'io.export': 'criou uma exportação de'};
+    'io.import': 'criou uma importação', 'io.apply': 'aplicou uma importação', 'io.export': 'criou uma exportação de',
+    'ontology.create': 'criou a ontologia', 'ontology.update': 'alterou a ontologia', 'mapping.create': 'criou a correspondência', 'mapping.decide': 'decidiu correspondências em',
+    'coverage.set': 'marcou a cobertura das anotações em', 'aggregate.create': 'criou o dataset agregado', 'aggregate.add': 'acrescentou uma origem a', 'aggregate.remove': 'retirou uma origem de'};
   const can = c => !!cur && cur.project.caps.includes(c);
   const roleBadge = (r, label) => `<span class="badge bg-${ROLE_BADGE[r] || 'secondary'}">${esc(label || meta?.role_labels?.[r] || r)}</span>`;
   const fmtB = b => b == null ? '' : b < 1048576 ? (b / 1024).toFixed(1) + ' KB' : b < 1073741824 ? (b / 1048576).toFixed(1) + ' MB' : A.gb(b);
@@ -253,6 +255,11 @@
     if (e.action === 'annotation.review') return `${d.name}${d.validate ? ' · ' + d.validate + ' validada(s)' : ''}${d.reject ? ' · ' + d.reject + ' rejeitada(s)' : ''}${d.reopen ? ' · ' + d.reopen + ' reaberta(s)' : ''}`;
     if (e.action === 'io.import') return `${d.name || ''} · ${d.source || ''} · ${d.format || ''} · tarefa ${d.job || ''}`;
     if (e.action === 'io.apply') return `${d.name} · ${d.images} imagens (${d.added} novas) · ${d.annotations?.created || 0} anotações criadas, ${d.annotations?.revised || 0} revistas${d.annotations?.failed ? ', ' + d.annotations.failed + ' recusadas' : ''}`;
+    if (e.action === 'mapping.decide') return `${d.name} · ${['accept', 'set', 'reject', 'reset'].filter(k => d[k]).map(k => `${d[k]} ${({accept: 'aceites', set: 'escolhidas', reject: 'rejeitadas', reset: 'repostas'})[k]}`).join(', ')}`;
+    if (e.action === 'coverage.set') return `${d.name} · ${d.status} · ${d.images} imagem(ns)${d.refused ? ` · ${d.refused} recusada(s)` : ''}`;
+    if (e.action === 'aggregate.add') return `${d.name} · ${d.from} · ${d.items} nova(s), ${d.linked} já lá`;
+    if (e.action === 'aggregate.remove') return `${d.name} · ${d.source} · ${d.items} imagem(ns) retirada(s)`;
+    if (e.action === 'mapping.create') return `${d.name} · ${d.proposals} proposta(s) para ${d.classes} classe(s)`;
     if (e.action === 'io.export') return `${d.name} v${d.version} · ${d.format} · ${d.annotations} anotações · tarefa ${d.job}`;
     if (e.action === 'collection.import') return `${d.name} · +${d.added}${d.rejected ? ', ' + d.rejected + ' recusadas' : ''}`;
     if (d.items != null) return `${d.name || ''} · ${d.items} imagem(ns)${d.from ? ' de ' + d.from : d.collection ? ' de ' + d.collection : ''}${d.to ? ' → ' + d.to : ''}`;

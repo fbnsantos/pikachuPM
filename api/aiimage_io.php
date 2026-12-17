@@ -16,12 +16,15 @@
 // Permissões: importar = run + edit_refs no projecto; aplicar = edit_refs (+ annotate se houver anotações);
 // exportar = view do dataset + run (no projecto de origem ou no projecto com que foi partilhado). Auditoria io.*.
 
+require_once __DIR__ . '/aiimage_ontology.php';   // cobertura das anotações e agregados (exportação)
 const AI_IO_ACTIONS = ['io_list', 'io_get', 'io_problems', 'io_import', 'io_apply', 'io_export'];
 const AI_IO_GET = ['io_list', 'io_get', 'io_problems'];
 const AI_IO_SOURCES = ['path', 'minio', 's3', 'archive', 'git'];
 const AI_IO_IN_FORMATS = ['auto', 'coco', 'yolo', 'voc', 'labelme', 'images'];
 const AI_IO_OUT_FORMATS = ['coco', 'yolo', 'voc', 'labelme', 'images', 'pk'];
 const AI_IO_STATUSES = ['pending', 'validated', 'rejected'];
+const AI_IO_COMPLETENESS = ['auto', 'strict', 'annotated', 'all'];   // que imagens entram num formato que não sabe dizer "não anotada" (ver ds_export)
+const AI_IO_TASKS = ['any', 'detect', 'segment', 'classify'];
 const AI_IO_PAGE = 2000;             // imagens por pedido de aplicar
 const AI_IO_S3_MAX = 50000;          // objectos de uma ligação S3 por importação
 const AI_IO_GIT_URL = '#^https://[A-Za-z0-9.-]+(:\d{1,5})?(/[A-Za-z0-9._~%!$&\'()*+,;=:@-]+)+/?$#D';
@@ -164,6 +167,38 @@ function ai_io_class_plan(array $src, array $ont, bool $addMissing, array $map):
         if ($used) $conf[] = ['id' => $sid, 'name' => $name, 'why' => $why, 'annotations' => (int)$s['annotations']];
     }
     return [$out, $add, $conf];
+}
+
+// Cobertura de uma página de uma importação "exaustiva": para as classes da origem mapeadas, as anotadas ficam completas e
+// as outras verificadas ausentes. Imagens com anotações recusadas (na leitura ou ao gravar) ficam de fora (não se sabe).
+function ai_io_apply_coverage(PDO $pdo, array $c, array $page, array $batch, array $failed, array &$st, int $uid): void {
+    $ex = $st['exhaustive'];
+    $ont = ai_on_classes(json_decode((string)$c['d']['ontology_json'], true));
+    $shas = [];
+    foreach ($page as $i) {
+        if (!empty($i['rejected']) || isset($failed[$i['sha256']])) { $st['coverage']['skipped']++; continue; }
+        $shas[] = $i['sha256'];
+    }
+    if (!$shas) return;
+    $anns = ai_agg_ann_rows($pdo, $c['id'], $shas, null, ['pending', 'validated']);
+    $groups = [];
+    foreach ($shas as $sha) {
+        $has = array_keys(ai_cov_eff_one(null, $anns[$sha] ?? [])['annotated']);
+        $comp = array_values(array_intersect($ex['classes'], $has));
+        $abs = array_values(array_diff($ex['classes'], $has));
+        $status = $ex['all'] ? ($comp ? 'complete' : 'empty') : ($comp ? 'partial' : 'unlabeled');
+        if (!$ex['all'] && !$comp) $status = 'partial';   // verificada ausente para as classes da origem, o resto por saber
+        $data = $status === 'empty' ? ['status' => 'empty'] : ['status' => $status, 'complete' => $comp, 'absent' => $abs];
+        [$d, $e] = ai_cov_input($data + ['types' => $ex['types']], $ont);
+        if ($e) { $st['coverage']['refused']++; continue; }
+        $groups[ai_ds_json($d)][] = $sha;
+    }
+    foreach ($groups as $j => $list) {
+        $r = ai_cov_write($pdo, $c['id'], $list, json_decode($j, true), 'import', $uid, $anns, $ont);
+        $st['coverage']['set'] += $r['set'];
+        $st['coverage']['unchanged'] += $r['unchanged'];
+        $st['coverage']['refused'] += count($r['refused']);
+    }
 }
 
 function ai_io_api(PDO $pdo, string $action, string $method, int $uid, bool $isAdmin, array $names, array $in, array $get, array $deps = []): array {
@@ -343,7 +378,25 @@ function ai_io_api(PDO $pdo, string $action, string $method, int $uid, bool $isA
                 $last = ai_pj_row($pdo, "SELECT id FROM aiimg_ds_versions WHERE dataset_id=? AND status='published' ORDER BY number DESC LIMIT 1", [$c['id']]);
                 $vid = $v ? (int)$v['id'] : (int)ai_ds_api($pdo, 'ds_draft_create', 'POST', $uid, $isAdmin, $names, ['dataset_id' => $c['id']] + ($last ? ['from_version_id' => (int)$last['id']] : []), [])['id'];
             }
-            $st = ['offset' => 0, 'aoffset' => 0, 'map' => $map, 'collection_id' => $cid, 'version_id' => $vid, 'split' => $split, 'added' => 0, 'existing' => 0, 'members' => 0,
+            // "origem exaustiva" (explícito, desligado por omissão): a pessoa declara que a origem anotou TODAS as ocorrências
+            // das suas classes; só então uma imagem sem anotações dessas classes fica "verificada ausente". Sem isto a
+            // cobertura fica por declarar (imagens sem anotação = não anotadas, nunca "sem objectos").
+            $exh = null;
+            if (!empty($in['exhaustive'])) {
+                if (!$hasDs) ai_pj_fail(422, 'Origem exaustiva: só numa importação para um dataset');
+                ai_ds_need($pdo, $c, 'annotate', $uid, 'io_apply');
+                if (!isset($rep['summary']['annotations_rejected_unattributed'])) ai_pj_fail(409, 'Origem exaustiva: este relatório é de uma versão do pkio anterior a 1.1.0 (sem as recusas por imagem): importa de novo');
+                if ((int)$rep['summary']['annotations_rejected_unattributed'] > 0)
+                    ai_pj_fail(409, 'Origem exaustiva: ' . (int)$rep['summary']['annotations_rejected_unattributed'] . ' anotação(ões) recusada(s) na leitura sem imagem identificável — não se pode garantir que as imagens sem anotação estão verificadas');
+                $ontC = ai_on_classes(json_decode((string)$c['d']['ontology_json'], true));
+                $tg = array_values(array_unique(array_filter(array_map('intval', array_values($map)), fn($t) => ($ontC[$t]['role'] ?? 'object') === 'object')));
+                sort($tg);
+                if (!$tg) ai_pj_fail(422, 'Origem exaustiva: nenhuma classe da origem corresponde a uma classe de objectos do dataset');
+                $types = [];
+                foreach ($docs as $d) foreach ($d['annotations'] as $a) $types[$a['type']] = true;
+                $exh = ['classes' => $tg, 'types' => $types ? array_keys($types) : null, 'all' => !array_diff(ai_on_objects($ontC), $tg)];
+            }
+            $st = ['offset' => 0, 'aoffset' => 0, 'map' => $map, 'exhaustive' => $exh, 'coverage' => ['set' => 0, 'unchanged' => 0, 'skipped' => 0, 'refused' => 0], 'collection_id' => $cid, 'version_id' => $vid, 'split' => $split, 'added' => 0, 'existing' => 0, 'members' => 0,
                    'annotations' => ['created' => 0, 'revised' => 0, 'unchanged' => 0, 'failed' => 0], 'errors' => [], 'started_by' => $uid];
             $pdo->prepare("UPDATE aiimg_io SET status='applying', collection_id=? WHERE id=?")->execute([$cid, (int)$r['id']]);
         }
@@ -365,6 +418,7 @@ function ai_io_api(PDO $pdo, string $action, string $method, int $uid, bool $isA
             }
             $inPage = array_flip(array_column($page, 'sha256'));
             $batch = [];
+            $failedShas = [];
             while ($st['aoffset'] < count($docs) && isset($inPage[$docs[$st['aoffset']]['image']['sha256'] ?? ''])) {
                 $d = $docs[$st['aoffset']++];
                 foreach ($d['annotations'] as &$a) {
@@ -388,19 +442,21 @@ function ai_io_api(PDO $pdo, string $action, string $method, int $uid, bool $isA
                     $res = [];
                     foreach ($chunk as $d) {
                         try { $res[] = $put([$d]); }
-                        catch (AiAnInvalid $e2) { $st['annotations']['failed'] += count($d['annotations']); if (count($st['errors']) < 200) $st['errors'][] = ($d['image']['name'] ?? substr($d['image']['sha256'], 0, 12)) . ': ' . ($e2->errors[0]['msg'] ?? $e2->getMessage()); }
-                        catch (AiPjError $e2) { $st['annotations']['failed'] += count($d['annotations']); if (count($st['errors']) < 200) $st['errors'][] = ($d['image']['name'] ?? substr($d['image']['sha256'], 0, 12)) . ': ' . $e2->getMessage(); }
+                        catch (AiAnInvalid $e2) { $failedShas[$d['image']['sha256']] = true; $st['annotations']['failed'] += count($d['annotations']); if (count($st['errors']) < 200) $st['errors'][] = ($d['image']['name'] ?? substr($d['image']['sha256'], 0, 12)) . ': ' . ($e2->errors[0]['msg'] ?? $e2->getMessage()); }
+                        catch (AiPjError $e2) { $failedShas[$d['image']['sha256']] = true; $st['annotations']['failed'] += count($d['annotations']); if (count($st['errors']) < 200) $st['errors'][] = ($d['image']['name'] ?? substr($d['image']['sha256'], 0, 12)) . ': ' . $e2->getMessage(); }
                     }
                 }
                 foreach ($res as $rr) foreach ($rr['annotations'] as $a) $st['annotations'][$a['status']] = ($st['annotations'][$a['status']] ?? 0) + 1;
             }
+            if (!empty($st['exhaustive'])) ai_io_apply_coverage($pdo, $c, $page, $batch, $failedShas, $st, $uid);
             $st['offset'] += count($page);
         }
         $done = $st['offset'] >= count($images);
         $pdo->prepare("UPDATE aiimg_io SET apply_json=?" . ($done ? ", status='applied', applied_by=?, applied_at=?" : '') . " WHERE id=?")
             ->execute($done ? [ai_ds_json($st), $uid, $now, (int)$r['id']] : [ai_ds_json($st), (int)$r['id']]);
         if ($done) ai_pj_audit($pdo, $uid, $p['id'], 'io.apply', "io:{$r['id']}", ['name' => $r['collection_name'] ?? ('colecção ' . $st['collection_id']), 'images' => count($images),
-                                                                                    'added' => $st['added'], 'members' => $st['members'], 'annotations' => $st['annotations']]);
+                                                                                    'added' => $st['added'], 'members' => $st['members'], 'annotations' => $st['annotations']]
+                                                                                    + (!empty($st['exhaustive']) ? ['coverage' => $st['coverage']] : []));
         return ['ok' => true, 'done' => $done, 'offset' => $st['offset'], 'total' => count($images), 'state' => $st];
     }
 
@@ -425,38 +481,41 @@ function ai_io_api(PDO $pdo, string $action, string $method, int $uid, bool $isA
         $sts = array_values(array_unique($sts));
         $uuid = ai_io_uuid();
         $ont = json_decode((string)$c['d']['ontology_json'], true)['classes'] ?? [];
-        // anotações actuais das imagens da versão, com os estados pedidos — o documento de cada imagem como no an_doc
-        $q = $pdo->prepare("SELECT a.image_sha256, a.data_json, a.schema_minor, im.width, im.height FROM aiimg_annotations a JOIN aiimg_an_images im ON im.sha256=a.image_sha256
-                            WHERE a.dataset_id=? AND a.is_current=1 AND a.status IN (" . implode(',', array_fill(0, count($sts), '?')) . ")
-                              AND a.image_sha256 IN (SELECT i.sha256 FROM aiimg_ds_members m JOIN aiimg_items i ON i.id=m.item_id WHERE m.version_id=?)
-                            ORDER BY a.image_sha256, a.uid");
-        $q->execute(array_merge([$c['id']], $sts, [(int)$v['id']]));
-        $by = [];
-        $n = 0;
-        while ($row = $q->fetch(PDO::FETCH_ASSOC)) {
-            $s = $row['image_sha256'];
-            $by[$s] ??= ['format' => AI_AN_FORMAT, 'schema_version' => AI_AN_MAJOR . '.' . AI_AN_MINOR, 'image' => ['sha256' => $s, 'width' => (int)$row['width'], 'height' => (int)$row['height']], 'annotations' => []];
-            if ((int)$row['schema_minor'] > AI_AN_MINOR) $by[$s]['schema_version'] = AI_AN_MAJOR . '.' . max((int)$row['schema_minor'], (int)explode('.', $by[$s]['schema_version'])[1]);
-            $by[$s]['annotations'][] = json_decode($row['data_json'], true);
-            $n++;
+        $comp = (string)($in['completeness'] ?? 'auto');
+        if (!in_array($comp, AI_IO_COMPLETENESS, true)) ai_pj_fail(422, 'Completude: ' . implode(', ', AI_IO_COMPLETENESS));
+        $task = (string)($in['task'] ?? 'any');
+        if (!in_array($task, AI_IO_TASKS, true)) ai_pj_fail(422, 'Tarefa: ' . implode(', ', AI_IO_TASKS));
+        // documentos de anotação (no referencial do dataset; num agregado, as das origens pelas correspondências aceites)
+        // e cobertura por imagem/classe: o plugin não trata imagens sem anotação como imagens sem objectos
+        $body = $covBody = '';
+        $n = $nu = 0;
+        $byState = ['known' => 0, 'unlabeled' => 0, 'partial' => 0];
+        $obj = ai_on_objects(ai_on_classes(['classes' => $ont]));
+        foreach (ai_cov_lines($pdo, $c, $sts, true) as [$sha, $doc, $line]) {
+            if ($doc && $doc['annotations']) { $body .= ai_an_doc_json($doc) . "\n"; $n += count($doc['annotations']); }
+            $covBody .= ai_ds_json(['sha256' => $sha, 'classes' => (object)$line['classes'], 'unknown' => $line['unknown'], 'sources' => array_column($line['sources'], 'dataset_id'), 'ignored' => $line['ignored']]) . "\n";
+            $nu += count($line['unknown']);
+            $byState[ai_cov_known($line, $obj) ? 'known' : (!$line['classes'] && !$line['unknown'] ? 'unlabeled' : 'partial')]++;
         }
-        $body = '';
-        foreach ($by as $d) $body .= ai_an_doc_json($d) . "\n";
         $spec = ['name' => preg_replace('/[^A-Za-z0-9_.-]+/', '_', $c['d']['name']) ?: 'dataset', 'dataset' => $c['id'], 'dataset_name' => $c['d']['name'], 'version' => (int)$v['number'],
-                 'manifest_key' => $v['manifest_key'], 'manifest_sha256' => $v['manifest_sha256'], 'classes' => array_map(fn($k) => ['id' => (int)$k['id'], 'name' => $k['name']], $ont),
-                 'statuses' => $sts, 'annotations' => $n, 'created_at' => gmdate('Y-m-d\TH:i:s\Z')];
+                 'manifest_key' => $v['manifest_key'], 'manifest_sha256' => $v['manifest_sha256'],
+                 'classes' => array_map(fn($k) => ['id' => (int)$k['id'], 'name' => $k['name']] + array_intersect_key($k, ['parent' => 1, 'role' => 1]), $ont),
+                 'statuses' => $sts, 'annotations' => $n, 'coverage' => 'coverage.jsonl', 'aggregate' => ai_agg_is($pdo, $c['id']), 'images_by_coverage' => $byState,
+                 'unknown_annotations' => $nu, 'created_at' => gmdate('Y-m-d\TH:i:s\Z')];
         ai_io_put_obj($store, "exports/$uuid/request/spec.json", ai_ds_json($spec), 'application/json');
         ai_io_put_obj($store, "exports/$uuid/request/annotations.jsonl", $body, 'application/x-ndjson');
-        $params = ['format' => $fmt, 'archive' => $arch, 'include_images' => !isset($in['include_images']) || !empty($in['include_images']), 'yolo_remap' => !empty($in['yolo_remap'])];
+        ai_io_put_obj($store, "exports/$uuid/request/coverage.jsonl", $covBody, 'application/x-ndjson');
+        $params = ['format' => $fmt, 'archive' => $arch, 'include_images' => !isset($in['include_images']) || !empty($in['include_images']), 'yolo_remap' => !empty($in['yolo_remap']),
+                   'completeness' => $comp, 'task' => $task];
         $job = ($deps['job'])(['uuid' => $uuid, 'type' => 'pkio.ds_export', 'name' => mb_substr("Exportar {$c['d']['name']} v{$v['number']} ($fmt)", 0, 80), 'params' => $params,
                                'inputs' => [['kind' => 's3', 'ref' => 'ai-datasets/' . $v['manifest_key'], 'name' => 'manifesto'], ['kind' => 's3', 'ref' => "ai-derived/exports/$uuid/request/", 'name' => 'pedido']],
                                'outputs' => [['kind' => 's3', 'ref' => "ai-derived/exports/$uuid/out/", 'name' => 'arquivo']],
                                'server_id' => !empty($in['server_id']) ? (int)$in['server_id'] : null, 'category' => 'batch', 'timeout' => 7 * 86400]);
         $pdo->prepare("INSERT INTO aiimg_io (kind, job_uuid, project_id, dataset_id, version_id, format, source_json, params_json, created_by, created_at) VALUES ('export',?,?,?,?,?,?,?,?,?)")
-            ->execute([$uuid, $p['id'], $c['id'], (int)$v['id'], $fmt, ai_ds_json(['version' => (int)$v['number'], 'statuses' => $sts, 'annotations' => $n, 'images' => (int)$v['item_count']]), ai_ds_json($params), $uid, $now]);
+            ->execute([$uuid, $p['id'], $c['id'], (int)$v['id'], $fmt, ai_ds_json(['version' => (int)$v['number'], 'statuses' => $sts, 'annotations' => $n, 'images' => (int)$v['item_count'], 'completeness' => $comp, 'task' => $task, 'coverage' => $byState]), ai_ds_json($params), $uid, $now]);
         $id = (int)$pdo->lastInsertId();
         ai_pj_audit($pdo, $uid, $p['id'], 'io.export', "io:$id", ['name' => $c['d']['name'], 'version' => (int)$v['number'], 'format' => $fmt, 'annotations' => $n, 'job' => substr($uuid, 0, 8)]);
-        return ['ok' => true, 'id' => $id, 'job_uuid' => $uuid, 'annotations' => $n, 'warning' => $job['warning'] ?? null];
+        return ['ok' => true, 'id' => $id, 'job_uuid' => $uuid, 'annotations' => $n, 'coverage' => $byState, 'unknown_annotations' => $nu, 'warning' => $job['warning'] ?? null];
     }
     }
     ai_pj_fail(400, 'Acção desconhecida');

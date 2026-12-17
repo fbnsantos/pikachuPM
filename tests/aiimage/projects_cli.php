@@ -5,7 +5,7 @@
 // php projects_cli.php <ficheiro.sqlite> <acção> <GET|POST> <user_id> < {"in": {...}, "get": {...}}
 // Saída: {"code": 200, "body": {...}}
 if (PHP_SAPI !== 'cli') { http_response_code(404); exit; }
-require __DIR__ . '/../../api/aiimage_datasets.php';
+require __DIR__ . '/../../api/aiimage_ontology.php';   // inclui datasets e anotações
 [, $db, $action, $method, $uid] = $argv + [null, null, '', 'GET', '2'];
 $uid = (int)$uid;
 $pdo = new PDO('sqlite:' . $db, null, null, [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION, PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC]);
@@ -14,6 +14,8 @@ $names = [1 => 'admin', 2 => 'ana', 3 => 'rui', 4 => 'marta', 5 => 'joão', 6 =>
 $fresh = !$pdo->query("SELECT name FROM sqlite_master WHERE name='aiimg_projects'")->fetchColumn();
 ai_pj_schema($pdo);
 ai_ds_schema($pdo);
+ai_an_schema($pdo);
+ai_on_schema($pdo);
 $pdo->exec("CREATE TABLE IF NOT EXISTS fake_s3 (k TEXT PRIMARY KEY, body BLOB)");
 $store = [
     'put' => function ($b, $k, $body, $sha) use ($pdo) {
@@ -73,7 +75,9 @@ if ($fresh) {   // dados de exemplo, criados pela própria API
 $req = json_decode(stream_get_contents(STDIN), true) ?: [];
 try {
     $in = (array)($req['in'] ?? []); $get = (array)($req['get'] ?? []);
-    $body = in_array($action, AI_DS_ACTIONS, true) ? ai_ds_api($pdo, $action, $method, $uid, $uid === 1, $names, $in, $get, $store) : ai_pj_api($pdo, $action, $method, $uid, $uid === 1, $names, $in, $get);
+    $body = in_array($action, AI_ON_ACTIONS, true) ? ai_on_api($pdo, $action, $method, $uid, $uid === 1, $names, $in, $get)
+          : (in_array($action, AI_AN_ACTIONS, true) ? ai_an_api($pdo, $action, $method, $uid, $uid === 1, $names, $in, $get, $store)
+          : (in_array($action, AI_DS_ACTIONS, true) ? ai_ds_api($pdo, $action, $method, $uid, $uid === 1, $names, $in, $get, $store) : ai_pj_api($pdo, $action, $method, $uid, $uid === 1, $names, $in, $get)));
     $out = isset($body['__raw']) ? ['code' => 200, 'raw' => $body['__raw'], 'filename' => $body['filename']] : ['code' => 200, 'body' => $body];
 }
 catch (AiPjError $e) { $out = ['code' => $e->getCode(), 'body' => ['error' => $e->getMessage()]]; }

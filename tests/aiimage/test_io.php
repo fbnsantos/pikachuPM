@@ -19,6 +19,7 @@ ai_ds_schema($pdo);
 ai_an_schema($pdo);
 ai_io_schema($pdo);
 ai_io_schema($pdo);   // idempotente
+ai_on_schema($pdo);
 $pdo->exec("CREATE TABLE aiimg_store_objects (bucket TEXT, okey TEXT, key_hash TEXT, sha256 TEXT, size INT, name TEXT)");
 $pdo->exec("CREATE TABLE aiimg_jobs (id INTEGER PRIMARY KEY AUTOINCREMENT, uuid TEXT, type TEXT, name TEXT, params_json TEXT, inputs_json TEXT, outputs_json TEXT, server_id INT,
             status TEXT DEFAULT 'queued', progress_json TEXT, error TEXT, result_json TEXT, created_by INT, created_at TEXT, started_at TEXT, ended_at TEXT)");
@@ -181,6 +182,19 @@ ok($c === 409, 'reimportar: o conflito Oidio volta a precisar de correspondênci
 [$c, $r2] = call(RES, 'io_apply', ['id' => $r['id'], 'class_map' => ['2' => 2]]);
 ok($c === 200 && $r2['state']['added'] === 0 && $r2['state']['existing'] === 3 && $r2['state']['annotations']['unchanged'] === 3 && $n("SELECT COUNT(*) FROM aiimg_annotations WHERE dataset_id=$D") === 3,
    'reimportar: nada duplicado (originais existentes, anotações iguais = sem revisão)');
+// origem exaustiva (explícito): as classes da origem verificadas em todas as imagens
+[, $r] = $imp(RES, ['collection_id' => $col, 'name_prefix' => 'voo-2025']);
+$finish($r['job_uuid'], $src);
+ok(call(ANN, 'io_apply', ['id' => $r['id'], 'class_map' => ['2' => 2], 'exhaustive' => true])[0] === 403, 'origem exaustiva: anotador não aplica');
+[$c, $r4] = call(RES, 'io_apply', ['id' => $r['id'], 'class_map' => ['2' => 2], 'exhaustive' => true]);
+$covs = $pdo->query("SELECT c.status, c.data_json, c.origin, i.name FROM aiimg_an_coverage c JOIN aiimg_items i ON i.sha256=c.image_sha256 AND i.collection_id=$col WHERE c.dataset_id=$D AND c.is_current=1 ORDER BY i.name")->fetchAll();
+$cv = array_column(array_map(fn($x) => json_decode($x['data_json'], true) + ['origin' => $x['origin'], 'name' => $x['name']], $covs), null, 'name');
+ok($c === 200 && $r4['state']['coverage'] === ['set' => 2, 'unchanged' => 0, 'skipped' => 1, 'refused' => 0] && $r4['state']['exhaustive']['classes'] === [1, 2, 9]
+   && $cv['voo-2025/img/a.png']['complete'] === [1, 2] && $cv['voo-2025/img/a.png']['absent'] === [9] && $cv['voo-2025/img/c.png']['absent'] === [1, 2, 9] && $cv['voo-2025/img/c.png']['origin'] === 'import'
+   && !isset($cv['voo-2025/img/b.png']) && $cv['voo-2025/img/c.png']['status'] === 'partial',
+   'origem exaustiva: classes da origem completas ou verificadas ausentes; "fundo" (não está na origem) por saber; a imagem com uma anotação recusada fica sem cobertura');
+[$c, $r5] = call(RES, 'io_apply', ['id' => $r['id']]);
+ok($c === 409, 'aplicar duas vezes → 409 (também exaustiva)');
 // só análise → não se aplica
 [, $r] = $imp(RES, ['collection_name' => 'Analise', 'upload' => false]);
 $finish($r['job_uuid'], $src);
@@ -241,7 +255,7 @@ ok(call(VIEW, 'io_import', ['project_id' => $P2, 'dataset_id' => $D, 'collection
 [$c, $l] = call(OUT, 'io_list', [], ['dataset_id' => $D]);
 ok($c === 200 && !array_filter($l['items'], fn($x) => $x['kind'] === 'import'), 'no projecto de destino só se vêem as exportações');
 // auditoria
-ok($n("SELECT COUNT(*) FROM aiimg_audit WHERE action='io.import'") >= 8 && $n("SELECT COUNT(*) FROM aiimg_audit WHERE action='io.apply'") === 3 && $n("SELECT COUNT(*) FROM aiimg_audit WHERE action='io.export'") === 4
+ok($n("SELECT COUNT(*) FROM aiimg_audit WHERE action='io.import'") >= 8 && $n("SELECT COUNT(*) FROM aiimg_audit WHERE action='io.apply'") === 4 && $n("SELECT COUNT(*) FROM aiimg_audit WHERE action='io.export'") === 4
    && $n("SELECT COUNT(*) FROM aiimg_audit WHERE action='dataset.update' AND detail LIKE '%praga%'") === 1 && $n("SELECT COUNT(*) FROM aiimg_audit WHERE action='denied' AND target IN ('io_import','io_apply','io_export')") >= 4,
    'auditoria: importações, aplicações, exportações, classe acrescentada e recusas');
 

@@ -3,7 +3,7 @@
 cd "$(dirname "$0")/../.." || exit 1
 rc=0
 echo "== lint =="
-php -l api/aiimage.php >/dev/null && php -l api/aiimage_store.php >/dev/null && php -l api/aiimage_projects.php >/dev/null && php -l api/aiimage_datasets.php >/dev/null && php -l api/aiimage_annotation_format.php >/dev/null && php -l api/aiimage_annotations.php >/dev/null && php -l api/aiimage_io.php >/dev/null && php -l api/s3_lib.php >/dev/null && php -l tabs/aiimage.php >/dev/null || rc=1
+php -l api/aiimage.php >/dev/null && php -l api/aiimage_store.php >/dev/null && php -l api/aiimage_projects.php >/dev/null && php -l api/aiimage_datasets.php >/dev/null && php -l api/aiimage_annotation_format.php >/dev/null && php -l api/aiimage_annotations.php >/dev/null && php -l api/aiimage_io.php >/dev/null && php -l api/aiimage_ontology.php >/dev/null && php -l api/s3_lib.php >/dev/null && php -l tabs/aiimage.php >/dev/null || rc=1
 python3 -c "import ast,sys; [ast.parse(open(f).read(), f) for f in sys.argv[1:]]" assets/aiimage/*.py assets/aiimage/packages/*/*.py tests/aiimage/*.py tests/aiimage/fixtures/fake_sys.py || rc=1
 PYTHONDONTWRITEBYTECODE=1 python3 assets/aiimage/pk_aiimage_agent.py --selftest >/dev/null || rc=1
 php tests/aiimage/test_api_consts.php || rc=1
@@ -33,6 +33,8 @@ echo "== importação/exportação: plugins pkio (Python) =="
 python3 -I tests/aiimage/test_pkio.py || rc=1
 echo "== importação/exportação: API do PK (aiimage_io.php) =="
 php tests/aiimage/test_io.php || rc=1
+echo "== ontologias, correspondências, cobertura e agregados (aiimage_ontology.php) =="
+php tests/aiimage/test_ontology.php || rc=1
 echo "== executor genérico (pacote pkdemo, processos reais) =="
 python3 -I tests/aiimage/test_executor.py || rc=1
 echo "== Installation Manager (receitas reais, ferramentas de sistema simuladas) =="

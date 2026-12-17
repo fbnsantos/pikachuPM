@@ -493,11 +493,12 @@ def read_coco(root, files, images, probs, ann_file=None):
 def write_coco(out_dir, split, items, classes):
     """items: [{"file": nome no export, "width", "height", "doc"}] → annotations/instances_<split>.json; devolve avisos."""
     warn, anns = [], []
-    cats = [{"id": c["id"], "name": c["name"], "supercategory": (c.get("extra") or {}).get("supercategory", "")} for c in classes]
+    cats = [dict({"id": c["id"], "name": c["name"], "supercategory": (c.get("extra") or {}).get("supercategory", "")}, **({"pk_role": c.get("pk_role") or c.get("role")} if (c.get("pk_role") or c.get("role")) else {}))
+            for c in classes]
     kp_cat = {}
     imgs = []
     for i, it in enumerate(items, 1):
-        imgs.append({"id": i, "file_name": it["file"], "width": it["width"], "height": it["height"]})
+        imgs.append(dict({"id": i, "file_name": it["file"], "width": it["width"], "height": it["height"]}, **(it.get("coverage") or {})))
         for a in it["doc"]["annotations"]:
             t = a["type"]
             cid = (a.get("class") or {}).get("id")
@@ -507,6 +508,8 @@ def write_coco(out_dir, split, items, classes):
             if t == "bbox":
                 b = a["bbox"]
                 o.update(bbox=[b["x"], b["y"], b["w"], b["h"]], area=r6(b["w"] * b["h"]), segmentation=[])
+                if (a.get("ext") or {}).get("pk_unknown"):
+                    o["iscrowd"] = 1   # região com objecto(s) de classe desconhecida: ignorar no treino/avaliação
             elif t == "polygon":
                 if any(p.get("holes") for p in a["polygons"]):
                     warn.append("%s: polígono com buracos — o COCO não os representa (exportado só o contorno)" % a["id"])

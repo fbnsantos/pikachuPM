@@ -410,6 +410,66 @@ try:
     ok(got == ["ai-datasets/annotations/masks/x.png"] and inst["annotations"][0]["area"] == 100
        and F.rle_transpose(F.coco_rle_from_string(seg["counts"]), 80, 100, True) == F.rle_encode(bytes(1 if 30 <= x < 40 and 10 <= yy < 20 else 0 for yy in range(80) for x in range(100))),
        "máscara PNG no MinIO → RLE do COCO (lida do MinIO pelo agente)")
+    # ── cobertura: imagem sem anotações ≠ imagem sem objectos ──
+    creq = os.path.join(T, "exp-req3")
+    s0, s1, s2 = imgs[0]["sha256"], imgs[1]["sha256"], imgs[2]["sha256"]
+    cdocs = [d for d in docs if d["image"]["sha256"] != s2]
+    box0 = next(a for d in cdocs if d["image"]["sha256"] == s0 for a in d["annotations"] if a["type"] == "bbox")
+
+    def creq_write(cov, name="exp-req3"):
+        q = os.path.join(T, name)
+        wr(q, "spec.json", json.dumps({"name": "vinha", "version": 2, "classes": [dict(c, parent=1) if c["id"] == 5 else c for c in cls] + [{"id": 9, "name": "nota", "role": "ignore"}],
+                                       "coverage": "coverage.jsonl"}))
+        wr(q, "annotations.jsonl", "".join(json.dumps(d, ensure_ascii=False) + "\n" for d in cdocs))
+        wr(q, "coverage.jsonl", "".join(json.dumps(l) + "\n" for l in cov))
+        return q
+    full = {"1": {"state": "complete", "types": None}, "5": {"state": "complete", "types": None}, "7": {"state": "absent", "types": None}}
+    cov = [{"sha256": s0, "classes": full, "unknown": []}, {"sha256": s1, "classes": {"1": {"state": "partial", "types": ["bbox"]}}, "unknown": []}]
+    q = creq_write(cov)
+
+    def cexport(fmt, q, **kw):
+        ctx = Ctx(os.path.join(T, "w-cov-%s-%d" % (fmt, len(os.listdir(T)))), inputs=[{"path": man}, {"path": q}])
+        r = pkio.ds_export(dict({"format": fmt, "archive": "zip"}, **kw), ctx)
+        return r, zipfile.ZipFile(os.path.join(ctx.outputs[0]["path"], r["file"]))
+    r, z = cexport("yolo", q, yolo_remap=True)
+    names = [n for n in z.namelist() if "/labels/" in n and n.endswith(".txt")]
+    ok(r["completeness"] == "strict" and r["images"] == 1 and r["excluded"] == {"unlabeled": 1, "incomplete": 1, "unknown_regions": 0} and len(names) == 1,
+       "YOLO (strict por omissão): só a imagem com todas as classes completas ou ausentes; a parcial e a não anotada ficam de fora (não viram negativos)")
+    r, z = cexport("coco", q)
+    inst = {}
+    for n in z.namelist():
+        if n.endswith(".json") and "/annotations/" in n:
+            for im in json.loads(z.read(n))["images"]:
+                inst[im["file_name"]] = im
+    by = {im.get("pk_coverage", {}).get("1"): im for im in inst.values()}
+    i0, i1 = by["complete"], by["partial"]
+    ok(r["completeness"] == "annotated" and r["images"] == 2 and r["excluded"]["unlabeled"] == 1 and i0["neg_category_ids"] == [7] and i0["not_exhaustive_category_ids"] == []
+       and i1["not_exhaustive_category_ids"] == [1] and i1["pk_not_annotated_category_ids"] == [5, 7] and i1["neg_category_ids"] == [] and "9" not in json.dumps(i0["neg_category_ids"]),
+       "COCO (annotated): neg_category_ids só das verificadas ausentes; parcial em not_exhaustive; não anotada em pk_not_annotated; a classe ignore não entra")
+    cats = json.loads(z.read([n for n in z.namelist() if n.endswith(".json") and "/annotations/" in n][0]))["categories"]
+    ok(any(c["name"] == "Folha" and c["supercategory"] == "míldio" for c in cats) and any(c.get("pk_role") == "ignore" for c in cats), "COCO: hierarquia como supercategoria; papel da classe")
+    r, z = cexport("coco", q, completeness="all")
+    ok(r["images"] == 3 and r["excluded"] == {"unlabeled": 0, "incomplete": 0, "unknown_regions": 0}, "completeness=all: todas as imagens, com os campos de cobertura")
+    cov2 = [{"sha256": s0, "classes": dict(full, **{"1": {"state": "complete", "types": ["bbox"]}}), "unknown": []}]
+    r, z = cexport("coco", creq_write(cov2, "exp-req4"), task="segment", completeness="strict")
+    ok(r["images"] == 0 and r["excluded"] == {"unlabeled": 1, "incomplete": 2, "unknown_regions": 0}, "tarefa segment: completa só em caixas não chega para segmentação; anotada sem cobertura também não (strict)")
+    r, z = cexport("coco", creq_write(cov2, "exp-req4b"), task="detect", completeness="strict")
+    ok(r["images"] == 1 and r["task"] == "detect", "tarefa detect: completa em caixas chega")
+    cov3 = [{"sha256": s0, "classes": full, "unknown": [{"annotation": dict(box0, id="s4.zz"), "dataset_id": 4, "source_class": {"id": 3, "name": "praga"}, "relation": "unmapped"}]}]
+    q3 = creq_write(cov3, "exp-req5")
+    r, z = cexport("yolo", q3, yolo_remap=True)
+    ok(r["images"] == 0 and r["excluded"]["unknown_regions"] == 1, "strict: imagem com objectos de classe desconhecida fica de fora (não se treina como se não tivesse nada)")
+    r, z = cexport("coco", q3)
+    ii = json.loads(z.read([n for n in z.namelist() if n.endswith("instances_train.json")][0]))
+    unk = [c for c in ii["categories"] if c["name"] == "_desconhecida"]
+    ok(unk and unk[0]["pk_role"] == "unknown" and any(a["category_id"] == unk[0]["id"] and a["iscrowd"] == 1 for a in ii["annotations"]),
+       "COCO: regiões de classe desconhecida como _desconhecida com iscrowd=1 (ignoradas no treino)")
+    r, z = cexport("pk", q)
+    cl = [json.loads(l) for n in z.namelist() if "/coverage/" in n for l in z.read(n).decode().splitlines()]
+    ok(len(cl) == 3 and {c["sha256"]: c["classes"].get("7") for c in cl}[s0] == "absent" and {c["sha256"]: c["classes"] for c in cl}[s2]["1"] == "not_annotated",
+       "formato interno: coverage/<split>.jsonl com o estado de cada classe por imagem")
+    r, z = cexport("coco", q, completeness="strict")
+    ok(r["images"] == 1, "COCO strict pedido explicitamente")
 finally:
     shutil.rmtree(T, ignore_errors=True)
 

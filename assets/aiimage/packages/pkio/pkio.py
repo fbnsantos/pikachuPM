@@ -227,6 +227,7 @@ def ds_import(params, ctx, uploader=None):
         if not used:
             probs.append(F.problem("error", "no_annotations", fmt, "não encontrei ficheiros de anotação %s" % FMT_NAME.get(fmt, fmt)))
     n_read_bad = sum(1 for p in probs if p["code"] in READER_REJECT)
+    n_read_unattr = sum(1 for p in probs if p["code"] in READER_REJECT and p["code"] != "orphan_annotation")   # recusas na leitura sem imagem conhecida
     for cid, c in classes.items():
         if c.get("name") is not None and not pka.text_ok(c["name"], 100):
             probs.append(F.problem("error", "class_name", "classes", "nome da classe %d com mais de 100 caracteres ou caracteres de controlo" % cid, ref=cid))
@@ -249,6 +250,7 @@ def ds_import(params, ctx, uploader=None):
                                    ("as anotações foram feitas na imagem rodada pela orientação EXIF (%dx%d declarado, %dx%d no ficheiro): não convertidas — corrige na origem"
                                     if rot else "dimensões declaradas %dx%d ≠ %dx%d do ficheiro: %d anotação(ões) não importada(s)") % ((bad_dims[0], bad_dims[1], W, H) + (() if rot else (len(lst),)))))
             n_bad += len(lst)
+            info["rejected"] = len(lst)
             continue
         out = []
         seen = set()
@@ -261,6 +263,7 @@ def ds_import(params, ctx, uploader=None):
             if aid in seen:
                 probs.append(F.problem("error", "duplicate_ann_id", src["file"], "anotação repetida", ref=src.get("ref")))
                 n_bad += 1
+                info["rejected"] = info.get("rejected", 0) + 1
                 continue
             seen.add(aid)
             o = {"id": aid, "image": info["sha256"], "type": a.pop("type"), "origin": "import", "status": "pending", "author": author}
@@ -278,6 +281,8 @@ def ds_import(params, ctx, uploader=None):
             s = out[i]["ext"]["source"]
             probs.append(F.problem("error", "invalid_annotation", s["file"], "%s: %s (%s)" % (e["path"].split(".", 1)[-1] if "." in e["path"] else e["path"], e["msg"], e["code"]), ref=s.get("ref")))
         n_bad += len(bad_idx)
+        if bad_idx:
+            info["rejected"] = info.get("rejected", 0) + len(bad_idx)
         keep = [a for i, a in enumerate(out) if i not in bad_idx]
         if keep:
             doc["annotations"] = keep
@@ -285,6 +290,7 @@ def ds_import(params, ctx, uploader=None):
             if not r2["ok"]:   # não devia acontecer: regista e não importa a imagem
                 probs.append(F.problem("error", "invalid_annotation", rel, "documento inválido: %s" % r2["errors"][0]["msg"]))
                 n_bad += len(keep)
+                info["rejected"] = info.get("rejected", 0) + len(keep)
                 continue
             docs.append(r2["doc"])
             n_ok += len(keep)
@@ -323,14 +329,15 @@ def ds_import(params, ctx, uploader=None):
         by_code[p["code"]] = by_code.get(p["code"], 0) + 1
     summary = {"format": fmt, "detected_from": why, "files": len(files), "images": len(uniq), "image_files": len(img_files),
                "duplicates": sum(len(i.get("dups", [])) for _r, i in uniq), "invalid_files": invalid, "other_files": others,
-               "annotated_images": len(docs), "annotations": n_ok, "annotations_rejected": n_bad, "annotations_clipped": n_clip,
+               "annotated_images": len(docs), "annotations": n_ok, "annotations_rejected": n_bad,
+               "annotations_rejected_unattributed": n_read_unattr, "annotations_clipped": n_clip,
                "classes": len(cls_list), "errors": sev["error"], "warnings": sev["warning"], "problems_by_code": by_code,
                "upload": stats, "annotation_files": len(sources), "seconds": round(time.time() - t0, 1)}
     with open(os.path.join(out_dir, "images.jsonl"), "w", encoding="utf-8") as f:
         for rel, info in uniq:
             f.write(json.dumps({"name": pre + rel, "sha256": info["sha256"], "size": info["size"], "width": info["width"], "height": info["height"],
                                 "format": info["format"], "paths": [pre + rel] + [pre + d for d in info.get("dups", [])],
-                                "annotations": info.get("annotations", 0)}, ensure_ascii=False, sort_keys=True) + "\n")
+                                "annotations": info.get("annotations", 0), "rejected": info.get("rejected", 0)}, ensure_ascii=False, sort_keys=True) + "\n")
     with open(os.path.join(out_dir, "annotations.jsonl"), "w", encoding="utf-8") as f:
         for d in docs:
             f.write(pka.doc_json(d) + "\n")
@@ -392,6 +399,69 @@ class _Fetcher:
             return f.read()
 
 
+# ── cobertura: o que se sabe de cada imagem (do PK, request/coverage.jsonl) ──
+# Por classe de destino: complete (todas as ocorrências anotadas, com os tipos indicados), partial, absent (verificada
+# ausente), not_annotated (omitida), conflict. Uma imagem sem anotações NÃO é uma imagem sem objectos.
+TASK_TYPES = {"any": None, "detect": {"bbox", "obbox", "polygon", "mask", "keypoints"}, "segment": {"polygon", "mask", "semantic"},
+              "classify": {"classification", "bbox", "obbox", "polygon", "mask", "keypoints", "count", "semantic"}}
+AUTO_COMPLETENESS = {"coco": "annotated", "yolo": "strict", "voc": "strict", "labelme": "strict", "images": "all", "pk": "all"}
+
+
+def _class_state(st, task):
+    """estado de uma classe numa imagem, para uma tarefa: complete | absent | partial | not_annotated | conflict"""
+    if not st:
+        return "not_annotated"
+    if st["state"] == "complete":
+        need = TASK_TYPES[task]
+        if need is not None and st.get("types") is not None and not (set(st["types"]) & need):
+            return "partial"   # completa noutro tipo (ex.: caixas) — para segmentação não chega
+    return st["state"]
+
+
+def _task_annotations(doc, task, warn):
+    """anotações que a tarefa usa (detect: polígonos → caixa; classify: uma etiqueta por classe presente)"""
+    if task == "any":
+        return doc["annotations"]
+    out = []
+    for a in doc["annotations"]:
+        t = a["type"]
+        if task == "detect":
+            if t in ("bbox", "obbox") or (t == "keypoints" and a.get("bbox")):
+                out.append(a)
+            elif t == "polygon":
+                out.append(dict(a, type="bbox", bbox=F.bbox_of([pt for pg in a["polygons"] for pt in pg["outer"]]), polygons=None))
+            elif t == "mask" and a.get("bbox"):
+                out.append(dict(a, type="bbox", mask=None))
+            elif t == "mask":
+                warn.append("%s: máscara sem caixa — não entra na detecção" % a["id"])
+        elif task == "segment":
+            if t in ("polygon", "mask", "semantic"):
+                out.append(a)
+        elif task == "classify":
+            if t == "classification":
+                out.append(a)
+    if task == "classify":
+        have = {(a.get("class") or {}).get("id") for a in out}
+        for a in doc["annotations"]:
+            cid = (a.get("class") or {}).get("id")
+            if a["type"] in TASK_TYPES["classify"] and a["type"] != "classification" and cid is not None and cid not in have:
+                have.add(cid)
+                out.append({"id": "cls-" + a["id"], "type": "classification", "image": a["image"], "class": a["class"], "origin": a["origin"],
+                            "status": a["status"], "ext": {"pk_derived_from": a["id"]}})
+    return [{k: v for k, v in a.items() if v is not None} for a in out]
+
+
+def _region_bbox(a):
+    t = a["type"]
+    if t == "bbox":
+        return a["bbox"]
+    if t == "polygon":
+        return F.bbox_of([pt for pg in a["polygons"] for pt in pg["outer"]])
+    if t == "obbox":
+        return F.bbox_of(F.obbox_corners(a["obbox"]))
+    return a.get("bbox")
+
+
 def ds_export(params, ctx, fetch=None):
     t0 = time.time()
     fmt = params.get("format") or "coco"
@@ -411,6 +481,29 @@ def ds_export(params, ctx, fetch=None):
                     d = json.loads(line)
                     docs[d["image"]["sha256"]] = d
     warn, skipped = [], {}
+    task = params.get("task") or "any"
+    if task not in TASK_TYPES:
+        raise S.SourceError("tarefa desconhecida: %s" % task)
+    cov = None
+    cp = os.path.join(req_dir, spec.get("coverage") or "coverage.jsonl")
+    if os.path.isfile(cp):
+        cov = {}
+        with open(cp, encoding="utf-8") as f:
+            for line in f:
+                if line.strip():
+                    d = json.loads(line)
+                    cov[d["sha256"]] = d
+    comp = params.get("completeness") or "auto"
+    if comp == "auto":
+        comp = AUTO_COMPLETENESS[fmt] if cov is not None else "all"
+    if comp not in ("strict", "annotated", "all"):
+        raise S.SourceError("completude desconhecida: %s" % comp)
+    by_id = {c["id"]: c for c in classes}
+    for c in classes:   # hierarquia → supercategoria (COCO)
+        if c.get("parent") is not None and c["parent"] in by_id:
+            c.setdefault("extra", {})["supercategory"] = by_id[c["parent"]]["name"]
+    excluded = {"unlabeled": 0, "incomplete": 0, "unknown_regions": 0}
+    unk_id = (max([c["id"] for c in classes] or [-1]) + 1) if fmt == "coco" and cov and any(d.get("unknown") for d in cov.values()) else None
     if fmt == "yolo":
         ids = [c["id"] for c in classes]
         if ids != list(range(len(ids))):
@@ -441,11 +534,38 @@ def ds_export(params, ctx, fetch=None):
         used_names.add((split, fn.lower()))
         src = os.path.join(man_dir, "files", e["path"])
         doc = docs.get(e["sha256"]) or {"annotations": [], "image": {}}
+        extra = None
+        if cov is not None:
+            cl = cov.get(e["sha256"]) or {"classes": {}, "unknown": []}
+            st = {c["id"]: _class_state((cl.get("classes") or {}).get(str(c.get("pk_id", c["id"]))), task) for c in classes if (c.get("role") or "object") == "object"}
+            unknown = cl.get("unknown") or []
+            known = all(v in ("complete", "absent") for v in st.values())
+            anns = _task_annotations(doc, task, warn)
+            something = bool(anns) or any(v in ("complete", "absent") for v in st.values())
+            if comp == "strict" and not (known and not unknown):
+                excluded["unknown_regions" if known and unknown else "incomplete" if something else "unlabeled"] += 1
+                continue
+            if comp == "annotated" and not something and not unknown:
+                excluded["unlabeled"] += 1
+                continue
+            if unknown and fmt not in ("coco", "pk"):
+                warn.append("%s: %d anotação(ões) de classe desconhecida não cabem em %s (perdem-se: a imagem fica com regiões não anotadas)" % (e["sha256"][:12], len(unknown), fmt))
+            doc = dict(doc, annotations=list(anns))
+            if unk_id is not None:
+                for u in unknown:
+                    b = _region_bbox(u["annotation"]) if u.get("annotation") else None
+                    if b:
+                        doc["annotations"].append({"id": "unk-" + u["annotation"]["id"], "type": "bbox", "bbox": b, "class": {"id": unk_id}, "ext": {"pk_unknown": True}})
+            extra = {"neg_category_ids": sorted(t for t, v in st.items() if v == "absent"),
+                     "not_exhaustive_category_ids": sorted(t for t, v in st.items() if v in ("partial", "conflict")),
+                     "pk_not_annotated_category_ids": sorted(t for t, v in st.items() if v == "not_annotated"),
+                     "pk_coverage": {str(t): v for t, v in st.items()}, "pk_unknown": len(unknown)}
         w, h = doc["image"].get("width"), doc["image"].get("height")
         if not w:
             info = F.image_info(src) if os.path.isfile(src) else {}
             w, h = info.get("width"), info.get("height")
-        by_split.setdefault(split, []).append({"file": fn, "src": src, "width": w, "height": h, "doc": doc, "sha256": e["sha256"]})
+        by_split.setdefault(split, []).append({"file": fn, "src": src, "width": w, "height": h, "doc": doc, "sha256": e["sha256"], "coverage": extra,
+                                               "unknown": (cov.get(e["sha256"]) or {}).get("unknown") if cov else None})
     img_dir = {"coco": "images", "yolo": "images", "voc": "JPEGImages", "labelme": "images", "images": "images", "pk": "images"}[fmt]
     n_ann, total = 0, sum(len(v) for v in by_split.values())
     k = 0
@@ -467,7 +587,7 @@ def ds_export(params, ctx, fetch=None):
                         a["mask"] = dict(a["mask"], counts=_mask_counts(a, fetch))
             ctx.progress(90.0 * k / max(1, total), "a preparar %s: %d/%d" % (split, k, total))
         if fmt == "coco":
-            w_, n = F.write_coco(out_root, split, lst, classes)
+            w_, n = F.write_coco(out_root, split, lst, classes + ([{"id": unk_id, "name": "_desconhecida", "pk_role": "unknown"}] if unk_id is not None else []))
         elif fmt == "yolo":
             w_, n = F.write_yolo(out_root, split, lst, classes, img_dir)
         elif fmt == "voc":
@@ -481,6 +601,12 @@ def ds_export(params, ctx, fetch=None):
                     if it["doc"]["annotations"]:
                         f.write(pka.doc_json(dict(it["doc"], image=dict(it["doc"]["image"], name="%s/%s/%s" % (img_dir, split, it["file"])))) + "\n")
             w_, n = [], sum(len(it["doc"]["annotations"]) for it in lst)
+            if cov is not None:
+                os.makedirs(os.path.join(out_root, "coverage"), exist_ok=True)
+                with open(os.path.join(out_root, "coverage", split + ".jsonl"), "w", encoding="utf-8") as f:
+                    for it in lst:
+                        f.write(json.dumps({"file": "%s/%s/%s" % (img_dir, split, it["file"]), "sha256": it["sha256"], "classes": (it["coverage"] or {}).get("pk_coverage", {}),
+                                            "unknown": it["unknown"] or []}, ensure_ascii=False) + "\n")
         else:
             w_, n = [], 0
         for msg in w_:
@@ -495,7 +621,9 @@ def ds_export(params, ctx, fetch=None):
                 json.dump({str(c["id"]): {"pk_id": c["pk_id"], "name": c["name"]} for c in classes}, f, ensure_ascii=False, indent=1)
     meta = {"kind": "pkio-export", "format": fmt, "created_at": _now(), "dataset": spec.get("dataset"), "version": spec.get("version"),
             "manifest_sha256": spec.get("manifest_sha256"), "classes": classes, "statuses": spec.get("statuses"),
-            "splits": {s: len(v) for s, v in by_split.items()}, "annotations": n_ann, "skipped_by_type": skipped}
+            "splits": {s: len(v) for s, v in by_split.items()}, "annotations": n_ann, "skipped_by_type": skipped,
+            "task": task, "completeness": comp, "excluded": excluded, "aggregate": spec.get("aggregate", False),
+            "coverage_note": "imagens sem anotação não são imagens sem objectos: ver neg_category_ids / not_exhaustive_category_ids / pk_not_annotated_category_ids (COCO) ou coverage/ (pk)"}
     with open(os.path.join(out_root, "pk_export.json"), "w", encoding="utf-8") as f:
         json.dump(meta, f, ensure_ascii=False, indent=1)
     if fmt == "pk":
@@ -521,7 +649,8 @@ def ds_export(params, ctx, fetch=None):
         target = os.path.join(out_dir, fname)
         shutil.copytree(out_root, target)
     res = {"format": fmt, "archive": arch, "file": os.path.basename(target), "images": total, "annotations": n_ann, "splits": meta["splits"],
-           "skipped_by_type": skipped, "warnings": warn[:200], "warnings_total": len(warn), "seconds": round(time.time() - t0, 1)}
+           "skipped_by_type": skipped, "warnings": warn[:200], "warnings_total": len(warn), "seconds": round(time.time() - t0, 1),
+           "task": task, "completeness": comp, "excluded": excluded}
     if os.path.isfile(target):
         res.update(size=os.path.getsize(target), sha256=S.sha256_file(target))
     ctx.log("exportação %s: %d imagens, %d anotações%s" % (fmt, total, n_ann, ", %d avisos" % len(warn) if warn else ""))

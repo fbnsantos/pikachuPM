@@ -98,11 +98,12 @@
   function itemRows(items, opts) {
     return `<div class="table-responsive"><table class="table table-sm align-middle small mb-1">
       <thead><tr><th>Nome original</th>${opts.coll ? '<th>Colecção</th>' : ''}${GF.map(k => `<th>${esc(ov.groups[k])}</th>`).join('')}<th>Frame</th><th>SHA-256</th><th class="text-end">Tamanho</th>
-        ${opts.split ? '<th>Split</th>' : ''}${opts.usage ? '<th title="Datasets em que está">Uso</th>' : ''}</tr></thead>
+        ${opts.split ? '<th>Split</th>' : ''}${opts.cov ? '<th title="Cobertura das anotações neste dataset">Cobertura</th>' : ''}${opts.usage ? '<th title="Datasets em que está">Uso</th>' : ''}</tr></thead>
       <tbody>${items.map(i => `<tr><td class="text-truncate" style="max-width:260px" title="${esc(i.name)}">${esc(i.name || '—')}</td>${opts.coll ? `<td>${esc(i.collection)}</td>` : ''}
         ${GF.map(k => `<td>${i[k] == null ? '<span class="ai-meta">—</span>' : esc(i[k])}</td>`).join('')}<td>${i.frame ?? ''}</td>
         <td><code title="${esc(i.sha256)}">${short(i.sha256)}</code></td><td class="text-end">${fmtB(i.size)}</td>
         ${opts.split ? `<td>${opts.edit ? `<select class="form-select form-select-sm py-0" style="width:auto" data-item-split="${i.id}">${Object.entries(ov.splits).map(([k, l]) => `<option value="${k}"${i.split === k ? ' selected' : ''}>${esc(l)}</option>`).join('')}</select>` : splitBadge(i.split)}</td>` : ''}
+        ${opts.cov ? `<td data-cov="${esc(i.sha256)}"><span class="ai-meta">…</span></td>` : ''}
         ${opts.usage ? `<td>${i.datasets ? `${i.datasets} ${i.locked ? '<i class="bi bi-lock" title="Numa versão publicada: agrupamento fixo"></i>' : ''}` : '<span class="ai-meta">0</span>'}</td>` : ''}</tr>`).join('')}</tbody></table></div>`;
   }
 
@@ -273,12 +274,131 @@
       ${d.description ? `<div class="small mb-1" style="white-space:pre-wrap">${esc(d.description)}</div>` : ''}${prov ? `<div class="small mb-1">${prov}</div>` : ''}
       <div class="small mb-2"><span class="ai-meta">Ontologia:</span> ${ont.length ? ont.map(c => `<span class="badge border text-dark me-1" style="background:${c.color ? esc(c.color) + '22' : 'transparent'}">
         ${c.color ? `<i class="bi bi-circle-fill" style="color:${esc(c.color)}"></i> ` : ''}${c.id}: ${esc(c.name)}${c.parent != null ? ` <span class="ai-meta">⊂ ${esc(ont.find(p => p.id === c.parent)?.name || c.parent)}</span>` : ''}</span>`).join('') : '<span class="ai-meta">sem classes</span>'}</div>
+      <div class="small mb-2"><a href="#/ontologies?dataset=${d.id}"><i class="bi bi-diagram-2"></i> hierarquia, aliases, sinónimos, atributos e correspondências</a></div>
+      ${d.aggregate ? '<div id="dsAgg" class="mb-3"><div class="ai-meta">A carregar as origens…</div></div>' : ''}
       <ul class="nav nav-tabs small">${ds.versions.map(x => `<li class="nav-item"><a class="nav-link${x.id === view.v ? ' active' : ''}" href="#/datasets?id=${d.id}&v=${x.id}">
         ${x.status === 'draft' ? '<i class="bi bi-pencil-square"></i> trabalho' : `<i class="bi bi-lock"></i> v${x.number}`}</a></li>`).join('')}
         ${!hasDraft && dcan('edit_refs') ? '<li class="nav-item ms-2"><button class="btn btn-sm btn-link" data-act="newDraft"><i class="bi bi-plus"></i> versão de trabalho</button></li>' : ''}</ul>
       <div class="pt-2">${v ? versionPanel(v, draft, ed) : '<div class="ai-meta">Sem versões.</div>'}</div>
+      <div id="dsCov" class="mt-2"></div>
       <div id="dsIo" class="mt-3"></div>`;
     loadIo({dataset_id: d.id});
+    if (d.aggregate) loadAgg();
+    if (data?.items?.length && !d.aggregate) loadCovBadges();
+  }
+  // ── cobertura das anotações: o que se sabe de cada imagem (não anotada ≠ sem objectos) ──
+  const COVB = {unlabeled: ['light text-dark border', 'não anotada'], partial: ['warning text-dark', 'parcial'], complete: ['success', 'completa'], empty: ['secondary', 'sem objectos']};
+  async function loadCovBadges() {
+    const shas = data.items.map(i => i.sha256);
+    let r;
+    try { r = await A.api('cov_items', null, {dataset_id: ds.dataset.id, images: shas.join(',')}); } catch (e) { return; }
+    el?.querySelectorAll('[data-cov]').forEach(td => {
+      const c = r.items[td.dataset.cov];
+      if (!c) return;
+      const b = COVB[c.status] || COVB.unlabeled;
+      td.innerHTML = `<span class="badge bg-${b[0]}" title="${c.explicit ? 'marcada por uma pessoa ou numa importação exaustiva' : 'implícita: só se sabe que há anotações'}">${b[1]}${c.explicit || c.status === 'unlabeled' ? '' : ' ?'}</span>`
+        + (c.absent ? ` <span class="ai-meta" title="classes verificadas ausentes">−${c.absent}</span>` : '');
+    });
+  }
+  async function covSummary() {
+    const box = el.querySelector('#dsCov');
+    box.innerHTML = '<div class="ai-meta">A calcular…</div>';
+    let s;
+    try { s = await A.api('cov_summary', null, {version_id: data.version.id}); } catch (e) { box.innerHTML = `<div class="text-danger small">${esc(e.message)}</div>`; return; }
+    const K = ['complete', 'partial', 'absent', 'not_annotated', 'conflict'];
+    const im = s.images;
+    box.innerHTML = `<div class="card card-body py-2 small"><b class="mb-1">Cobertura das anotações${s.aggregate ? ' (lida das origens pelas correspondências aceites)' : ''}</b>
+      <div class="mb-1">${im.total} imagem(ns): <b>${im.known}</b> com todas as classes completas ou verificadas ausentes · ${im.unlabeled} sem nenhuma anotação nem verificação
+        · ${im.with_unknown} com objectos de classe desconhecida · ${im.with_conflict} com conflitos${s.aggregate ? ` · ${im.multi_source} em várias origens` : ''}</div>
+      <div class="ai-meta mb-1">Uma imagem sem anotações <b>não</b> é uma imagem sem objectos: só conta como negativa para uma classe quando alguém a verificou ("ausente").
+        Na exportação: <b>strict</b> leva ${s.export_preview.strict}, <b>annotated</b> ${s.export_preview.annotated}, <b>all</b> ${s.export_preview.all}.</div>
+      <table class="table table-sm mb-0"><thead><tr><th>Classe</th>${K.map(k => `<th class="text-end">${esc(s.states[k])}</th>`).join('')}</tr></thead>
+        <tbody>${s.classes.map(c => `<tr><td>${esc(c.name)}${c.role !== 'object' ? ` <span class="ai-meta">(${esc(c.role)})</span>` : ''}</td>${K.map(k => `<td class="text-end${k === 'conflict' && c.states[k] ? ' text-danger fw-bold' : ''}">${c.states[k] || '<span class="ai-meta">0</span>'}</td>`).join('')}</tr>`).join('')}</tbody></table></div>`;
+  }
+  function covForm() {
+    const ont = (ds.dataset.ontology.classes || []).filter(c => (c.role || 'object') === 'object');
+    const n = data.total;
+    const body = A.modal('Marcar cobertura das anotações', `
+      <div class="small mb-2">Para ${esc(filterDesc())} (<b>${n}</b>) — declara o que foi verificado. Isto distingue "ninguém anotou" de "não há": só uma classe marcada
+        <b>ausente</b> (ou uma imagem <b>sem objectos</b>) conta como negativa. O servidor recusa contradições (ex.: "sem objectos" numa imagem com anotações).</div>
+      <select class="form-select form-select-sm mb-2" id="cfS">${Object.entries({partial: 'anotação parcial (indica as classes abaixo)', complete: 'anotação completa (todas as ocorrências de todas as classes)',
+        empty: 'verificada sem objectos', unlabeled: 'não anotada (repor)'}).map(([k, l]) => `<option value="${k}">${l}</option>`).join('')}</select>
+      <div id="cfC"><table class="table table-sm small mb-2"><thead><tr><th>Classe</th><th>completa</th><th>ausente</th><th>parcial</th><th>por saber</th></tr></thead>
+        <tbody>${ont.map(c => `<tr><td>${esc(c.name)}</td>${['complete', 'absent', 'partial', ''].map(k => `<td><input type="radio" name="cf${c.id}" value="${k}"${k === '' ? ' checked' : ''}></td>`).join('')}</tr>`).join('')}</tbody></table></div>
+      <div class="small mb-2">Tipos verificados: ${['bbox', 'polygon', 'mask', 'keypoints', 'classification'].map(t => `<label class="me-2"><input type="checkbox" data-ty="${t}"> ${t}</label>`).join('')}
+        <span class="ai-meta">(nenhum = todos)</span></div>
+      <input class="form-control form-control-sm mb-2" id="cfN" maxlength="300" placeholder="nota (opcional)">
+      <button class="btn btn-primary btn-sm" data-a="go">Marcar ${n} imagem(ns)</button> <span class="small" id="cfM"></span>`);
+    const sync = () => { body.querySelector('#cfC').classList.toggle('d-none', ['empty', 'unlabeled'].includes(body.querySelector('#cfS').value)); };
+    body.querySelector('#cfS').onchange = sync;
+    body.onclick = async ev => {
+      if (!ev.target.closest('[data-a="go"]')) return;
+      const st = body.querySelector('#cfS').value, cov = {status: st, complete: [], absent: [], partial: []};
+      if (!['empty', 'unlabeled'].includes(st)) ont.forEach(c => { const v = body.querySelector(`[name="cf${c.id}"]:checked`)?.value; if (v) cov[v].push(c.id); });
+      const ty = [...body.querySelectorAll('[data-ty]')].filter(i => i.checked).map(i => i.dataset.ty);
+      if (ty.length) cov.types = ty;
+      if (body.querySelector('#cfN').value.trim()) cov.note = body.querySelector('#cfN').value.trim();
+      const out = body.querySelector('#cfM');
+      try {
+        const r = await A.api('cov_set', {dataset_id: ds.dataset.id, version_id: data.version.id, filter: filt, coverage: cov});
+        out.className = r.refused_total ? 'small text-warning' : 'small text-success';
+        out.innerHTML = `${r.set} marcada(s), ${r.unchanged} sem alterações${r.refused_total ? `, <b>${r.refused_total} recusada(s)</b>: ${r.refused.slice(0, 5).map(x => esc(x.why)).join('; ')}` : ''}`;
+        loadCovBadges();
+      } catch (e) { out.className = 'small text-danger'; out.textContent = e.message; }
+    };
+  }
+  // ── dataset agregado: origens e correspondências ──
+  let agg = null;
+  async function loadAgg() {
+    const box = el.querySelector('#dsAgg');
+    try { agg = await A.api('agg_get', null, {dataset_id: ds.dataset.id, version_id: view.v}); } catch (e) { box.innerHTML = `<div class="text-danger small">${esc(e.message)}</div>`; return; }
+    const ed = agg.can_edit;
+    box.innerHTML = `<div class="card card-body py-2 small"><div class="d-flex align-items-center mb-1"><b><i class="bi bi-intersect"></i> Dataset agregado</b>
+        <span class="ai-meta ms-2">imagens por referência às origens (sem cópias); anotações lidas das origens pelas correspondências aceites — as originais não mudam</span>
+        ${ed ? '<button class="btn btn-sm btn-outline-primary ms-auto" data-act="aggAdd"><i class="bi bi-plus"></i> Acrescentar origem</button>' : ''}</div>
+      ${agg.snapshot ? `<div class="ai-meta mb-1">Versão publicada: origens, correspondências e anotações como estavam em ${esc(agg.snapshot.as_of)}${agg.snapshot.conflicts_accepted ? ' · <span class="text-danger">publicada com conflitos aceites</span>' : ''}.</div>` : ''}
+      ${agg.adopted ? `<div class="ai-meta mb-1">Ontologia: <a href="#/ontologies?id=${agg.adopted.ontology_id}">${esc(agg.adopted.name)}</a> r${agg.adopted.revision}</div>` : ''}
+      ${agg.sources.length ? `<table class="table table-sm align-middle mb-1"><thead><tr><th>Origem</th><th>Versões</th><th class="text-end">Imagens</th><th>Anotações</th><th>Correspondência</th>${ed ? '<th></th>' : ''}</tr></thead>
+        <tbody>${agg.sources.map(s => `<tr><td>${s.kind === 'collection' ? `<i class="bi bi-images"></i> ${esc(s.name)} <span class="ai-meta">colecção, sem anotações</span>` : `<a href="#/datasets?id=${s.dataset_id}">${esc(s.name)}</a>`}</td>
+          <td>${s.versions ? s.versions.map(x => 'v' + x).join(', ') : ''}</td><td class="text-end">${s.images}</td>
+          <td>${s.annotation_types ? Object.entries(s.annotation_types).map(([k, x]) => `${esc(k)} ${x}`).join(', ') || '<span class="ai-meta">nenhuma</span>' : ''}</td>
+          <td>${s.kind === 'collection' ? '' : s.mapping ? `<a href="#/ontologies?map=${s.mapping.id}">${s.mapping.stats.accepted} aceites</a>${s.pending_classes ? ` · <span class="text-warning">${s.pending_classes} por decidir (ficam desconhecidas)</span>` : ''}${s.errors ? ` · <span class="text-danger">${s.errors} conflito(s)</span>` : ''}`
+            : `<span class="text-warning">sem correspondência — tudo como classe desconhecida</span>${agg.can_map ? ` <button class="btn btn-sm btn-link p-0" data-act="aggMap" data-id="${s.dataset_id}">criar</button>` : ''}`}</td>
+          ${ed ? `<td><button class="btn btn-sm btn-link text-danger p-0" data-act="aggRm" data-src="${s.kind === 'collection' ? 'c' + s.collection_id : 'd' + s.dataset_id}" title="Retirar a origem desta versão de trabalho"><i class="bi bi-x-lg"></i></button></td>` : ''}</tr>`).join('')}</tbody></table>
+        ${agg.multi_source_images ? `<div class="ai-meta">${agg.multi_source_images} imagem(ns) em mais de uma origem: uma só entrada; as anotações de todas as origens juntam-se.</div>` : ''}`
+        : '<div class="ai-meta">Sem origens. Acrescenta versões publicadas de datasets ou colecções.</div>'}</div>`;
+  }
+  async function aggAddForm() {
+    const dss = ov.datasets.filter(x => x.id !== ds.dataset.id && x.latest && !x.aggregate);
+    const body = A.modal('Acrescentar origem ao agregado', `
+      <div class="small mb-2">As imagens entram por referência (uma por SHA-256, mesmo que venham de várias origens). Uma origem dataset tem de ser uma versão <b>publicada</b> (imutável);
+        uma colecção traz imagens sem anotação (ficam "não anotadas", não negativas).</div>
+      <div class="row g-2"><div class="col-12"><select class="form-select form-select-sm" id="agS">${dss.map(x => `<option value="d${x.id}">${esc(x.name)} (dataset, ${esc(x.project)})</option>`).join('')}
+        ${ov.collections.map(c => `<option value="c${c.id}">${esc(c.name)} (colecção)</option>`).join('')}</select></div>
+        <div class="col-md-6" id="agVw"><label class="form-label small mb-0">Versão</label><select class="form-select form-select-sm" id="agV"></select></div>
+        <div class="col-md-6"><label class="form-label small mb-0">Split no agregado</label><select class="form-select form-select-sm" id="agSp"><option value="keep">manter o da origem</option>
+          ${Object.entries(ov.splits).map(([k, l]) => `<option value="${k}">${esc(l)}</option>`).join('')}</select></div>
+        <div class="col-12"><button class="btn btn-primary btn-sm" data-a="go">Acrescentar</button> <span class="small" id="agM"></span></div></div>`);
+    const sel = body.querySelector('#agS'), vs = body.querySelector('#agV');
+    const sync = async () => {
+      const v = sel.value;
+      body.querySelector('#agVw').classList.toggle('d-none', v[0] !== 'd');
+      if (v[0] !== 'd') return;
+      vs.innerHTML = '<option>…</option>';
+      try { const g = await A.api('dataset_get', null, {id: +v.slice(1)}); vs.innerHTML = g.versions.filter(x => x.status === 'published').map(x => `<option value="${x.id}">v${x.number}</option>`).join(''); }
+      catch (e) { vs.innerHTML = ''; }
+    };
+    sel.onchange = sync; sync();
+    body.onclick = async ev => {
+      if (!ev.target.closest('[data-a="go"]')) return;
+      const v = sel.value, out = body.querySelector('#agM'), split = body.querySelector('#agSp').value;
+      const req = v[0] === 'd' ? {source_version_id: +vs.value} : {collection_id: +v.slice(1), split: split === 'keep' ? 'none' : split};
+      try {
+        const r = await A.api('agg_source_add', Object.assign({dataset_id: ds.dataset.id, split}, req));
+        A.closeModal(); await loadDs();
+        msg(`${r.added} imagem(ns) nova(s), ${r.already} já no agregado` + (v[0] === 'd' && !r.mapping_id ? ' · falta a correspondência das classes (pede a um gestor)' : ''), 'ok');
+      } catch (e) { out.className = 'small text-danger'; out.textContent = e.message; }
+    };
   }
   function versionPanel(v, draft, ed) {
     const base = v.base_version_id ? ds.versions.find(x => x.id === v.base_version_id) : null;
@@ -289,21 +409,23 @@
           <div class="mt-1"><span class="ai-meta">Manifesto:</span> <code>s3:ai-datasets/${esc(v.manifest_key)}</code> <button class="btn btn-sm btn-link p-0" data-copy="s3:ai-datasets/${esc(v.manifest_key)}" title="Copiar a referência (entrada de uma tarefa)"><i class="bi bi-clipboard"></i></button>
             · ${fmtB(v.manifest_size)} · SHA-256 <code title="${esc(v.manifest_sha256)}">${short(v.manifest_sha256)}</code>
             ${v.leakage?.blocking ? ' · <span class="badge bg-danger">publicada com fugas aceites</span>' : ''}</div></div>`;
-    const acts = draft ? (ed ? `<button class="btn btn-sm btn-outline-primary" data-act="addFrom"><i class="bi bi-plus"></i> Acrescentar imagens</button>
+    const covBtn = `<button class="btn btn-sm btn-outline-secondary" data-act="covSum" title="Por classe: completa, parcial, verificada ausente, não anotada, em conflito"><i class="bi bi-ui-checks-grid"></i> Cobertura</button>
+        ${!ds.dataset.aggregate && dcan('annotate') && !ds.dataset.via && data.total ? `<button class="btn btn-sm btn-outline-secondary" data-act="covSet"><i class="bi bi-check2-square"></i> Marcar cobertura</button>` : ''}`;
+    const acts = draft ? (ed ? `${ds.dataset.aggregate ? '' : '<button class="btn btn-sm btn-outline-primary" data-act="addFrom"><i class="bi bi-plus"></i> Acrescentar imagens</button>'}
         <button class="btn btn-sm btn-outline-primary" data-act="autoSplit"><i class="bi bi-diagram-3"></i> Divisão automática</button>
         ${data.total ? `<button class="btn btn-sm btn-outline-secondary" data-act="setSplit"><i class="bi bi-arrow-left-right"></i> Mudar split</button>
         <button class="btn btn-sm btn-outline-danger" data-act="rmMembers"><i class="bi bi-x-lg"></i> Retirar</button>` : ''}
         ${dcan('publish') ? `<button class="btn btn-sm btn-success" data-act="publish"${data.counts.total ? '' : ' disabled'}><i class="bi bi-lock"></i> Publicar</button>` : '<span class="ai-meta">publicar: pede a um gestor do projecto</span>'}
-        <button class="btn btn-sm btn-outline-secondary" data-act="discard" title="Descartar a versão de trabalho"><i class="bi bi-trash"></i></button>` : '')
+        <button class="btn btn-sm btn-outline-secondary" data-act="discard" title="Descartar a versão de trabalho"><i class="bi bi-trash"></i></button>` : '') + covBtn
       : `<button class="btn btn-sm btn-outline-primary" data-act="ioExport"><i class="bi bi-box-arrow-up"></i> Exportar</button>
         <a class="btn btn-sm btn-outline-secondary" href="api/aiimage.php?action=ds_manifest&version_id=${v.id}"><i class="bi bi-download"></i> Manifesto</a>
         <button class="btn btn-sm btn-outline-secondary" data-act="verify"><i class="bi bi-patch-check"></i> Verificar</button>
-        ${!ds.versions.some(x => x.status === 'draft') && dcan('edit_refs') ? `<button class="btn btn-sm btn-outline-primary" data-act="draftFrom"><i class="bi bi-pencil-square"></i> Nova versão de trabalho a partir desta</button>` : ''}`;
+        ${!ds.versions.some(x => x.status === 'draft') && dcan('edit_refs') ? `<button class="btn btn-sm btn-outline-primary" data-act="draftFrom"><i class="bi bi-pencil-square"></i> Nova versão de trabalho a partir desta</button>` : ''}${covBtn}`;
     return `${head}${countsBar(data.counts)}<div class="mt-2">${leakBox(data.leakage, v)}</div>
       <div class="d-flex flex-wrap gap-2 align-items-center mb-2">${acts}<span id="dsMsg" class="small"></span></div>
       ${filterBar(data.facets, true, data.collections)}
       <div class="d-flex align-items-center mb-1"><b class="small">${data.total} imagem(ns)${Object.keys(filt).length ? ' no filtro' : ''}</b><span class="ms-auto">${pager(data.total)}</span></div>
-      ${data.items.length ? itemRows(data.items, {split: true, coll: data.collections.length > 1, edit: ed}) : `<div class="ai-meta">${draft ? 'Sem imagens. Usa "Acrescentar imagens" (de uma colecção ou de uma versão publicada) ou, numa colecção, "Acrescentar a um dataset".' : 'Sem imagens.'}</div>`}`;
+      ${data.items.length ? itemRows(data.items, {split: true, coll: data.collections.length > 1, edit: ed, cov: !ds.dataset.aggregate}) : `<div class="ai-meta">${draft ? 'Sem imagens. Usa "Acrescentar imagens" (de uma colecção ou de uma versão publicada) ou, numa colecção, "Acrescentar a um dataset".' : 'Sem imagens.'}</div>`}`;
   }
   function dsForm(d) {
     const projects = ov.projects.filter(p => p.can_edit && p.status === 'active');
@@ -319,7 +441,7 @@
         <div class="col-12"><label class="form-label small mb-0">Descrição</label><textarea class="form-control form-control-sm" name="description" rows="2" maxlength="4000">${esc(d?.description || '')}</textarea></div>
         <div class="col-12"><label class="form-label small mb-0">Ontologia — uma classe por linha: <code>id;nome;#cor;id-da-mãe</code> (só o nome é obrigatório)</label>
           <textarea class="form-control form-control-sm font-monospace" name="ontology" rows="5" placeholder="0;videira;#22aa44&#10;1;cacho;#aa0044;0&#10;folha">${esc(ontTxt)}</textarea>
-          <div class="ai-meta">os ids são os índices das classes nas anotações; não os mudes depois de anotar</div></div>
+          <div class="ai-meta">os ids são os índices das classes nas anotações; não os mudes depois de anotar. Hierarquia, aliases, sinónimos, atributos e relações: página <a href="#/ontologies${d ? '?dataset=' + d.id : ''}">Ontologies</a> (mantêm-se ao guardar aqui)</div></div>
         <div class="col-12 small fw-semibold mt-1">Proveniência</div>
         ${Object.entries(ov.provenance_fields).map(([k, l]) => `<div class="${k === 'notes' || k === 'citation' ? 'col-12' : 'col-md-6'}"><label class="form-label small mb-0">${esc(l)}</label>
           <input class="form-control form-control-sm" data-prov="${k}" value="${esc(pv[k] || '')}"></div>`).join('')}
@@ -329,6 +451,7 @@
       if (!ev.target.closest('[data-a="save"]')) return;
       const f = body.querySelector('#dsF'), provenance = {};
       body.querySelectorAll('[data-prov]').forEach(i => { if (i.value.trim()) provenance[i.dataset.prov] = i.value; });
+      const oldC = Object.fromEntries((d?.ontology?.classes || []).map(c => [c.id, c]));
       const classes = f.ontology.value.split('\n').map(l => l.trim()).filter(Boolean).map(l => {
         const p = l.split(';').map(s => s.trim());
         if (p.length === 1) return {name: p[0]};
@@ -336,11 +459,15 @@
         if (p[0] !== '') c.id = /^\d+$/.test(p[0]) ? +p[0] : p[0];
         if (p[2]) c.color = p[2];
         if (p[3] !== undefined && p[3] !== '') c.parent = /^\d+$/.test(p[3]) ? +p[3] : p[3];
+        const o = oldC[c.id];   // aliases, sinónimos, atributos, papel e descrição editam-se na página Ontologies: mantêm-se
+        if (o) ['aliases', 'synonyms', 'attributes', 'role', 'description'].forEach(k => { if (o[k] !== undefined) c[k] = o[k]; });
         return c;
       });
+      const ids = new Set(classes.map(c => c.id));
+      const relations = (d?.ontology?.relations || []).filter(r => ids.has(r.from) && ids.has(r.to));
       try {
         const r = await A.api('dataset_save', Object.assign({id: d?.id || 0, project_id: d ? 0 : +f.project_id.value, name: f.name.value, modality: f.modality.value,
-          tags: f.tags.value, description: f.description.value, provenance, ontology: {classes}}, f.owner_id ? {owner_id: +f.owner_id.value} : {}));
+          tags: f.tags.value, description: f.description.value, provenance, ontology: relations.length ? {classes, relations} : {classes}}, f.owner_id ? {owner_id: +f.owner_id.value} : {}));
         A.closeModal(); ov = await A.api('ds_overview');
         if (d) loadDs(); else A.go('datasets', {id: r.id});
       } catch (e) { body.querySelector('#dsFMsg').textContent = e.message; }
@@ -410,13 +537,16 @@
       ${c.none ? `<div class="alert alert-warning small py-2">${c.none} imagem(ns) sem split: atribui-as ou retira-as antes de publicar.</div>` : ''}
       ${l.blocking ? `<div class="alert alert-danger small py-2">Há fugas de dados entre splits no agrupamento escolhido.
         <div class="form-check mt-1"><input class="form-check-input" type="checkbox" id="dsAccept"><label class="form-check-label" for="dsAccept">publicar mesmo assim (fica registado no manifesto e na auditoria)</label></div></div>` : ''}
+      ${ds.dataset.aggregate ? `<div class="alert alert-info small py-2">Agregado: o manifesto regista as origens, as versões e as correspondências usadas; a versão publicada lê as anotações como estão agora.
+        Se houver conflitos de correspondência por resolver a publicação é recusada.
+        <div class="form-check mt-1"><input class="form-check-input" type="checkbox" id="dsAcceptC"><label class="form-check-label" for="dsAcceptC">publicar mesmo com conflitos (as classes em conflito ficam como desconhecidas; fica registado)</label></div></div>` : ''}
       <label class="form-label small mb-0">Notas da versão</label><textarea class="form-control form-control-sm mb-2" id="dsNotes" rows="3" maxlength="2000"></textarea>
       <button class="btn btn-success btn-sm" data-a="go"${c.none ? ' disabled' : ''}><i class="bi bi-lock"></i> Publicar</button> <span class="small text-danger" id="dsPMsg"></span>`, 'sm');
     body.onclick = async ev => {
       if (!ev.target.closest('[data-a="go"]')) return;
       const b = ev.target.closest('button'); b.disabled = true;
       try {
-        const r = await A.api('ds_publish', {version_id: v.id, notes: body.querySelector('#dsNotes').value, accept_leakage: !!body.querySelector('#dsAccept')?.checked});
+        const r = await A.api('ds_publish', {version_id: v.id, notes: body.querySelector('#dsNotes').value, accept_leakage: !!body.querySelector('#dsAccept')?.checked, accept_conflicts: !!body.querySelector('#dsAcceptC')?.checked});
         A.closeModal(); ov = await A.api('ds_overview'); filt = {}; page = 0;
         view.v = v.id;   // a versão de trabalho passa a ser a publicada (mesmo id: o endereço não muda)
         await loadDs(); msg(`v${r.number} publicada · ${r.ref}`, 'ok');
@@ -648,6 +778,13 @@
         <div class="col-md-4"><label class="form-label small mb-0">Formato</label><select class="form-select form-select-sm" name="format">${['coco', 'yolo', 'voc', 'labelme', 'images', 'pk'].map(k => `<option value="${k}">${esc(FMT[k])}</option>`).join('')}</select></div>
         <div class="col-md-4"><label class="form-label small mb-0">Arquivo</label><select class="form-select form-select-sm" name="archive"><option value="zip">ZIP</option><option value="tar.gz">TAR.GZ</option><option value="none">pasta (sem arquivo)</option></select></div>
         <div class="col-md-4"><label class="form-label small mb-0">Servidor</label><select class="form-select form-select-sm" name="server_id"><option value="">qualquer com pkio</option>${srv.map(s => `<option value="${s.id}">${esc(s.name)}</option>`).join('')}</select></div>
+        <div class="col-md-6"><label class="form-label small mb-0">Imagens a incluir</label><select class="form-select form-select-sm" name="completeness">
+          <option value="auto">automático (strict em YOLO/VOC/LabelMe, annotated em COCO)</option><option value="strict">strict — só as totalmente conhecidas (todas as classes completas ou verificadas ausentes)</option>
+          <option value="annotated">annotated — as que têm alguma anotação ou verificação</option><option value="all">all — todas</option></select></div>
+        <div class="col-md-6"><label class="form-label small mb-0">Tarefa</label><select class="form-select form-select-sm" name="task"><option value="any">qualquer</option><option value="detect">detecção (caixas; polígonos convertidos)</option>
+          <option value="segment">segmentação (polígonos e máscaras)</option><option value="classify">classificação</option></select></div>
+        <div class="col-12 ai-meta">Formatos como YOLO e VOC não sabem dizer "não anotada": uma imagem sem anotações seria lida como sem objectos. Por isso, por omissão, só entram as imagens totalmente conhecidas;
+          no COCO vão os campos neg_category_ids / not_exhaustive_category_ids e as regiões de classe desconhecida como <code>_desconhecida</code> (iscrowd).</div>
         <div class="col-12 small">Anotações: ${['pending', 'validated', 'rejected'].map(k => `<label class="me-3"><input type="checkbox" data-st="${k}"${k !== 'rejected' ? ' checked' : ''}> ${({pending: 'por rever', validated: 'validadas', rejected: 'rejeitadas'})[k]}</label>`).join('')}</div>
         <div class="col-12 small"><label class="me-3"><input type="checkbox" name="include_images" checked> incluir as imagens</label>
           <label data-yolo class="d-none"><input type="checkbox" name="yolo_remap"> renumerar as classes 0…n-1 só no ficheiro YOLO (com tabela de correspondência)</label></div>
@@ -669,9 +806,9 @@
       const out = body.querySelector('#exMsg');
       const statuses = [...body.querySelectorAll('[data-st]')].filter(i => i.checked).map(i => i.dataset.st);
       try {
-        const r = await A.api('io_export', {version_id: v.id, format: f.format.value, archive: f.archive.value, include_images: f.include_images.checked, yolo_remap: f.yolo_remap.checked, statuses, server_id: +f.server_id.value || 0});
+        const r = await A.api('io_export', {version_id: v.id, format: f.format.value, archive: f.archive.value, include_images: f.include_images.checked, yolo_remap: f.yolo_remap.checked, statuses, server_id: +f.server_id.value || 0, completeness: f.completeness.value, task: f.task.value});
         A.closeModal();
-        msg(`Exportação criada (${r.annotations} anotações)` + (r.warning ? ' — ' + r.warning : ''), 'ok');
+        msg(`Exportação criada (${r.annotations} anotações; ${r.coverage ? `${r.coverage.known} imagens totalmente conhecidas, ${r.coverage.partial} parciais, ${r.coverage.unlabeled} não anotadas` : ''}${r.unknown_annotations ? `, ${r.unknown_annotations} de classe desconhecida` : ''})` + (r.warning ? ' — ' + r.warning : ''), 'ok');
         loadIo({dataset_id: ds.dataset.id});
       } catch (e) { out.className = 'small text-danger'; out.textContent = e.message; }
     };
@@ -690,6 +827,18 @@
     if (!b) return;
     const v = data?.version;
     switch (b.dataset.act) {
+      case 'covSum': return covSummary();
+      case 'covSet': return covForm();
+      case 'aggAdd': return aggAddForm();
+      case 'aggMap':
+        try { const r = await post('map_create', {source_dataset_id: +b.dataset.id, target_kind: 'dataset', target_id: ds.dataset.id}); A.go('ontologies', {map: r.id}); } catch (e) {}
+        return;
+      case 'aggRm': {
+        const s = b.dataset.src;
+        if (!confirm('Retirar esta origem da versão de trabalho do agregado? As imagens que só ela tinha saem do agregado (as origens não mudam).')) return;
+        try { await post('agg_source_remove', Object.assign({dataset_id: ds.dataset.id}, s[0] === 'd' ? {source_dataset_id: +s.slice(1)} : {collection_id: +s.slice(1)})); await loadDs(); } catch (e) {}
+        return;
+      }
       case 'ioImport': return ioImportForm();
       case 'ioExport': return ioExportForm(v);
       case 'ioReport': return ioReport(+b.dataset.id);

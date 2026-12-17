@@ -150,6 +150,10 @@ API (`api/aiimage.php?action=…`):
 | `an_doc` | GET | `dataset_id`, `image` | documento canónico da imagem + SHA-256 (exportação estável) |
 | `an_history` | GET | `dataset_id`, `id` | todas as revisões |
 
+### Cobertura: o que a ausência de anotações (não) quer dizer
+
+O documento lista as anotações que existem; **não** diz que não há mais objectos. Uma imagem sem anotações é *não anotada*, não *sem objectos*. O PK guarda à parte, por dataset e imagem, a **cobertura** (`aiimg_an_coverage`, revisões imutáveis): `unlabeled`, `partial`, `complete` (todas as ocorrências das classes de objectos) ou `empty` (verificada sem objectos), e por classe `complete`/`absent`/`partial`, com os tipos verificados. Só uma pessoa (`cov_set`) ou uma importação declarada exaustiva a definem; o servidor recusa contradições ("sem objectos" com anotações, classe ausente mas anotada). Na exportação vai em `request/coverage.jsonl` e decide que imagens entram e com que campos (ver `AIIMAGE_ARCHITECTURE.md` §4.19). Num dataset agregado, as anotações das origens lêem-se com ids `s<dataset>.<id>` e `ext.pk_aggregate` (dataset, id e revisão originais, classe original, relação da correspondência) — o documento gravado na origem não muda.
+
 ## 6. Versões do schema e compatibilidade
 
 - **`schema_version` = `"<principal>.<secundária>"`**.

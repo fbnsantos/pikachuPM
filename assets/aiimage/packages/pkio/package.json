@@ -1,6 +1,6 @@
 {
   "name": "pkio",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Importação e exportação de datasets (COCO, YOLO, Pascal VOC, LabelMe, só imagens) a partir de pastas do servidor, MinIO, S3, ZIP/TAR e Git/LFS, com relatório de duplicados, ficheiros inválidos e anotações inconsistentes. Só biblioteca padrão.",
   "requires": {"python": "3.6", "agent": "2.7.0", "min_free_mb": 50},
   "plugins": {
@@ -26,12 +26,14 @@
     },
     "ds_export": {
       "module": "pkio", "function": "ds_export", "kind": "plugin", "runtime": "python",
-      "description": "Exporta uma versão publicada de um dataset para COCO, YOLO, Pascal VOC, LabelMe, só imagens ou o formato interno",
+      "description": "Exporta uma versão publicada de um dataset (ou agregado) para COCO, YOLO, Pascal VOC, LabelMe, só imagens ou o formato interno, respeitando a cobertura das anotações",
       "params": {
         "format": {"type": "enum", "values": ["coco", "yolo", "voc", "labelme", "images", "pk"], "default": "coco"},
         "archive": {"type": "enum", "values": ["zip", "tar.gz", "none"], "default": "zip"},
         "include_images": {"type": "bool", "default": true},
-        "yolo_remap": {"type": "bool", "default": false, "description": "renumerar as classes 0…n-1 só no ficheiro YOLO (com tabela de correspondência)"}
+        "yolo_remap": {"type": "bool", "default": false, "description": "renumerar as classes 0…n-1 só no ficheiro YOLO (com tabela de correspondência)"},
+        "completeness": {"type": "enum", "values": ["auto", "strict", "annotated", "all"], "default": "auto", "description": "imagens a incluir: strict = só as que têm todas as classes completas ou verificadas ausentes; annotated = as que têm alguma anotação ou verificação; all = todas; auto = strict em YOLO/VOC/LabelMe, annotated em COCO"},
+        "task": {"type": "enum", "values": ["any", "detect", "segment", "classify"], "default": "any", "description": "tipos de anotação que contam (detect: caixas, polígonos convertidos; segment: polígonos e máscaras; classify: etiquetas da imagem)"}
       },
       "resources": {"cpus": 1, "mem_mb": 2048},
       "timeout": 604800

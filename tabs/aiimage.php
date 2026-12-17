@@ -21,7 +21,7 @@ $AIIMG_NAV = [
         'tasks'      => ['Tasks & Review', 'kanban', ['file' => true, 'ctx' => true, 'desc' => 'Tarefas de anotação: distribuir imagens, estados, revisão, propostas automáticas, progresso e qualidade, publicar a versão revista.']],
     ],
     'INTELLIGENCE' => [
-        'models'          => ['Models', 'boxes', ['ctx' => true, 'desc' => 'Registo de modelos, versões, métricas e pesos.']],
+        'models'          => ['Models', 'boxes', ['file' => true, 'desc' => 'Registo de modelos, versões, métricas e pesos.']],
         'assistant'       => ['AI Assistant', 'chat-dots', ['ctx' => true, 'desc' => 'Assistente para explorar dados, sugerir anotações e configurar treinos.']],
         'active-learning' => ['Active Learning', 'arrow-repeat', ['desc' => 'Selecção das imagens mais informativas para anotar a seguir.']],
         'pipelines'       => ['Pipelines', 'diagram-3', ['collapse' => true, 'desc' => 'Pipeline Builder: encadear pré-processamento, treino, avaliação e exportação.']],

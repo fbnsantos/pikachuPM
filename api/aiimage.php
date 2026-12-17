@@ -54,6 +54,7 @@ require_once __DIR__ . '/aiimage_media.php';         // derivados de imagens (pk
 require_once __DIR__ . '/aiimage_context.php';       // contexto de trabalho (projecto, dataset, versão, servidor) por utilizador
 require_once __DIR__ . '/aiimage_explorer.php';      // Data Explorer: pesquisa, facetas, tags, selecções, comparação, subconjuntos, semelhança
 require_once __DIR__ . '/aiimage_studio.php';        // Annotation Studio: edição por imagem, concorrência, histórico
+require_once __DIR__ . '/aiimage_models.php';        // Model Registry: modelos assinados, comandos para os agentes (Model Runtime)
 require_once __DIR__ . '/aiimage_workflow.php';      // Workflow colaborativo: tarefas, estados, revisão, propostas, indicadores, publicação
 
 function ai_err(int $code, string $msg): void {
@@ -623,7 +624,7 @@ try {
 
 // ── Schema ───────────────────────────────────────────────────────
 // Só corre quando AI_SCHEMA muda (sobe-o ao alterar tabelas/colunas abaixo); o normal é uma consulta por pedido.
-const AI_SCHEMA = '21';
+const AI_SCHEMA = '22';
 $aiSchemaOk = false;
 try { $aiSchemaOk = $pdo->query("SELECT v FROM aiimg_settings WHERE k='schema'")->fetchColumn() === AI_SCHEMA; } catch (PDOException $e) {}
 if (!$aiSchemaOk) {
@@ -937,6 +938,7 @@ ai_md_schema($pdo);   // derivados de imagens (schema 16)
 ai_cx_schema($pdo);   // preferências por utilizador: contexto de trabalho (schema 17)
 ai_ex_schema($pdo);   // Data Explorer: tags, selecções, índices de semelhança (schema 18)
 ai_as_schema($pdo);   // Annotation Studio: quem está a editar, gravações (schema 19)
+ai_mr_schema($pdo);   // Model Registry: modelos, versões assinadas, pedidos aos agentes (schema 22)
 ai_wf_schema($pdo);   // Workflow de anotação e revisão: tarefas, itens, eventos, comentários (schema 20)
 $pdo->prepare("REPLACE INTO aiimg_settings (k, v) VALUES ('schema', ?)")->execute([AI_SCHEMA]);
 }
@@ -1141,7 +1143,7 @@ function ai_norm_metrics($m): ?array {
                         array_slice(array_values($m['gpu_procs']), 0, 30)))) : null,
     ];
 }
-const AI_FEATURES = ['packages', 'plugins', 'delta', 'inventory', 'maintenance', 'reserve', 'recipes', 'jobs', 'executor', 'log_inc', 'services', 'objstore'];
+const AI_FEATURES = ['packages', 'plugins', 'delta', 'inventory', 'maintenance', 'reserve', 'recipes', 'jobs', 'executor', 'log_inc', 'services', 'objstore', 'modelrt'];
 const AI_SLOW = ['packages', 'plugins', 'storage', 'models', 'install', 'services', 'objstore'];   // + inventory (coluna própria)
 function ai_norm_reserve($r): ?array {
     if (!is_array($r) || !$r) return null;
@@ -1252,6 +1254,7 @@ function ai_norm_runtime(array $in): array {
                        'ms' => ai_n($in['objstore']['ms'] ?? null, 0, 600000), 'at' => ai_n($in['objstore']['at'] ?? null, 0),
                        'cache' => is_array($in['objstore']['cache'] ?? null) ? ['bytes' => ai_n($in['objstore']['cache']['bytes'] ?? null, 0), 'files' => ai_n($in['objstore']['cache']['files'] ?? null, 0),
                                                                                  'max' => ai_n($in['objstore']['cache']['max'] ?? null, 0)] : null] : null,
+        'modelrt' => ai_mr_norm_report($in['modelrt'] ?? null),
         'release' => ['current' => ai_ver($r['current'] ?? null), 'previous' => ai_ver($r['previous'] ?? null), 'pending' => ai_ver($r['pending'] ?? null),
                       'deferred' => ai_ver($r['deferred'] ?? null),
                       'failed' => array_values(array_filter(array_map('ai_ver', array_slice(is_array($r['failed'] ?? null) ? $r['failed'] : [], 0, 20))))],
@@ -2457,6 +2460,8 @@ if (str_starts_with($action, 'agent_')) {
             }
         }
     }
+    // Model Runtime: pedidos do Registry e relatórios (só agentes 2.8+)
+    if (in_array('modelrt', $feat, true) && empty($in['status_only'])) ai_mr_poll($pdo, $s, ai_mr_norm_report($in['modelrt'] ?? null), $res);
     // Job Manager distribuído: reconciliação dos relatórios, cancelamentos e atribuições (só agentes 2.4+)
     if (in_array('jobs', $feat, true) && empty($in['status_only'])) {
         ai_jobs_expire($pdo);
@@ -3133,6 +3138,10 @@ if ($action === 'md_get') {   // GET ?s=<sha256>&v=orig|thumb|preview|webp|tiles
     if (!$scfg['enabled']) ai_err(409, 'Armazenamento não configurado.');
     ai_md_deliver($pdo, $plan, $scfg, $secret, $mcfg);
     exit;
+}
+if (in_array($action, AI_MR_ACTIONS, true)) {
+    try { ai_json(ai_mr_api($pdo, $action, $method, $uid, $isAdmin, $method === 'POST' ? ai_body() : [], $_GET, ai_names($pdo))); }
+    catch (AiPjError $e) { ai_err($e->getCode(), $e->getMessage()); }
 }
 if (in_array($action, AI_MD_ACTIONS, true) || in_array($action, AI_EX_ACTIONS, true) || in_array($action, AI_AS_ACTIONS, true) || in_array($action, AI_WF_ACTIONS, true)) {
     try {

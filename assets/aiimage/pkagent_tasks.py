@@ -946,8 +946,15 @@ def running_jobs():
 
 
 def busy_info(metrics):
-    jobs = running_jobs()
+    # os servidores de modelo (Model Runtime) são serviços residentes: não contam como «ocupado» (reiniciar o agente não
+    # lhes toca — são processos próprios — e adiar para sempre as actualizações por terem um modelo em VRAM seria absurdo)
+    import pkagent_modelrt
+    mj = pkagent_modelrt.model_jobs()
+    jobs = [j for j in running_jobs() if j.get("id") not in mj]
     gp = metrics.gpu_procs()
+    roots = pkagent_modelrt.owned_pids() if mj else set()
+    if roots:
+        gp = [p for p in gp if not (p.get("pid") and pkagent_modelrt.under(int(p["pid"]), roots))]
     per = {}
     for p in gp:
         if p.get("gpu") is not None:

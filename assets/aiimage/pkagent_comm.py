@@ -19,6 +19,7 @@ import pkagent_executor
 import pkagent_gpu
 import pkagent_install
 import pkagent_inventory
+import pkagent_modelrt
 import pkagent_models
 import pkagent_monitor
 import pkagent_objstore
@@ -31,7 +32,7 @@ import pkagent_tasks
 import pkagent_updates
 
 MODULE_VERSION = "7"
-FEATURES = ["delta", "inventory", "maintenance", "reserve", "recipes", "jobs", "executor", "log_inc", "services", "objstore"]
+FEATURES = ["delta", "inventory", "maintenance", "reserve", "recipes", "jobs", "executor", "log_inc", "services", "objstore", "modelrt"]
 SLOW = ("packages", "plugins", "storage", "models", "install", "inventory", "services", "objstore")
 
 
@@ -76,6 +77,9 @@ class Agent:
         if inst:
             b["installs"] = inst
         b["djobs"] = pkagent_djobs.report()
+        mr = pkagent_modelrt.report()   # Model Runtime: pequeno e sempre actual (estado, VRAM, comandos por confirmar)
+        if mr["models"] or mr["cmds"]:
+            b["modelrt"] = mr
         sr = pkagent_services.results()
         if sr:
             b["service_results"] = sr
@@ -140,6 +144,12 @@ class Agent:
         pkagent_updates.confirm_health()
         if "packages" in r or "packages_wanted" in r:
             pkagent_packages.sync(self.api, r.get("packages") or [], r.get("packages_wanted"), self.cfg.get("release_pubkey"))
+        if isinstance(r.get("model_settings"), dict):
+            pkagent_modelrt.set_settings(r["model_settings"])
+        if r.get("model_ack"):
+            pkagent_modelrt.ack(r["model_ack"])
+        if r.get("model_cmds"):
+            pkagent_modelrt.receive(r["model_cmds"], self.cfg.get("release_pubkey"))
         if r.get("install_ack"):
             pkagent_recipes.ack(r["install_ack"])
         if r.get("installs"):
@@ -171,6 +181,7 @@ class Agent:
         pkagent_install.check_unit()
         pkagent_storage.ensure_dirs()
         self.recover()
+        pkagent_modelrt.start(self.cfg, self.metrics.gpus)
         interval, backoff = 5, 5
         ppid = os.getppid()
         while not self.stop.wait(interval):
@@ -192,6 +203,8 @@ class Agent:
                 self.after(b, r)
                 self.handle(r, busy)
                 pkagent_storage.housekeeping()
+                if pkagent_modelrt.active():
+                    interval = min(interval, 5)   # comandos/inferências de modelos: respostas rápidas ao PK
                 if pkagent_recipes.running() or b.get("installs"):
                     interval = min(interval, 5)   # progresso das instalações chega depressa ao PK
                 elif b.get("djobs") or r.get("job_offers"):
@@ -217,7 +230,7 @@ def status_ping(cfg):
 def selftest():
     """Chamado por pk_aiimage_agent.py --selftest: cada módulo verifica-se a si próprio."""
     for m in (pkagent_updates, pkagent_monitor, pkagent_tasks, pkagent_storage, pkagent_models,
-              pkagent_packages, pkagent_plugins, pkagent_install, pkagent_inventory, pkagent_gpu, pkagent_recipes, pkagent_djobs,
+              pkagent_packages, pkagent_plugins, pkagent_install, pkagent_inventory, pkagent_gpu, pkagent_recipes, pkagent_djobs, pkagent_modelrt,
               pkagent_executor, pkagent_services, pkagent_objstore):
         if hasattr(m, "selftest"):
             m.selftest()

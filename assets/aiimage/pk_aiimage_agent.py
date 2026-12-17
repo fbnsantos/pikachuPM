@@ -14,6 +14,7 @@ de saúde e rollback, e o carregamento dos módulos. Tudo o resto está em módu
   pkagent_tasks.py     trabalhos em processos próprios (não são filhos do agente)
   pkagent_storage.py   pastas de dados, ocupação, limpeza
   pkagent_models.py    registo local de modelos
+  pkagent_modelrt.py   Model Runtime (instalar/carregar/executar modelos do Registry); pkagent_modelserver.py + pkmodel.py: servidor e SDK dos modelos
   pkagent_packages.py  pacotes Python versionados e assinados distribuídos pelo PK
   pkagent_plugins.py   plugins de processamento (vêm nos pacotes; correm como trabalhos)
   pkagent_executor.py  executor genérico: parâmetros validados, python / venv / docker, recursos e limites
@@ -65,7 +66,7 @@ RUN_AS = "__PK_RUN_AS__"
 RELEASE_PUBKEY = "__PK_PUBKEY__"      # chave pública Ed25519 (base64) das releases; fixada no agent.json
 BUNDLE = "__PK_BUNDLE__"              # módulos embebidos (base64 de JSON {nome: base64}); vazio numa release
 
-VERSION = "2.7.4"                     # tem de mudar em cada release (o PK recusa versões repetidas)
+VERSION = "2.8.0"                     # tem de mudar em cada release (o PK recusa versões repetidas)
 REQUIRES_PYTHON = "3.6"
 REQUIRES_PLATFORM = "linux"
 REQUIRES_FREE_MB = 50

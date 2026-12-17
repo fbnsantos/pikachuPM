@@ -1,0 +1,11 @@
+{
+  "name": "pkmodels_demo",
+  "version": "1.0.0",
+  "description": "Adaptadores de demonstração do Model Runtime (sem dependências de IA): estatísticas de texto e cor média de imagens PPM/PGM. Serve de exemplo para escrever novos adaptadores com pkmodel.ModelPlugin.",
+  "requires": {"python": "3.6", "agent": "2.8.0", "min_free_mb": 5},
+  "plugins": {},
+  "models": {
+    "TextStats": {"module": "adapters", "class": "TextStats", "description": "Conta caracteres, palavras e linhas; pode simular um carregamento lento"},
+    "MeanColor": {"module": "adapters", "class": "MeanColor", "description": "Cor média de uma imagem PPM (P6) ou PGM (P5)"}
+  }
+}

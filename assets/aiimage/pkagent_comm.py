@@ -15,6 +15,7 @@ import time
 
 import pk_aiimage_agent as boot
 import pkagent_djobs
+import pkagent_executor
 import pkagent_gpu
 import pkagent_install
 import pkagent_inventory
@@ -27,8 +28,8 @@ import pkagent_storage
 import pkagent_tasks
 import pkagent_updates
 
-MODULE_VERSION = "4"
-FEATURES = ["delta", "inventory", "maintenance", "reserve", "recipes", "jobs"]
+MODULE_VERSION = "5"
+FEATURES = ["delta", "inventory", "maintenance", "reserve", "recipes", "jobs", "executor"]
 SLOW = ("packages", "plugins", "storage", "models", "install", "inventory")
 
 
@@ -50,6 +51,7 @@ class Agent:
         self.stop = threading.Event()
         self.delta = False     # o PK aceita digests em vez das partes completas
         self.sent = {}         # parte → digest que o PK já tem
+        self.last_recover = 0
         self.offline_since = None   # 1.ª falha de ligação seguida (reconciliação das tarefas ao voltar)
 
     def slow_parts(self):
@@ -133,17 +135,29 @@ class Agent:
         if r.get("release"):
             pkagent_updates.handle_offer(self.api, self.cfg, r["release"], busy)
 
+    def recover(self):
+        """Trabalhos cujo monitor terminou (reinício do servidor, OOM, kill): retoma o monitor do processo que
+        continua vivo ou fecha o registo com o código que o processo deixou."""
+        self.last_recover = time.time()
+        try:
+            pkagent_tasks.recover()
+        except Exception as e:   # nunca derruba o agente
+            boot.log("Recuperação dos trabalhos falhou (%s: %s)" % (type(e).__name__, e))
+
     def run(self):
         boot.log("Agente v%s ligado a %s" % (boot.VERSION, self.api.url))
         self.metrics.cpu_pct()
         pkagent_install.check_unit()
         pkagent_storage.ensure_dirs()
+        self.recover()
         interval, backoff = 5, 5
         ppid = os.getppid()
         while not self.stop.wait(interval):
             if os.getppid() != ppid:   # supervisor morreu (KillMode=process): não ficar órfão a duplicar o agente
                 boot.log("Supervisor terminou — o agente também termina.")
                 return
+            if time.time() - self.last_recover >= 60:   # também sem ligação ao PK
+                self.recover()
             try:
                 st = boot.load_state()
                 busy = pkagent_tasks.busy_info(self.metrics)
@@ -182,6 +196,7 @@ def status_ping(cfg):
 def selftest():
     """Chamado por pk_aiimage_agent.py --selftest: cada módulo verifica-se a si próprio."""
     for m in (pkagent_updates, pkagent_monitor, pkagent_tasks, pkagent_storage, pkagent_models,
-              pkagent_packages, pkagent_plugins, pkagent_install, pkagent_inventory, pkagent_gpu, pkagent_recipes, pkagent_djobs):
+              pkagent_packages, pkagent_plugins, pkagent_install, pkagent_inventory, pkagent_gpu, pkagent_recipes, pkagent_djobs,
+              pkagent_executor):
         if hasattr(m, "selftest"):
             m.selftest()

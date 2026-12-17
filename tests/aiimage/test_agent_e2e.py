@@ -479,7 +479,10 @@ try:
     # ── Job Manager distribuído (contrato do agent_poll: djobs / djobs_cap / job_offers / job_cancel / job_abort / job_ack) ──
     ok("jobs" in S["body"].get("features", []), "agente anuncia a feature jobs")
     cap = (S["dj_bodies"][-1] if S["dj_bodies"] else {}).get("djobs_cap") or {}
-    ok(cap.get("max") == 1 and cap.get("accepting") is True and cap.get("free_gpus") == [0], "capacidade reportada: %s" % cap)
+    ok(cap.get("max", 0) >= 1 and cap.get("accepting") is True and cap.get("free_gpus") == [0] and cap.get("cpus_free", 0) > 0
+       and "mem_free_mb" in cap, "capacidade reportada (máx., GPUs, CPUs e memória livres): %s" % cap)
+    ok("executor" in S["body"].get("features", []) and all("runtime" in p for p in S["body"].get("plugins", []) if not p.get("invalid")),
+       "agente anuncia o executor; plugins com runtime")
     S["pkgs"] = {"imgtools": S["pkgs"]["imgtools"], "djtest": mkdj()}
     E.wait(lambda: {"djtest.slow", "djtest.fail"} <= {p["id"] for p in S["body"].get("plugins", [])}, 40, "pacote de teste djtest instalado")
     rid = lambda: os.urandom(16).hex()

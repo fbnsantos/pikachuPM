@@ -322,9 +322,10 @@ function ai_build_package_manifest(array $meta, array $files): string {
     $plugins = [];
     foreach (is_array($meta['plugins'] ?? null) ? $meta['plugins'] : [] as $id => $p) {
         if (!is_array($p) || !preg_match('/^[A-Za-z_]\w{0,63}$/', (string)$id)) continue;
+        [$ex] = ai_plugin_spec($p);   // (as verificações obrigatórias já recusaram os inválidos)
         $plugins[$id] = ['module' => (string)($p['module'] ?? ''), 'function' => (string)($p['function'] ?? ''),
                          'kind' => in_array($p['kind'] ?? '', ['train', 'infer'], true) ? $p['kind'] : 'plugin',
-                         'description' => mb_substr((string)($p['description'] ?? ''), 0, 200)];
+                         'description' => mb_substr((string)($p['description'] ?? ''), 0, 200)] + ($ex ?? []);
     }
     return json_encode([
         'product' => AI_PKG_PRODUCT, 'schema' => 1, 'name' => $meta['name'], 'version' => $meta['version'],
@@ -338,7 +339,7 @@ function ai_build_package_manifest(array $meta, array $files): string {
 }
 // ── Verificações obrigatórias (release/pacote só é criada, testada, aprovada ou instalada se todas passarem) ──
 const AI_STABLE_SECS = 10;   // ficheiros alterados há menos do que isto contam como "em edição"
-const AI_REQUIRED = ['pk_aiimage_agent.py', 'pk_aiimage_worker.py', 'pkagent_comm.py', 'pkagent_updates.py', 'pkagent_install.py', 'pkagent_tasks.py', 'pkagent_recipes.py', 'pkagent_djobs.py'];
+const AI_REQUIRED = ['pk_aiimage_agent.py', 'pk_aiimage_worker.py', 'pkagent_comm.py', 'pkagent_updates.py', 'pkagent_install.py', 'pkagent_tasks.py', 'pkagent_recipes.py', 'pkagent_djobs.py', 'pkagent_executor.py', 'pkagent_runner.py'];
 function ai_check(array &$out, string $id, bool $ok, string $detail): bool {
     $out[] = ['check' => $id, 'ok' => $ok, 'detail' => mb_substr($detail, 0, 300)];
     return $ok;
@@ -446,6 +447,7 @@ function ai_package_checks(array $meta, array $files, ?string $dir = null): arra
         $file = str_replace('.', '/', $mod) . '.py';
         if (!preg_match('/^[A-Za-z_][\w.]{0,127}$/', $mod) || !isset($files[$file])) $bad[] = "$id: módulo $mod não está no pacote";
         elseif (!preg_match('/^[A-Za-z_]\w*$/', $fn) || !preg_match('/^def ' . preg_quote($fn, '/') . '\s*\(/m', $files[$file])) $bad[] = "$id: função $fn não existe em $file";
+        elseif ($err = ai_plugin_spec($p)[1]) $bad[] = "$id: $err";
     }
     ai_check($out, 'plugins', !$bad, $bad ? implode('; ', $bad) : count((array)($meta['plugins'] ?? [])) . ' plugins declarados e encontrados');
     $py = ai_python();
@@ -987,6 +989,19 @@ function ai_norm_tree($v, int $depth = 0) {
     }
     return $list ? array_values($out) : $out;
 }
+// Progresso estruturado (pkagent_tasks.norm_progress): pct, msg, step, total, eta (s), metrics {nome: número}
+function ai_norm_progress($p): ?array {
+    if (!is_array($p)) return null;
+    $o = ['pct' => ai_n($p['pct'] ?? null, 0, 100), 'msg' => ai_s($p['msg'] ?? '', 120)];
+    foreach (['step', 'total', 'eta'] as $k) if (isset($p[$k]) && ($v = ai_n($p[$k], 0)) !== null) $o[$k] = (int)$v;
+    if (is_array($p['metrics'] ?? null)) {
+        $m = [];
+        foreach (array_slice($p['metrics'], 0, 10, true) as $k => $v)
+            if (is_string($k) && preg_match('/^[\w.\- ]{1,30}$/u', $k) && ($v = ai_n($v)) !== null) $m[$k] = round($v, 4);
+        if ($m) $o['metrics'] = $m;
+    }
+    return $o;
+}
 function ai_norm_runtime(array $in): array {
     $b = is_array($in['busy'] ?? null) ? $in['busy'] : [];
     $r = is_array($in['release'] ?? null) ? $in['release'] : [];
@@ -996,11 +1011,14 @@ function ai_norm_runtime(array $in): array {
         $jobs[] = ['id' => ai_s($j['id'] ?? '', 40, '/[^\w.\-]/'), 'name' => ai_s($j['name'] ?? '', 80),
                    'kind' => in_array($j['kind'] ?? '', ['train', 'infer', 'plugin', 'install', 'other'], true) ? $j['kind'] : 'other',
                    'plugin' => is_string($j['plugin'] ?? null) && preg_match('/^[a-z][a-z0-9_]{1,39}\.[A-Za-z_]\w{0,63}$/', $j['plugin']) ? $j['plugin'] : null,
-                   'progress' => is_array($j['progress'] ?? null) ? ['pct' => ai_n($j['progress']['pct'] ?? null, 0, 100), 'msg' => ai_s($j['progress']['msg'] ?? '', 120)] : null,
+                   'progress' => ai_norm_progress($j['progress'] ?? null),
                    'status' => in_array($j['status'] ?? '', ['starting', 'running', 'done', 'failed', 'lost'], true) ? $j['status'] : 'lost',
                    'pid' => ai_n($j['pid'] ?? null, 0), 'started' => ai_n($j['started'] ?? null, 0), 'ended' => ai_n($j['ended'] ?? null, 0),
                    'exit_code' => ai_n($j['exit_code'] ?? null, -1000, 1000), 'reserve' => ai_norm_reserve($j['reserve'] ?? null),
-                   'uuid' => is_string($j['uuid'] ?? null) && preg_match(AI_JOB_UUID, $j['uuid']) ? $j['uuid'] : null];
+                   'uuid' => is_string($j['uuid'] ?? null) && preg_match(AI_JOB_UUID, $j['uuid']) ? $j['uuid'] : null,
+                   'runtime' => in_array($j['runtime'] ?? '', ['process', 'docker'], true) ? $j['runtime'] : 'process',
+                   'stop_reason' => in_array($j['stop_reason'] ?? '', ['cancelled', 'timeout', 'memory', 'output'], true) ? $j['stop_reason'] : null,
+                   'adopted' => !empty($j['adopted'])];
     }
     $pk = [];
     foreach (array_slice(is_array($in['packages'] ?? null) ? $in['packages'] : [], 0, 50, true) as $n => $e) {
@@ -1012,8 +1030,16 @@ function ai_norm_runtime(array $in): array {
     $plugins = [];
     foreach (array_slice(is_array($in['plugins'] ?? null) ? array_values($in['plugins']) : [], 0, 100) as $p) {
         if (!is_array($p) || !preg_match('/^[a-z][a-z0-9_]{1,39}\.[A-Za-z_]\w{0,63}$/', (string)($p['id'] ?? ''))) continue;
+        if (!empty($p['invalid'])) continue;   // manifesto inválido no agente: não conta como instalado
+        [$ex] = ai_plugin_spec(['runtime' => $p['runtime'] ?? 'python', 'params' => $p['params'] ?? null, 'additional_params' => $p['additional_params'] ?? false,
+                                'resources' => $p['resources'] ?? [], 'timeout' => $p['timeout'] ?? null,
+                                'venv' => ($p['runtime'] ?? '') === 'venv' ? ['name' => 'x'] : null, 'docker' => ($p['runtime'] ?? '') === 'docker' ? ['image' => 'x'] : null]);
+        if (!isset($p['params'])) unset($ex['params']);
         $plugins[] = ['id' => $p['id'], 'version' => ai_ver($p['version'] ?? null), 'kind' => ai_s($p['kind'] ?? '', 10, '/[^a-z]/'),
-                      'description' => ai_s($p['description'] ?? '', 200)];
+                      'description' => ai_s($p['description'] ?? '', 200), 'runtime' => $ex['runtime'] ?? 'python',
+                      'params' => $ex['params'] ?? null, 'additional_params' => !empty($ex['additional_params']), 'resources' => $ex['resources'] ?? null,
+                      'timeout' => $ex['timeout'] ?? null, 'image' => is_string($p['image'] ?? null) ? ai_s($p['image'], 200) : null,
+                      'unavailable' => is_string($p['unavailable'] ?? null) && $p['unavailable'] !== '' ? ai_s($p['unavailable'], 200) : null];
     }
     $sto = is_array($in['storage'] ?? null) ? $in['storage'] : [];
     $areas = [];
@@ -1105,6 +1131,166 @@ function ai_job_refs($v, string $what): array {   // [refs, erro]
     return [$out, null];
 }
 // Pedido de lançamento → especificação normalizada. [spec, erro]
+// ── Executor genérico (agente 2.5+): o que um plugin declara no package.json, validado aqui (verificação
+// obrigatória do pacote, manifesto assinado) e no agente (pkagent_executor.norm_plugin — mesmas regras).
+// runtime python | venv | docker; params = esquema dos parâmetros; resources = reserva mínima; timeout (s).
+const AI_PLUGIN_RUNTIMES = ['python', 'venv', 'docker'];
+const AI_PARAM_TYPES = ['str', 'int', 'float', 'bool', 'enum', 'list', 'path'];
+const AI_PARAM_AREAS = ['datasets', 'results', 'models', 'cache'];
+function ai_is_num($v): bool { return (is_int($v) || is_float($v)) && is_finite((float)$v); }
+// Esquema de um parâmetro → [normalizado, erro]
+function ai_param_def(string $name, $d): array {
+    if (!preg_match('/^[A-Za-z_][A-Za-z0-9_]{0,39}$/', $name) || !is_array($d)) return [null, "parâmetro $name inválido"];
+    $t = $d['type'] ?? null;
+    if (!in_array($t, AI_PARAM_TYPES, true)) return [null, "parâmetro $name: tipo " . json_encode($t) . ' desconhecido'];
+    $e = ['type' => $t, 'required' => !empty($d['required']), 'description' => mb_substr((string)($d['description'] ?? ''), 0, 200)];
+    foreach (['min', 'max'] as $k) if (isset($d[$k])) {
+        if (!ai_is_num($d[$k])) return [null, "parâmetro $name: $k tem de ser número"];
+        $e[$k] = $d[$k];
+    }
+    if ($t === 'str') {
+        $e['max_len'] = (int)($d['max_len'] ?? 1000);
+        if (!empty($d['pattern'])) {
+            if (!is_string($d['pattern']) || @preg_match('/' . str_replace('/', '\/', $d['pattern']) . '/u', '') === false) return [null, "parâmetro $name: pattern inválido"];
+            $e['pattern'] = $d['pattern'];
+        }
+    }
+    if ($t === 'enum') {
+        $v = $d['values'] ?? null;
+        if (!is_array($v) || !$v || array_filter($v, fn($x) => !is_string($x))) return [null, "parâmetro $name: enum sem values"];
+        $e['values'] = array_slice(array_values($v), 0, 100);
+    }
+    if ($t === 'list') {
+        $it = $d['items'] ?? 'str';
+        if (!in_array($it, ['str', 'int', 'float'], true)) return [null, "parâmetro $name: items tem de ser str, int ou float"];
+        $e['items'] = $it;
+        $e['max_items'] = (int)($d['max_items'] ?? 100);
+    }
+    if ($t === 'path') {
+        $a = $d['area'] ?? 'datasets';
+        $m = $d['must'] ?? 'any';
+        if (!in_array($a, AI_PARAM_AREAS, true)) return [null, "parâmetro $name: área " . json_encode($a) . ' desconhecida'];
+        if (!in_array($m, ['file', 'dir', 'any'], true)) return [null, "parâmetro $name: must inválido"];
+        $e['area'] = $a;
+        $e['must'] = $m;
+    }
+    if (array_key_exists('default', $d)) {
+        if (($err = ai_param_value($name, $e, $d['default'], $v)) !== null) return [null, "default de $err"];
+        $e['default'] = $v;
+    }
+    return [$e, null];
+}
+// Valida um valor (sem resolver caminhos: o agente confirma que existem). null = ok ($out = valor limpo); senão o erro.
+function ai_param_value(string $name, array $d, $v, &$out): ?string {
+    $out = $v;
+    switch ($d['type']) {
+        case 'str':
+            if (!is_string($v) || mb_strlen($v) > ($d['max_len'] ?? 1000)) return "$name: texto até " . ($d['max_len'] ?? 1000) . ' caracteres';
+            if (!empty($d['pattern']) && !preg_match('/^(?:' . str_replace('/', '\/', $d['pattern']) . ')$/u', $v)) return "$name: não corresponde ao padrão {$d['pattern']}";
+            return null;
+        case 'int': case 'float':
+            if (is_string($v) && preg_match('/^-?\d+(\.\d+)?$/', trim($v))) $v = (float)$v;
+            if (!ai_is_num($v)) return "$name: não é número";
+            if ($d['type'] === 'int' && floor((float)$v) != $v) return "$name: não é inteiro";
+            if ((isset($d['min']) && $v < $d['min']) || (isset($d['max']) && $v > $d['max'])) return "$name: fora dos limites";
+            $out = $d['type'] === 'int' ? (int)$v : (float)$v;
+            return null;
+        case 'bool':
+            if (is_bool($v)) return null;
+            if (in_array($v, ['true', 'false', 0, 1], true)) { $out = $v === 'true' || $v === 1; return null; }
+            return "$name: tem de ser true/false";
+        case 'enum':
+            return in_array($v, $d['values'], true) ? null : "$name: um de: " . implode(', ', $d['values']);
+        case 'list':
+            if (!is_array($v) || ($v && array_keys($v) !== range(0, count($v) - 1)) || count($v) > $d['max_items']) return "$name: lista até {$d['max_items']} elementos";
+            $it = array_filter(['type' => $d['items'], 'min' => $d['min'] ?? null, 'max' => $d['max'] ?? null], fn($x) => $x !== null);
+            $o = [];
+            foreach ($v as $x) { if (($e = ai_param_value($name, $it, $x, $c)) !== null) return $e; $o[] = $c; }
+            $out = $o;
+            return null;
+        case 'path':
+            if (!is_string($v) || trim($v) === '' || strlen($v) > 500 || strpos($v, "\0") !== false) return "$name: caminho inválido";
+            $parts = [];
+            foreach (explode('/', str_replace('\\', '/', trim($v))) as $seg) {
+                if ($seg === '' || $seg === '.') continue;
+                if ($seg === '..') { if (!$parts) return "$name: o caminho tem de ficar dentro da área {$d['area']}"; array_pop($parts); continue; }
+                $parts[] = $seg;
+            }
+            $out = $parts ? implode('/', $parts) : '.';
+            return null;
+    }
+    return "$name: tipo desconhecido";
+}
+// Entrada "plugins.<id>" do package.json → [especificação do executor, erro]
+function ai_plugin_spec($p): array {
+    if (!is_array($p)) return [null, 'tem de ser um objecto'];
+    $rt = $p['runtime'] ?? 'python';
+    if (!in_array($rt, AI_PLUGIN_RUNTIMES, true)) return [null, 'runtime ' . json_encode($rt) . ' desconhecido (python, venv ou docker)'];
+    $o = ['runtime' => $rt];
+    if (isset($p['params'])) {
+        if (!is_array($p['params']) || count($p['params']) > 40 || ($p['params'] && array_keys($p['params']) === range(0, count($p['params']) - 1)))
+            return [null, 'params tem de ser um objecto (máx. 40 parâmetros)'];
+        $sc = [];
+        foreach ($p['params'] as $n => $d) { [$e, $err] = ai_param_def((string)$n, $d); if ($err) return [null, $err]; $sc[$n] = $e; }
+        $o['params'] = (object)$sc;
+    }
+    if (!empty($p['additional_params'])) $o['additional_params'] = true;
+    $res = $p['resources'] ?? [];
+    if (!is_array($res)) return [null, 'resources tem de ser um objecto'];
+    $r = [];
+    foreach (['cpus' => [0, 1024], 'mem_mb' => [0, 16777216], 'gpus' => [0, 16], 'vram_mb' => [0, 4194304]] as $k => [$lo, $hi]) {
+        if (!isset($res[$k]) || $res[$k] === 0) continue;
+        $v = $res[$k];
+        if (!ai_is_num($v) || $v < $lo || $v > $hi || ($k !== 'cpus' && floor((float)$v) != $v)) return [null, "resources.$k inválido"];
+        $r[$k] = $k === 'cpus' ? (float)$v : (int)$v;
+    }
+    if ($r) $o['resources'] = $r;
+    if (isset($p['timeout'])) {
+        if (!is_int($p['timeout']) || $p['timeout'] < 10 || $p['timeout'] > 30 * 86400) return [null, 'timeout: inteiro entre 10 s e 30 dias'];
+        $o['timeout'] = $p['timeout'];
+    }
+    if ($rt === 'venv') {
+        $v = $p['venv'] ?? [];
+        if (is_string($v)) $v = ['name' => $v];
+        if (!is_array($v) || !preg_match('/^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/', (string)($v['name'] ?? ''))) return [null, 'venv: nome inválido'];
+        $o['venv'] = ['name' => $v['name'], 'create' => !empty($v['create']), 'system_site' => !empty($v['system_site'])];
+    }
+    if ($rt === 'docker') {
+        $d = $p['docker'] ?? [];
+        if (!is_array($d) || !preg_match('#^[a-z0-9][a-z0-9._/-]{0,199}(:[A-Za-z0-9._-]{1,128})?(@sha256:[a-f0-9]{64})?$#', (string)($d['image'] ?? ''))) return [null, 'docker: imagem inválida'];
+        $py = $d['python'] ?? 'python3';
+        if (!is_string($py) || !preg_match('/^python3?(\.\d{1,2})?$/', $py)) return [null, 'docker: python tem de ser python3 ou python3.X'];
+        if (!in_array($d['pull'] ?? 'missing', ['missing', 'never'], true)) return [null, 'docker: pull tem de ser missing ou never'];
+        $o['docker'] = ['image' => $d['image'], 'python' => $py, 'network' => !empty($d['network']), 'gpu' => !empty($d['gpu']), 'pull' => $d['pull'] ?? 'missing'];
+    }
+    return [$o, null];
+}
+// Parâmetros de uma tarefa contra o esquema do plugin (null = plugin sem esquema). [limpos, erro]
+function ai_param_check($schema, array $params, bool $additional = false): array {
+    if ($schema === null) return [$params, null];
+    $schema = (array)$schema;
+    $unknown = array_diff(array_keys($params), array_keys($schema));
+    if ($unknown && !$additional) return [null, 'parâmetro(s) desconhecido(s): ' . implode(', ', $unknown)];
+    $out = array_intersect_key($params, array_flip($unknown));
+    foreach ($schema as $n => $d) {
+        $d = (array)$d;
+        if (!isset($params[$n])) {
+            if (!empty($d['required'])) return [null, "$n: obrigatório"];
+            if (array_key_exists('default', $d)) $out[$n] = $d['default'];
+            continue;
+        }
+        if (($e = ai_param_value((string)$n, $d, $params[$n], $v)) !== null) return [null, $e];
+        $out[$n] = $v;
+    }
+    return [$out, null];
+}
+// Requisitos efectivos de uma tarefa: o máximo entre os pedidos e a reserva mínima declarada pelo plugin
+function ai_plugin_need(array $req, ?array $plugin): array {
+    foreach ((array)($plugin['resources'] ?? []) as $k => $v)
+        if (in_array($k, ['cpus', 'mem_mb', 'gpus', 'vram_mb'], true) && (float)$v > (float)($req[$k] ?? 0)) $req[$k] = $k === 'cpus' ? (int)ceil((float)$v) : (int)$v;
+    if (!empty($req['vram_mb']) && empty($req['gpus'])) $req['gpus'] = 1;
+    return $req;
+}
 function ai_job_spec(array $in): array {
     $type = (string)($in['type'] ?? '');
     if (!preg_match(AI_JOB_TYPE, $type)) return [null, 'Tipo inválido: tem de ser um plugin instalado (pacote.plugin).'];
@@ -1156,6 +1342,9 @@ function ai_job_match(array $job, array $srv): ?string {
     if (!is_array($cap) || empty($cap['accepting'])) return 'servidor sem capacidade';
     if ((int)($cap['running'] ?? 0) >= (int)($cap['max'] ?? 0)) return 'servidor sem capacidade';
     if (!in_array($job['type'], $srv['plugins'] ?? [], true)) return 'tipo não instalado no servidor';
+    $pl = $srv['pinfo'][$job['type']] ?? null;
+    if (!empty($pl['unavailable'])) return 'plugin indisponível: ' . $pl['unavailable'];
+    $req = ai_plugin_need($req, $pl);
     if ($want = (int)($req['gpus'] ?? 0)) {
         $gpus = $srv['gpus'] ?? [];
         $vram = (int)($req['vram_mb'] ?? 0);
@@ -1164,6 +1353,9 @@ function ai_job_match(array $job, array $srv): ?string {
     }
     if (!empty($req['mem_mb']) && (float)($srv['mem_kb'] ?? 0) / 1024 < $req['mem_mb']) return 'memória insuficiente';
     if (!empty($req['cpus']) && (int)($srv['cores'] ?? 0) < $req['cpus']) return 'CPUs insuficientes';
+    // agente 2.5+: recursos livres agora (os outros trabalhos reservam CPUs e memória)
+    if (!empty($req['mem_mb']) && isset($cap['mem_free_mb']) && (float)$cap['mem_free_mb'] < $req['mem_mb']) return 'memória livre insuficiente agora';
+    if (!empty($req['cpus']) && isset($cap['cpus_free']) && (float)$cap['cpus_free'] < $req['cpus']) return 'CPUs livres insuficientes agora';
     if (!empty($req['tags']) && array_diff($req['tags'], array_map('mb_strtolower', $srv['tags'] ?? []))) return 'etiquetas em falta: ' . implode(', ', array_diff($req['tags'], array_map('mb_strtolower', $srv['tags'] ?? [])));
     return null;
 }
@@ -1228,7 +1420,7 @@ function ai_job_decide(?array $job, ?array $run, array $rep, int $sid): array {
         $D['run'] = 'rejected';
     } elseif ($st === 'failed') {
         $n = (int)($job['failures'] ?? 0) + 1;
-        if ($n < (int)($job['max_attempts'] ?? 1)) {
+        if ($n < (int)($job['max_attempts'] ?? 1) && empty($rep['no_retry'])) {
             $D['set'] = $requeue + ['failures' => $n, 'error' => $err];
             $D['event'] = ['jobretry', "falhou ($err) — nova tentativa automática ($n/{$job['max_attempts']})"];
         } else {
@@ -1747,7 +1939,7 @@ function ai_job_apply(PDO $pdo, int $sid, ?array $job, ?array $run, array $r, ar
     $cols = [];
     $vals = [];
     foreach ($d['set'] as $k => $v) { $cols[] = "$k=?"; $vals[] = $v; }
-    $pg = is_array($r['progress'] ?? null) ? ['pct' => ai_n($r['progress']['pct'] ?? null, 0, 100), 'msg' => ai_s($r['progress']['msg'] ?? '', 120)] : null;
+    $pg = ai_norm_progress($r['progress'] ?? null);   // pct, msg, step/total, eta, métricas
     if ($pg) { $cols[] = 'progress_json=?'; $vals[] = json_encode($pg, JSON_UNESCAPED_UNICODE); }
     if (is_string($r['log'] ?? null)) { $cols[] = 'log=?'; $vals[] = mb_substr($r['log'], -60000); }
     if ($fin && is_array($r['result'] ?? null) && ($res = ai_clean_json(ai_norm_tree($r['result']), 200000)) !== null) { $cols[] = 'result_json=?'; $vals[] = $res; }
@@ -1810,9 +2002,12 @@ function ai_jobs_poll(PDO $pdo, array $s, array $in, array $rt): array {
         $m = ai_norm_metrics($in['metrics'] ?? null) ?? [];
         $free = array_values(array_unique(array_map('intval', array_filter(array_slice(is_array($cap['free_gpus'] ?? null) ? $cap['free_gpus'] : [], 0, 64), 'is_numeric'))));
         $srv = ['id' => $sid, 'owner_id' => (int)$s['owner_id'], 'maintenance' => false, 'plugins' => array_column($rt['plugins'] ?? [], 'id'),
+                'pinfo' => array_column($rt['plugins'] ?? [], null, 'id'),
                 'gpus' => $m['gpus'] ?? [], 'mem_kb' => $m['mem']['total'] ?? 0, 'cores' => $m['cores'] ?? 0,
                 'tags' => $s['tags'] ? (json_decode($s['tags'], true) ?: []) : [],
-                'cap' => ['max' => (int)ai_n($cap['max'] ?? 0, 0, 64), 'running' => (int)ai_n($cap['running'] ?? 0, 0, 1000) + $pending, 'accepting' => true, 'free_gpus' => $free]];
+                'cap' => ['max' => (int)ai_n($cap['max'] ?? 0, 0, 64), 'running' => (int)ai_n($cap['running'] ?? 0, 0, 1000) + $pending, 'accepting' => true, 'free_gpus' => $free]
+                        + (isset($cap['cpus_free']) ? ['cpus_free' => (float)ai_n($cap['cpus_free'], 0, 4096)] : [])
+                        + (isset($cap['mem_free_mb']) ? ['mem_free_mb' => (float)ai_n($cap['mem_free_mb'], 0)] : [])];
         $rej = $pdo->prepare("SELECT DISTINCT job_id FROM aiimg_job_runs WHERE server_id=? AND status='rejected' AND ended_at > NOW() - INTERVAL 120 SECOND");
         $rej->execute([$sid]);
         $rej = array_flip(array_map('intval', $rej->fetchAll(PDO::FETCH_COLUMN)));
@@ -1837,6 +2032,9 @@ function ai_jobs_poll(PDO $pdo, array $s, array $in, array $rt): array {
             $out['job_offers'][] = ai_job_offer($j);
             $srv['cap']['running']++;
             $n++;
+            $req = ai_plugin_need($req, $srv['pinfo'][$j['type']] ?? null);   // a reserva desta tarefa já não está livre nesta ronda
+            if (isset($srv['cap']['cpus_free'])) $srv['cap']['cpus_free'] -= (float)($req['cpus'] ?? 0);
+            if (isset($srv['cap']['mem_free_mb'])) $srv['cap']['mem_free_mb'] -= (float)($req['mem_mb'] ?? 0);
             if ($want = (int)($req['gpus'] ?? 0)) {   // as GPUs escolhidas pelo agente deixam de contar como livres nesta ronda
                 $vram = (int)($req['vram_mb'] ?? 0);
                 $use = array_slice(array_values(array_filter($srv['cap']['free_gpus'], fn($i) => isset($srv['gpus'][$i]) && (!$vram || (float)($srv['gpus'][$i]['mem_total'] ?? 0) >= $vram))), 0, $want);
@@ -2157,8 +2355,16 @@ switch ($action) {
             ai_json(['ok' => true, 'uuid' => $uuid, 'id' => (int)$ex['id'], 'existing' => true]);
         }
         $have = false;   // algum servidor tem o tipo instalado? (só aviso: um pacote pode ser instalado depois)
-        foreach ($pdo->query("SELECT runtime_json FROM aiimg_servers WHERE token_hash IS NOT NULL")->fetchAll(PDO::FETCH_COLUMN) as $rj)
-            if ($rj && in_array($spec['type'], array_column((json_decode($rj, true) ?: [])['plugins'] ?? [], 'id'), true)) { $have = true; break; }
+        $plugin = null;  // esquema dos parâmetros reportado pelo agente (o agente valida de novo antes de executar)
+        foreach ($pdo->query("SELECT runtime_json FROM aiimg_servers WHERE token_hash IS NOT NULL")->fetchAll(PDO::FETCH_COLUMN) as $rj) {
+            $p = $rj ? (array_column((json_decode($rj, true) ?: [])['plugins'] ?? [], null, 'id')[$spec['type']] ?? null) : null;
+            if ($p) { $have = true; if (isset($p['params']) && !$plugin) $plugin = $p; }
+        }
+        if ($plugin) {
+            [$clean, $e] = ai_param_check($plugin['params'], json_decode($spec['params'], true) ?: [], !empty($plugin['additional_params']));
+            if ($e) ai_err(422, "Parâmetros de {$spec['type']}: $e");
+            $spec['params'] = json_encode((object)$clean, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+        }
         $pdo->prepare("INSERT INTO aiimg_jobs (uuid, type, name, params_json, priority, req_json, pin_server_id, timeout_s, inputs_json, outputs_json,
                        max_attempts, auto_recover, created_by, creator_admin) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
             ->execute([$uuid, $spec['type'], $spec['name'], $spec['params'], $spec['priority'], json_encode((object)$spec['req']), $spec['server_id'],

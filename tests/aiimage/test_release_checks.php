@@ -16,6 +16,8 @@ function ai_err($c, $m) { throw new RuntimeException($m); }
 $src = file_get_contents("$REPO/api/aiimage.php");
 if (!preg_match('/(function ai_keypair.*?)\nrequire_once/s', $src, $m)) { fwrite(STDERR, "bloco não encontrado\n"); exit(1); }
 eval($m[1]);
+if (!preg_match('/\n(\/\/ ── Executor genérico.*?)\nfunction ai_job_spec/s', $src, $m)) { fwrite(STDERR, "bloco do executor não encontrado\n"); exit(1); }
+eval($m[1]);   // validação dos plugins (runtime, esquema dos parâmetros, recursos)
 
 $fails = 0;
 function ok($c, $msg) { global $fails; echo ($c ? 'OK   ' : 'FAIL ') . $msg . "\n"; if (!$c) $fails++; }
@@ -87,6 +89,17 @@ if ($py) {
 }
 touch($A . 'packages/imgtools/package.json');
 ok(failed(ai_package_checks($meta, $pf, $A . 'packages/imgtools/')) === ['stable'], 'package.json acabado de gravar → recusado');
+
+[$meta, $pf] = ai_disk_package('pkdemo');
+ok(!failed(ai_package_checks($meta, $pf, $A . 'packages/pkdemo/')), 'pacote de demonstração pkdemo passa nas verificações');
+$mf = json_decode(ai_build_package_manifest($meta, $pf), true);
+ok($mf['plugins']['file_process']['runtime'] === 'venv' && $mf['plugins']['file_process']['params']['input']['area'] === 'datasets'
+   && $mf['plugins']['cpu_burn_docker']['docker']['image'] === 'python:3.12-slim' && $mf['plugins']['gpu_check']['resources']['gpus'] === 1
+   && $mf['plugins']['long_run']['timeout'] === 2592000, 'manifesto assinado leva runtime, esquema, recursos e timeout');
+$m2 = $meta; $m2['plugins']['cpu_burn']['runtime'] = 'shell';
+ok(failed(ai_package_checks($m2, $pf)) === ['plugins'], 'runtime desconhecido → pacote recusado');
+$m2 = $meta; $m2['plugins']['cpu_burn']['params']['seconds']['type'] = 'code';
+ok(failed(ai_package_checks($m2, $pf)) === ['plugins'], 'esquema de parâmetros inválido → pacote recusado');
 
 // ── compatibilidade ──
 ok(ai_compat_problem(['python' => '3.6'], ['python' => '3.5.2'], null) === 'Python 3.5.2 < 3.6', 'Python antigo → incompatível');

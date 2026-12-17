@@ -17,6 +17,8 @@ function ai_err($c, $m) { fwrite(STDERR, $m . "\n"); exit(1); }
 $src = file_get_contents($argv[1]);
 if (!preg_match('/(function ai_keypair.*?)\nrequire_once/s', $src, $m)) ai_err(1, 'funções de assinatura não encontradas');
 eval($m[1]);
+if (!preg_match('/\n(\/\/ ── Executor genérico.*?)\nfunction ai_job_spec/s', $src, $m)) ai_err(1, 'bloco do executor não encontrado');
+eval($m[1]);   // ai_plugin_spec (o manifesto dos pacotes leva runtime/esquema/recursos)
 $out = ['pubkey' => ai_pubkey()];
 switch ($argv[2]) {
     case 'raw':

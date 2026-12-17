@@ -16,6 +16,11 @@ PORT = int(sys.argv[1]) if len(sys.argv) > 1 else 8765
 
 tab = subprocess.check_output(["php", os.path.join(REPO, "tabs", "aiimage.php")], cwd=REPO).decode()
 now, ts = int(time.time()), time.strftime("%Y-%m-%d %H:%M:%S")
+# plugins do pacote de demonstração tal como o agente 2.5 os reporta (runtime, esquema, recursos; Docker indisponível)
+PKDEMO = [{"id": "pkdemo." + k, "version": "1.0.0", "kind": "plugin", "description": v["description"], "runtime": v.get("runtime", "python"),
+           "params": v.get("params"), "additional_params": False, "resources": v.get("resources"), "timeout": v.get("timeout"),
+           "image": (v.get("docker") or {}).get("image"), "unavailable": "docker não instalado" if v.get("runtime") == "docker" else None}
+          for k, v in json.load(open(os.path.join(REPO, "assets", "aiimage", "packages", "pkdemo", "package.json"), encoding="utf-8"))["plugins"].items()]
 srv = lambda **k: dict({"notes": "", "run_as": "", "owner": "admin", "mine": True, "can_manage": True, "paired": True, "online": True,
                         "os": "Ubuntu 24.04", "agent_user": "ai", "proto": 2, "signed": True, "updates_paused": False, "failed_version": None,
                         "last_ip": "10.0.0.5", "last_seen": ts, "paired_at": "2026-12-10 10:00:00", "metrics": None, "runtime": None}, **k)
@@ -52,12 +57,16 @@ MOCK = {
                               "reserved": {"gpus": [0], "cpus": 16, "mem_mb": 65536, "vram_mb": 20480, "jobs": 1}},
                      "features": ["packages", "plugins", "delta", "inventory", "maintenance", "reserve", "recipes", "jobs"],
                      "packages": {"imgtools": {"version": "1.0.0", "active": True, "failed": []}},
-                     "plugins": [{"id": "imgtools.image_stats", "version": "1.0.0", "kind": "infer", "description": "Conta imagens por formato"}],
+                     "plugins": [{"id": "imgtools.image_stats", "version": "1.0.0", "kind": "infer", "description": "Conta imagens por formato"}] + PKDEMO,
                      "install": {"mode": "system", "kill_mode": "control-group", "systemd": True},
                      "jobs": [{"id": "20261216-1", "name": "treino-yolo", "kind": "train", "status": "running", "started": now - 5000},
                               {"id": "dj-20261216-2", "name": "stats", "kind": "infer", "plugin": "imgtools.image_stats", "status": "running", "uuid": "3f1c2b9a-7d4e-4a1b-9c2d-1e2f3a4b5c6d",
                                "progress": {"pct": 42.5, "msg": "425/1000"}, "started": now - 60},
-                              {"id": "20261215-9", "name": "infer", "kind": "infer", "status": "failed", "started": now - 90000, "ended": now - 88000, "exit_code": 1}],
+                              {"id": "20261215-9", "name": "infer", "kind": "infer", "status": "failed", "started": now - 90000, "ended": now - 88000, "exit_code": 1},
+                              {"id": "dj-20261217-3", "name": "cpu docker", "kind": "plugin", "plugin": "pkdemo.cpu_burn_docker", "status": "failed", "runtime": "docker",
+                               "stop_reason": "memory", "reserve": {"cpus": 1, "mem_mb": 256}, "started": now - 600, "ended": now - 500, "exit_code": 137},
+                              {"id": "dj-20261217-4", "name": "longa", "kind": "plugin", "plugin": "pkdemo.long_run", "status": "running", "adopted": True, "runtime": "process",
+                               "reserve": {"cpus": 0.25, "mem_mb": 128}, "progress": {"pct": 30, "msg": "passo 18/60", "step": 18, "total": 60, "eta": 420, "metrics": {"step": 18}}, "started": now - 200}],
                      "release": {"current": "2.0.0", "previous": None, "failed": [], "deferred": "2.0.1"}}),
         srv(id=2, name="Jetson", hostname="jet", online=False, owner="ana", mine=False, agent_version="1.0", release_version="1.0", proto=1, signed=False,
             target_version=None, target_why="v2.0.0 incompatível: Python 3.5.2 < 3.6", available_version="2.0.0", up_to_date=None,
@@ -126,7 +135,9 @@ _J = lambda **k: dict({"type": "imgtools.image_stats", "params": {"path": "/dado
                        "started_at": "2026-12-17 09:00:06", "ended_at": None, "lease_expires": None, "last_report": ts, "can_manage": True}, **k)
 R = lambda c: c * 32
 MOCK["jobs"] = [
-    _J(id=7, uuid="3f1c2b9a-7d4e-4a1b-9c2d-1e2f3a4b5c6d", name="stats imagens", status="running", run_id=R("a"), progress={"pct": 42.5, "msg": "425/1000"}, lease_expires="2026-12-17 23:59:00"),
+    _J(id=7, uuid="3f1c2b9a-7d4e-4a1b-9c2d-1e2f3a4b5c6d", name="stats imagens", status="running", run_id=R("a"), lease_expires="2026-12-17 23:59:00",
+       type="pkdemo.file_process", params={"input": "fotos", "pattern": "*.jpg"},
+       progress={"pct": 42.5, "msg": "fotos/img_0425.jpg", "step": 425, "total": 1000, "eta": 95, "metrics": {"files_per_s": 6.1, "mb": 812.4}}),
     _J(id=6, uuid="8a7b6c5d-4e3f-4a2b-8c1d-0e9f8a7b6c5d", name="treino yolo", type="djtest.slow", status="interrupted", run_id=R("b"), priority=8,
        requirements={"gpus": 2, "vram_mb": 20480, "tags": ["gpu"]}, error="sem notícias do servidor há mais de 300 s (a execução pode continuar; é reconciliada quando o agente voltar)", auto_recover=True),
     _J(id=5, uuid="1b2c3d4e-5f6a-4b7c-8d9e-0f1a2b3c4d5e", name="inferência lote 3", status="queued", server_id=None, pin_server_id=2, priority=9, attempts=0, started_at=None, assigned_at=None),

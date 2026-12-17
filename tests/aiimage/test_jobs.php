@@ -4,6 +4,7 @@
 if (PHP_SAPI !== 'cli') { http_response_code(404); exit; }
 $src = file_get_contents(__DIR__ . '/../../api/aiimage.php');
 if (!preg_match('/\n(function ai_n\(.*?)\n\$action = \$_GET/s', $src, $m)) { fwrite(STDERR, "bloco não encontrado\n"); exit(1); }
+function ai_str($v, int $n): string { return mb_substr((string)$v, 0, $n); }   // (fora do bloco)
 eval($m[1]);
 
 $fails = 0;
@@ -127,6 +128,65 @@ $d = ai_job_decide(['status' => 'running'] + $J, ['job_id' => 6] + $RUN, $rep('r
 ok($d['reply'] === 'abort', 'run_id de outra tarefa → abort');
 $d = ai_job_decide(['status' => 'running'] + $J, $RUN, $rep('weird'), 3);
 ok($d['reply'] === null && $d['set'] === null, 'estado desconhecido ignorado');
+
+// ── no_retry: parâmetros inválidos no agente → falha definitiva (repetir não adianta) ──
+$d = ai_job_decide(['status' => 'running', 'max_attempts' => 3, 'failures' => 0] + $J, $RUN, $rep('failed', ['error' => 'parâmetros inválidos: x', 'no_retry' => true]), 3);
+ok($d['set']['status'] === 'failed' && $d['event'][0] === 'jobfail', 'falha com no_retry → failed sem nova tentativa');
+
+// ── executor genérico: manifesto dos plugins ──
+$pk = json_decode(file_get_contents(__DIR__ . '/../../assets/aiimage/packages/pkdemo/package.json'), true);
+foreach ($pk['plugins'] as $id => $p) { [$x, $e] = ai_plugin_spec($p); ok($e === null && $x['runtime'] === ($p['runtime'] ?? 'python'), "pkdemo.$id: manifesto válido ({$x['runtime']})"); }
+[$x] = ai_plugin_spec($pk['plugins']['file_process']);
+ok($x['venv'] === ['name' => 'pkdemo', 'create' => true, 'system_site' => false] && $x['params']->input['type'] === 'path' && $x['resources'] === ['cpus' => 1.0, 'mem_mb' => 256], 'venv, esquema e recursos normalizados');
+[$x] = ai_plugin_spec($pk['plugins']['cpu_burn_docker']);
+ok($x['docker'] === ['image' => 'python:3.12-slim', 'python' => 'python3', 'network' => false, 'gpu' => false, 'pull' => 'missing'], 'docker normalizado (sem rede por omissão)');
+foreach ([
+    [['runtime' => 'shell'], 'runtime', 'runtime shell recusado'],
+    [['runtime' => 'docker', 'docker' => ['image' => 'x; rm -rf /']], 'imagem', 'imagem docker com shell recusada'],
+    [['runtime' => 'docker', 'docker' => ['image' => 'alpine', 'python' => 'sh -c']], 'python', 'interpretador arbitrário no docker recusado'],
+    [['runtime' => 'venv', 'venv' => '../../etc'], 'venv', 'nome de venv com ../ recusado'],
+    [['params' => ['a' => ['type' => 'code']]], 'tipo', 'tipo de parâmetro desconhecido'],
+    [['params' => ['a' => ['type' => 'int', 'min' => 1, 'default' => 0]]], 'default', 'default fora dos limites'],
+    [['params' => ['a' => ['type' => 'path', 'area' => 'etc']]], 'área', 'área de caminho desconhecida'],
+    [['params' => ['a' => ['type' => 'enum']]], 'values', 'enum sem valores'],
+    [['params' => [1, 2]], 'objecto', 'params em lista'],
+    [['resources' => ['gpus' => 1.5]], 'resources.gpus', 'GPUs fraccionárias'],
+    [['timeout' => 1], 'timeout', 'timeout de 1 s'],
+] as [$p, $want, $msg]) { [$x, $e] = ai_plugin_spec($p); ok($x === null && str_contains((string)$e, $want), "manifesto recusado: $msg" . ($e && !str_contains($e, $want) ? " (deu: $e)" : '')); }
+
+// ── executor genérico: parâmetros contra o esquema ──
+[$fp] = ai_plugin_spec($pk['plugins']['file_process']);
+[$c, $e] = ai_param_check($fp['params'], ['input' => 'fotos/2024/', 'pattern' => '*.jpg']);
+ok($e === null && $c === ['input' => 'fotos/2024', 'pattern' => '*.jpg', 'hash' => 'sha256', 'max_files' => 100000, 'throttle_ms' => 0], 'parâmetros válidos + valores por omissão');
+[$c, $e] = ai_param_check($fp['params'], ['input' => 'a/../b', 'max_files' => '10']);
+ok($e === null && $c['input'] === 'b' && $c['max_files'] === 10, 'caminho normalizado e número em texto aceite');
+foreach ([
+    [['pattern' => '*'], 'obrigatório'], [['input' => '../x'], 'dentro da área'], [['input' => 'x', 'hash' => 'crc'], 'um de'],
+    [['input' => 'x', 'pattern' => 'a;rm'], 'padrão'], [['input' => 'x', 'max_files' => 0], 'limites'], [['input' => 'x', 'max_files' => 1.5], 'inteiro'],
+    [['input' => 'x', 'cmd' => 'ls'], 'desconhecido'], [['input' => ['x']], 'caminho'],
+] as [$p, $want]) { [$c, $e] = ai_param_check($fp['params'], $p); ok($c === null && str_contains((string)$e, $want), 'parâmetros recusados: ' . json_encode($p) . " → $e"); }
+[$c, $e] = ai_param_check(null, ['qualquer' => 1]);
+ok($e === null && $c === ['qualquer' => 1], 'plugin sem esquema: parâmetros aceites como vêm (o agente decide)');
+[$c, $e] = ai_param_check(['l' => ['type' => 'list', 'items' => 'int', 'max_items' => 2, 'min' => 0]], ['l' => [1, 2, 3]]);
+ok($c === null && str_contains($e, 'lista'), 'lista acima do máximo recusada');
+[$c, $e] = ai_param_check(['l' => ['type' => 'list', 'items' => 'int', 'max_items' => 3, 'min' => 0]], ['l' => [1, -2]]);
+ok($c === null && str_contains($e, 'limites'), 'elemento da lista fora dos limites recusado');
+[$c, $e] = ai_param_check(['b' => ['type' => 'bool']], ['b' => 'true']);
+ok($e === null && $c['b'] === true, 'bool em texto');
+
+// ── recursos do plugin na correspondência (agente 2.5+: CPUs e memória livres) ──
+ok(ai_plugin_need(['cpus' => 2], ['resources' => ['cpus' => 0.5, 'mem_mb' => 512, 'gpus' => 1]]) === ['cpus' => 2, 'mem_mb' => 512, 'gpus' => 1], 'requisitos = máximo entre o pedido e a reserva do plugin');
+$s2 = ['pinfo' => ['imgtools.image_stats' => ['resources' => ['gpus' => 1, 'mem_mb' => 1024]]]] + $srv;
+ok(ai_job_match($job, $s2) === null, 'plugin que precisa de 1 GPU: há GPUs livres');
+ok(str_contains((string)ai_job_match($job, ['cap' => ['free_gpus' => []] + $srv['cap']] + $s2), 'GPU'), 'plugin que precisa de GPU sem GPUs livres → não atribuído');
+ok(ai_job_match($job, ['cap' => ['mem_free_mb' => 512] + $srv['cap']] + $s2) === 'memória livre insuficiente agora', 'memória livre (reportada pelo agente) abaixo da reserva do plugin');
+ok(ai_job_match(['req' => ['cpus' => 4]] + $job, ['cap' => ['cpus_free' => 2.5] + $srv['cap']] + $srv) === 'CPUs livres insuficientes agora', 'CPUs livres abaixo do pedido');
+ok(ai_job_match(['req' => ['cpus' => 2]] + $job, ['cap' => ['cpus_free' => 2.5] + $srv['cap']] + $srv) === null, 'CPUs livres suficientes');
+ok(str_contains((string)ai_job_match($job, ['pinfo' => ['imgtools.image_stats' => ['unavailable' => 'docker não instalado']]] + $srv), 'indisponível'), 'plugin indisponível no servidor (sem Docker) → não atribuído');
+
+// ── progresso estruturado ──
+$pg = ai_norm_progress(['pct' => 150, 'msg' => '<b>x', 'step' => 3, 'total' => 10, 'eta' => 12.7, 'metrics' => ['ops/s' => 5, 'ok' => '1.5', 'bad' => 'x', 'img_s' => 2]]);
+ok($pg === ['pct' => 100.0, 'msg' => 'bx', 'step' => 3, 'total' => 10, 'eta' => 12, 'metrics' => ['ok' => 1.5, 'img_s' => 2.0]], 'progresso normalizado (limites, métricas numéricas): ' . json_encode($pg));
 
 echo $fails ? "\n$fails falha(s)\n" : "\nTudo ok\n";
 exit($fails ? 1 : 0);

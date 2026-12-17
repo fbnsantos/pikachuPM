@@ -2,6 +2,8 @@
 // timeout, entradas/resultados) e são entregues aos agentes no heartbeat que eles próprios iniciam. Cada atribuição
 // é uma execução (run_id) com lease; sem notícias durante o lease a tarefa fica "interrompida" mas continua a correr
 // no servidor e é reconciliada quando o agente voltar. O tipo é sempre um plugin de um pacote assinado (sem shell).
+// Cada plugin declara (agente 2.5+) o ambiente — python, venv ou docker —, o esquema dos parâmetros (o formulário é
+// gerado a partir dele e o PK e o agente validam-nos) e a reserva mínima de recursos.
 // Em baixo: os processos locais de cada servidor (inclui os lançados à mão com pk_aiimage_worker.py).
 (function () {
   const A = window.AIIMG, esc = A.esc;
@@ -31,12 +33,70 @@
   const tm = dt => new Date(String(dt).replace(' ', 'T')).getTime();
   const durOf = j => j.started_at ? A.dur(((j.ended_at ? tm(j.ended_at) : Date.now()) - tm(j.started_at)) / 1000) : '';
 
+  const RT = {python: ['bi-filetype-py', 'Python do agente'], venv: ['bi-box', 'ambiente virtual isolado'], docker: ['bi-boxes', 'contentor Docker']};
+  const STOP = {timeout: 'tempo limite', memory: 'memória excedida', output: 'saída grande demais', cancelled: 'cancelado'};
   // tipos disponíveis = plugins dos servidores com agente 2.4+ (pacotes aprovados e assinados)
   function types(d) {
     const out = {};
     for (const s of d.servers.filter(s => s.paired && supports(s)))
-      for (const p of s.runtime?.plugins || []) (out[p.id] = out[p.id] || Object.assign({servers: []}, p)).servers.push(s.name);
+      for (const p of s.runtime?.plugins || []) {
+        const t = out[p.id] = out[p.id] || Object.assign({servers: [], unavailable: []}, p, {unavailable: []});
+        t.servers.push(s.name);
+        if (p.unavailable) t.unavailable.push(`${s.name}: ${p.unavailable}`);
+        if (!t.params && p.params) Object.assign(t, {params: p.params, additional_params: p.additional_params});
+      }
     return Object.values(out).sort((a, b) => a.id.localeCompare(b.id));
+  }
+  function resTxt(r) {
+    r = r || {};
+    return [r.gpus ? `${r.gpus} GPU` : '', r.vram_mb ? `${Math.round(r.vram_mb / 1024)} GB VRAM` : '', r.cpus ? `${r.cpus} CPU` : '',
+            r.mem_mb ? (r.mem_mb >= 1024 ? `${+(r.mem_mb / 1024).toFixed(1)} GB` : `${r.mem_mb} MB`) + ' RAM' : ''].filter(Boolean).join(' · ');
+  }
+  function pluginInfo(t) {
+    if (!t) return '';
+    const [ic, lab] = RT[t.runtime] || RT.python;
+    return `<div class="small border rounded p-2 bg-light"><i class="bi ${ic}"></i> <b>${esc(lab)}</b>${t.image ? ` <code>${esc(t.image)}</code>` : ''}
+      ${resTxt(t.resources) ? ` · reserva mínima: ${esc(resTxt(t.resources))}` : ''}${t.timeout ? ` · tempo máx. ${A.dur(t.timeout)}` : ''}
+      · em ${t.servers.length} servidor(es): ${esc(t.servers.join(', '))}
+      ${t.unavailable.length ? `<div class="text-warning">indisponível — ${t.unavailable.map(esc).join('; ')}</div>` : ''}
+      ${t.params ? '' : '<div class="ai-meta">plugin sem esquema de parâmetros: o objecto JSON é passado tal como está</div>'}</div>`;
+  }
+  // formulário a partir do esquema (pkagent_executor: str, int, float, bool, enum, list, path)
+  function paramFields(schema, vals) {
+    return Object.entries(schema).map(([k, d]) => {
+      const id = 'jp_' + k, v = vals[k] ?? d.default, lab = `<label class="form-label small mb-0" for="${id}"><code>${esc(k)}</code>${d.required ? ' <span class="text-danger">*</span>' : ''}</label>`;
+      const help = `<div class="ai-meta">${esc(d.description || '')}${d.type === 'path' ? ` (pasta/ficheiro em <code>data/${esc(d.area)}/</code>)` : ''}${d.min != null || d.max != null ? ` [${d.min ?? ''}…${d.max ?? ''}]` : ''}</div>`;
+      let inp;
+      if (d.type === 'bool') return `<div class="col-md-6"><div class="form-check mt-3"><input class="form-check-input" type="checkbox" id="${id}" data-p="${esc(k)}"${v ? ' checked' : ''}>
+        <label class="form-check-label small" for="${id}"><code>${esc(k)}</code></label></div>${help}</div>`;
+      if (d.type === 'enum') inp = `<select class="form-select form-select-sm" id="${id}" data-p="${esc(k)}">${d.required && v == null ? '<option value=""></option>' : ''}${d.values.map(x => `<option${x === v ? ' selected' : ''}>${esc(x)}</option>`).join('')}</select>`;
+      else if (d.type === 'int' || d.type === 'float') inp = `<input class="form-control form-control-sm" type="number" id="${id}" data-p="${esc(k)}" value="${v ?? ''}"${d.min != null ? ` min="${d.min}"` : ''}${d.max != null ? ` max="${d.max}"` : ''} step="${d.type === 'int' ? 1 : 'any'}">`;
+      else inp = `<input class="form-control form-control-sm" id="${id}" data-p="${esc(k)}" value="${esc(Array.isArray(v) ? v.join(', ') : v ?? '')}"${d.max_len ? ` maxlength="${d.max_len}"` : ''}${d.type === 'list' ? ' placeholder="a, b, c"' : ''}>`;
+      return `<div class="col-md-6">${lab}${inp}${help}</div>`;
+    }).join('');
+  }
+  function collectParams(box, schema) {
+    const out = {};
+    for (const [k, d] of Object.entries(schema)) {
+      const e = box.querySelector(`[data-p="${CSS.escape(k)}"]`);
+      if (!e) continue;
+      if (d.type === 'bool') { if (e.checked !== !!d.default) out[k] = e.checked; continue; }
+      const v = e.value.trim();
+      if (v === '') continue;   // vazio → valor por omissão (ou erro de obrigatório no PK)
+      if (d.type === 'int' || d.type === 'float') out[k] = Number(v);
+      else if (d.type === 'list') out[k] = v.split(',').map(x => x.trim()).filter(Boolean).map(x => d.items === 'str' ? x : Number(x));
+      else out[k] = v;
+    }
+    return out;
+  }
+  function progTxt(p) {
+    if (!p) return '';
+    const bits = [p.pct != null ? Math.round(p.pct) + '%' : '', p.total ? `${p.step ?? 0}/${p.total}` : '', p.eta ? 'faltam ' + A.dur(p.eta) : '', esc(p.msg || '')];
+    return bits.filter(Boolean).join(' · ');
+  }
+  function metricsHtml(p) {
+    const m = p?.metrics;
+    return m ? Object.entries(m).map(([k, v]) => `<span class="badge bg-light text-dark border me-1">${esc(k)} ${esc(Math.abs(v) >= 1e6 ? (v / 1e6).toFixed(2) + 'M' : Math.abs(v) >= 100 ? Math.round(v) : +v.toFixed(2))}</span>`).join('') : '';
   }
   function reqTxt(r) {
     r = r || {};
@@ -54,7 +114,7 @@
   function stateCell(j) {
     let h = badge(j.status);
     if (j.cancel_requested && LIVE.includes(j.status)) h += ' <span class="badge bg-light text-dark border">a cancelar</span>';
-    if (j.status === 'running' && j.progress?.pct != null) h += `<div class="ai-meta">${Math.round(j.progress.pct)}% ${esc(j.progress.msg || '')}</div>${A.bar(j.progress.pct)}`;
+    if (j.status === 'running' && j.progress?.pct != null) h += `<div class="ai-meta">${progTxt(j.progress)}</div>${A.bar(j.progress.pct)}`;
     if (j.status === 'interrupted') h += `<div class="ai-meta" title="${esc(j.error || '')}">pode continuar no servidor</div>`;
     else if (j.error && ['failed', 'queued'].includes(j.status)) h += `<div class="ai-meta text-truncate" style="max-width:220px" title="${esc(j.error)}">${esc(j.error)}</div>`;
     return h;
@@ -92,19 +152,23 @@
     jobs.sort((a, b) => (a.status === 'running' ? 0 : 1) - (b.status === 'running' ? 0 : 1) || (b.started || 0) - (a.started || 0));
     const worker = '~/.local/share/pk-aiimage/current/pk_aiimage_worker.py';
     return `<details class="mt-4"${jobs.some(j => j.status === 'running' && !j.uuid) ? ' open' : ''}><summary class="fw-semibold">Processos nos servidores (${jobs.length})</summary>
-      <div class="ai-meta my-2">O que cada agente reporta: as execuções das tarefas acima e os trabalhos lançados à mão no servidor. Correm em processos próprios: actualizar ou reiniciar o agente não os interrompe.</div>
+      <div class="ai-meta my-2">O que cada agente reporta: as execuções das tarefas acima e os trabalhos lançados à mão no servidor. Correm em processos próprios
+        (identificados por pid + início + arranque do servidor): actualizar ou reiniciar o agente não os interrompe, e se o monitor de um trabalho terminar o agente retoma-o.</div>
       ${jobs.length ? `<div class="table-responsive"><table class="table table-sm align-middle">
-        <thead><tr><th>Trabalho</th><th>Servidor</th><th>Estado</th><th>Início</th><th>Duração</th><th>Código</th></tr></thead><tbody>
+        <thead><tr><th>Trabalho</th><th>Servidor</th><th>Ambiente</th><th>Estado</th><th>Início</th><th>Duração</th><th>Código</th></tr></thead><tbody>
         ${jobs.map(j => { const [c, t] = LOCAL[j.status] || ['light', j.status]; return `<tr>
           <td><span class="badge bg-light text-dark border">${esc(j.kind || 'other')}</span> ${esc(j.name)}<div class="ai-meta"><code>${esc(j.id)}</code>${j.plugin ? ` · plugin <code>${esc(j.plugin)}</code>` : ''}
             ${j.uuid ? ` · tarefa <a href="#" data-act="view" data-uuid="${esc(j.uuid)}"><code>${esc(j.uuid.slice(0, 8))}</code></a>` : ''}</div></td>
           <td>${esc(j.server)}${j.online ? '' : ' <span class="ai-meta">(offline)</span>'}</td>
-          <td><span class="badge bg-${c}">${t}</span>${j.status === 'running' && j.progress?.pct != null ? `<div class="ai-meta">${j.progress.pct}% ${esc(j.progress.msg || '')}</div>${A.bar(j.progress.pct)}` : ''}</td>
+          <td class="small">${j.runtime === 'docker' ? '<i class="bi bi-boxes"></i> docker' : '<i class="bi bi-cpu"></i> processo'}${resTxt(j.reserve) ? `<div class="ai-meta">${esc(resTxt(j.reserve))}${j.reserve?.gpus?.length ? ' · GPU ' + j.reserve.gpus.join(',') : ''}</div>` : ''}</td>
+          <td><span class="badge bg-${c}">${t}</span>${j.adopted ? ' <span class="badge bg-light text-dark border" title="o monitor terminou e o agente retomou o processo">retomado</span>' : ''}
+            ${j.stop_reason && j.status !== 'running' ? `<div class="ai-meta">${esc(STOP[j.stop_reason] || j.stop_reason)}</div>` : ''}
+            ${j.status === 'running' && j.progress?.pct != null ? `<div class="ai-meta">${progTxt(j.progress)}</div>${A.bar(j.progress.pct)}` : ''}</td>
           <td class="small">${j.started ? new Date(j.started * 1000).toLocaleString('pt-PT') : ''}</td>
           <td class="small">${j.started ? A.dur((j.ended || Date.now() / 1000) - j.started) : ''}</td>
           <td class="small">${j.exit_code ?? ''}</td></tr>`; }).join('')}</tbody></table></div>` : '<div class="ai-empty">Nenhum processo reportado.</div>'}
-      ${A.cmdBlock('Lançar à mão no servidor (fora do Job Manager)', `python3 ${worker} plugin imgtools.image_stats --params '{"path": "/dados/imagens"}'`)}
-      ${A.cmdBlock('Ver / saída / parar', `python3 ${worker} list ; python3 ${worker} logs ID -f ; python3 ${worker} stop ID`)}</details>`;
+      ${A.cmdBlock('Lançar à mão no servidor (fora do Job Manager)', `python3 ${worker} plugins ; python3 ${worker} plugin pkdemo.cpu_burn --params '{"seconds": 30}'`)}
+      ${A.cmdBlock('Ver / saída / parar / recuperar', `python3 ${worker} list ; python3 ${worker} logs ID -f ; python3 ${worker} logs ID --err ; python3 ${worker} stop ID ; python3 ${worker} recover`)}</details>`;
   }
 
   // ── lançamento ──
@@ -123,8 +187,11 @@
         <div class="col-md-8"><label class="form-label small mb-0" for="jType">Tipo (plugin)</label>
           <select class="form-select form-select-sm" id="jType">${typeOpts}${known ? '' : `<option value="${esc(p.type)}" selected>${esc(p.type)} (não instalado em nenhum servidor)</option>`}</select></div>
         <div class="col-md-4"><label class="form-label small mb-0" for="jName">Nome</label><input class="form-control form-control-sm" id="jName" maxlength="80" value="${esc(p.name || '')}" placeholder="(o tipo)"></div>
-        <div class="col-12"><label class="form-label small mb-0" for="jParams">Parâmetros (objecto JSON passado ao plugin)</label>
-          <textarea class="form-control form-control-sm font-monospace" id="jParams" rows="4">${esc(JSON.stringify(p.params || {}, null, 1))}</textarea></div>
+        <div class="col-12" id="jInfo"></div>
+        <div class="col-12"><div class="d-flex align-items-center"><span class="form-label small mb-0 fw-semibold">Parâmetros</span>
+          <div class="form-check form-switch ms-auto small mb-0"><input class="form-check-input" type="checkbox" id="jJson"><label class="form-check-label" for="jJson">editar em JSON</label></div></div>
+          <div class="row g-2" id="jForm"></div>
+          <textarea class="form-control form-control-sm font-monospace d-none" id="jParams" rows="4">${esc(JSON.stringify(p.params || {}, null, 1))}</textarea></div>
         <div class="col-6 col-md-3"><label class="form-label small mb-0" for="jPrio">Prioridade</label><select class="form-select form-select-sm" id="jPrio">
           ${PRIOS.map(n => `<option value="${n}"${n === (p.priority ?? 5) ? ' selected' : ''}>${n}${n === 9 ? ' (alta)' : n === 0 ? ' (baixa)' : ''}</option>`).join('')}</select></div>
         <div class="col-6 col-md-5"><label class="form-label small mb-0" for="jSrv">Servidor</label><select class="form-select form-select-sm" id="jSrv">
@@ -147,10 +214,33 @@
       <div class="d-flex gap-2 align-items-center mt-3"><button class="btn btn-primary btn-sm" id="jGo"${T.length || p.type ? '' : ' disabled'}>Lançar</button><span class="small" id="jMsg"></span></div>`);
     const uuid = uuid4();   // um UUID por formulário: clicar duas vezes (ou repetir o pedido) não cria duas tarefas
     const v = id => body.querySelector('#' + id).value.trim();
+    const sel = body.querySelector('#jType'), form = body.querySelector('#jForm'), ta = body.querySelector('#jParams'), sw = body.querySelector('#jJson');
+    const typ = () => T.find(t => t.id === sel.value);
+    let vals = p.params || {};
+    const draw = () => {   // esquema → campos; sem esquema (ou "editar em JSON") → objecto JSON
+      const t = typ(), schema = t?.params;
+      body.querySelector('#jInfo').innerHTML = pluginInfo(t);
+      const json = sw.checked || !schema;
+      sw.disabled = !schema;
+      form.classList.toggle('d-none', json);
+      ta.classList.toggle('d-none', !json);
+      form.innerHTML = schema ? paramFields(schema, vals) : '';
+      ta.value = JSON.stringify(vals, null, 1);
+    };
+    sel.onchange = () => { vals = {}; sw.checked = false; draw(); };
+    sw.onchange = () => {
+      const schema = typ()?.params;
+      if (sw.checked && schema) vals = collectParams(form, schema);
+      else { try { vals = ta.value.trim() ? JSON.parse(ta.value) : {}; } catch (e) { sw.checked = true; return alert('JSON inválido.'); } }
+      draw();
+    };
+    draw();
     body.querySelector('#jGo').onclick = async ev => {
       const msg = body.querySelector('#jMsg'), gb = x => x === '' ? 0 : Math.round(parseFloat(x) * 1024);
       let params;
-      try { params = v('jParams') ? JSON.parse(v('jParams')) : {}; } catch (e) { msg.innerHTML = '<span class="text-danger">Parâmetros: JSON inválido.</span>'; return; }
+      const schema = typ()?.params;
+      if (schema && !sw.checked) params = collectParams(form, schema);
+      else try { params = v('jParams') ? JSON.parse(v('jParams')) : {}; } catch (e) { msg.innerHTML = '<span class="text-danger">Parâmetros: JSON inválido.</span>'; return; }
       ev.target.disabled = true;
       try {
         const j = await A.api('job_create', {uuid, type: v('jType'), name: v('jName'), params, priority: +v('jPrio'), server_id: v('jSrv') ? +v('jSrv') : null,
@@ -177,14 +267,14 @@
     const kv = (k, v) => `<tr><th class="ai-meta fw-normal text-nowrap pe-3">${k}</th><td>${v}</td></tr>`;
     const produced = Array.isArray(j.result?.outputs) ? j.result.outputs.filter(r => r && r.kind && r.ref) : [];
     const body = A.modal(`${j.name} — ${ST[j.status]?.[1] || j.status}`, `
-      <div class="mb-2">${stateCell(j)}</div>
+      <div class="mb-2">${stateCell(j)}${live && j.progress ? `<div class="mt-1">${metricsHtml(j.progress)}</div>` : ''}</div>
       ${j.status === 'interrupted' ? `<div class="alert alert-warning small py-2">${esc(j.error || 'interrompida')}<br>
         A execução pode continuar no servidor: se o agente voltar a reportá-la, a tarefa é reconciliada sozinha. <b>Recuperar</b> retoma-a no mesmo servidor
         (ou arranca outra lá, com <code>ctx.resume</code> a apontar para os checkpoints desta); <b>Repetir</b> começa do zero e a execução antiga é parada quando reaparecer.</div>`
         : j.error && j.status !== 'completed' ? `<div class="alert alert-${j.status === 'cancelled' ? 'secondary' : j.status === 'queued' ? 'warning' : 'danger'} small py-1">${esc(j.error)}</div>` : ''}
       <div class="row">
         <div class="col-md-7"><table class="table table-sm small mb-2"><tbody>
-          ${kv('UUID', `<code>${esc(j.uuid)}</code>`)}${kv('Tipo', `<code>${esc(j.type)}</code>`)}
+          ${kv('UUID', `<code>${esc(j.uuid)}</code>`)}${kv('Tipo', `<code>${esc(j.type)}</code>${(() => { const t = types(A.data).find(t => t.id === j.type); return t ? ` · <i class="bi ${(RT[t.runtime] || RT.python)[0]}"></i> ${esc((RT[t.runtime] || RT.python)[1])}${resTxt(t.resources) ? ' · reserva ' + esc(resTxt(t.resources)) : ''}` : ''; })()}`)}
           ${kv('Prioridade', j.status === 'queued' && j.can_manage ? `<select class="form-select form-select-sm d-inline-block w-auto" id="jvPrio">${PRIOS.map(n => `<option${n === j.priority ? ' selected' : ''}>${n}</option>`).join('')}</select>` : j.priority)}
           ${kv('Servidor', where(j))}${kv('Requisitos', esc(reqTxt(j.requirements)) || '<span class="ai-meta">nenhum</span>')}
           ${kv('Timeout', A.dur(j.timeout))}${kv('Tentativas', `${j.attempts} atribuição(ões) · ${j.failures} falha(s) · máx. ${j.max_attempts}${j.auto_recover ? ' · recuperação automática' : ''}`)}
@@ -212,7 +302,8 @@
           <td>${r.attempt}</td><td>${esc(srvName(r.server_id))}</td><td>${badge(r.status, RUNST)}</td><td>${when(r.assigned_at)}</td>
           <td>${when(r.started_at)}${r.ended_at ? ' → ' + when(r.ended_at) : ''}</td><td class="ai-meta">${esc(r.detail || '')}${r.local_id ? ` <code>${esc(r.local_id)}</code>` : ''}</td></tr>`).join('')}</tbody></table></div>` : ''}
       ${j.result ? `<div class="fw-semibold small">Resultado</div><pre class="small bg-light border p-2" style="max-height:200px;overflow:auto">${esc(JSON.stringify(j.result, null, 1))}</pre>` : ''}
-      <div class="fw-semibold small">Log${live ? ' <span class="ai-meta">(últimas linhas; completo no fim)</span>' : ''}</div>
+      ${!live && j.progress?.metrics ? `<div class="mb-2 small">Últimas métricas: ${metricsHtml(j.progress)}</div>` : ''}
+      <div class="fw-semibold small">Log${live ? ' <span class="ai-meta">(últimas linhas; completo no fim)</span>' : ''} <span class="ai-meta">— stdout e, depois de «── stderr ──», o stderr</span></div>
       <pre class="small bg-light border p-2" style="max-height:320px;overflow:auto;white-space:pre-wrap">${esc(j.log || (live ? '(ainda sem saída)' : '(sem log)'))}</pre>`);
     const pre = body.querySelectorAll('pre');
     pre[pre.length - 1].scrollTop = 1e9;

@@ -1,0 +1,66 @@
+{
+  "name": "pkdemo",
+  "version": "1.0.0",
+  "description": "Tarefas de demonstração do executor (CPU, GPU, ficheiros, execução prolongada). Sem modelos de IA e sem dependências externas.",
+  "requires": {"python": "3.6", "agent": "2.5.0", "min_free_mb": 5},
+  "plugins": {
+    "cpu_burn": {
+      "module": "pkdemo", "function": "cpu_burn", "kind": "plugin", "runtime": "python",
+      "description": "Carga de CPU durante N segundos em W processos (mede operações/s)",
+      "params": {
+        "seconds": {"type": "int", "min": 1, "max": 86400, "default": 20, "description": "duração (s)"},
+        "workers": {"type": "int", "min": 1, "max": 64, "default": 1, "description": "processos em paralelo (reserve tantas CPUs)"}
+      },
+      "resources": {"cpus": 1, "mem_mb": 128},
+      "timeout": 90000
+    },
+    "cpu_burn_docker": {
+      "module": "pkdemo", "function": "cpu_burn", "kind": "plugin", "runtime": "docker",
+      "docker": {"image": "python:3.12-slim", "python": "python3", "network": false},
+      "description": "A mesma carga de CPU, dentro de um contentor Docker (sem rede, limites de CPU e memória)",
+      "params": {
+        "seconds": {"type": "int", "min": 1, "max": 86400, "default": 20, "description": "duração (s)"},
+        "workers": {"type": "int", "min": 1, "max": 64, "default": 1, "description": "processos em paralelo"}
+      },
+      "resources": {"cpus": 1, "mem_mb": 256},
+      "timeout": 90000
+    },
+    "gpu_check": {
+      "module": "pkdemo", "function": "gpu_check", "kind": "plugin", "runtime": "python",
+      "description": "Verifica as GPUs atribuídas (nvidia-smi: nome, memória, temperatura, utilização); com CuPy/PyTorch instalados faz também uma multiplicação de matrizes",
+      "params": {
+        "seconds": {"type": "int", "min": 1, "max": 3600, "default": 15, "description": "duração da amostragem / carga (s)"},
+        "size": {"type": "int", "min": 256, "max": 16384, "default": 2048, "description": "lado das matrizes (carga opcional)"},
+        "load": {"type": "bool", "default": true, "description": "gerar carga se houver CuPy ou PyTorch"}
+      },
+      "resources": {"gpus": 1, "cpus": 1, "mem_mb": 256},
+      "timeout": 7200
+    },
+    "file_process": {
+      "module": "pkdemo", "function": "file_process", "kind": "plugin", "runtime": "venv",
+      "venv": {"name": "pkdemo", "create": true},
+      "description": "Percorre uma pasta de datasets: hash, tamanho e linhas de cada ficheiro → manifest.csv e resumo (retoma de onde parou)",
+      "params": {
+        "input": {"type": "path", "area": "datasets", "must": "dir", "required": true, "description": "pasta dentro de data/datasets"},
+        "pattern": {"type": "str", "max_len": 100, "default": "*", "pattern": "[A-Za-z0-9_.*?\\[\\]-]+", "description": "padrão dos nomes (ex.: *.jpg)"},
+        "hash": {"type": "enum", "values": ["sha256", "md5", "none"], "default": "sha256"},
+        "max_files": {"type": "int", "min": 1, "max": 10000000, "default": 100000},
+        "throttle_ms": {"type": "int", "min": 0, "max": 10000, "default": 0, "description": "pausa por ficheiro (para testar cancelamento/retoma)"}
+      },
+      "resources": {"cpus": 1, "mem_mb": 256},
+      "timeout": 172800
+    },
+    "long_run": {
+      "module": "pkdemo", "function": "long_run", "kind": "plugin", "runtime": "python",
+      "description": "Execução prolongada em passos com checkpoint: sobrevive a reinícios do agente e retoma do último passo numa recuperação",
+      "params": {
+        "steps": {"type": "int", "min": 1, "max": 1000000, "default": 60, "description": "número de passos"},
+        "step_secs": {"type": "float", "min": 0.1, "max": 3600, "default": 10, "description": "duração de cada passo (s)"},
+        "fail_at": {"type": "int", "min": 0, "max": 1000000, "default": 0, "description": "falhar de propósito neste passo (0 = nunca)"},
+        "mem_mb": {"type": "int", "min": 0, "max": 65536, "default": 0, "description": "memória a ocupar (para testar o limite)"}
+      },
+      "resources": {"cpus": 0.25, "mem_mb": 128},
+      "timeout": 2592000
+    }
+  }
+}

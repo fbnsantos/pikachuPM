@@ -11,9 +11,12 @@ Uso (caminho estável: ~/.local/share/pk-aiimage/current/pk_aiimage_worker.py):
   pk_aiimage_worker.py run --name treino [--kind train|infer|other] [--cwd DIR] [--gpus 0,1] [--cpus 8] [--mem 32G] [--vram 20G] [--force] -- python train.py
       --gpus/--cpus/--mem/--vram: recursos reservados (aparecem no PK; --gpus limita CUDA_VISIBLE_DEVICES)
       --force: arrancar mesmo com o servidor em modo de manutenção
-  pk_aiimage_worker.py list | logs ID [-f] | stop ID | result ID
-  pk_aiimage_worker.py plugins
-  pk_aiimage_worker.py plugin imgtools.image_stats --params '{"path": "/dados/imagens"}'   (ou --params @ficheiro.json)
+  pk_aiimage_worker.py list | logs ID [-f] [--err] | stop ID [--force] | result ID
+  pk_aiimage_worker.py recover      (retoma trabalhos cujo monitor terminou; o agente fá-lo sozinho a cada minuto)
+  pk_aiimage_worker.py plugins      (ambiente, recursos e parâmetros de cada plugin)
+  pk_aiimage_worker.py plugin pkdemo.cpu_burn --params '{"seconds": 30}'   (ou --params @ficheiro.json)
+      os parâmetros são validados pelo esquema do plugin; os recursos declarados pelo plugin são reservados e
+      o trabalho só arranca se couberem nos livres
   pk_aiimage_worker.py models [list] | models add NOME VERSÃO FICHEIRO… [--framework X]
 """
 import argparse
@@ -24,6 +27,7 @@ import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import pk_aiimage_agent as boot   # noqa: E402
+import pkagent_executor             # noqa: E402
 import pkagent_models               # noqa: E402
 import pkagent_plugins              # noqa: E402
 import pkagent_tasks                # noqa: E402
@@ -74,7 +78,7 @@ def cmd_list(_a):
 
 
 def cmd_logs(a):
-    p = pkagent_tasks.jpath(a.id, "log")
+    p = pkagent_tasks.jpath(a.id, "err" if a.err else "log")
     if not os.path.exists(p):
         sys.exit("Sem registo para %s" % a.id)
     with open(p, "rb") as f:
@@ -92,10 +96,15 @@ def cmd_logs(a):
 
 def cmd_stop(a):
     try:
-        pid = pkagent_tasks.stop(a.id)
+        pid = pkagent_tasks.stop(a.id, force=a.force)
     except (ValueError, OSError) as e:
         sys.exit(str(e))
-    print("SIGTERM enviado a %s (pid %s)." % (a.id, pid))
+    print("%s enviado a %s (%s)." % ("SIGKILL" if a.force else "Pedido de paragem", a.id, pid))
+
+
+def cmd_recover(_a):
+    for jid, act in pkagent_tasks.recover() or []:
+        print(jid, act)
 
 
 def cmd_result(a):
@@ -111,7 +120,18 @@ def cmd_plugins(_a):
     if not ps:
         print("Nenhum plugin instalado (vêm nos pacotes aprovados no PK → Agent Updates → Pacotes).")
     for p in ps:
-        print("%-32s %-10s %s" % (p["id"], p["package"] + " " + p["version"], p["description"]))
+        if p.get("invalid"):
+            print("%-32s INVÁLIDO: %s" % (p["id"], p["invalid"]))
+            continue
+        r = p.get("resources") or {}
+        print("%-32s %-14s %-7s %s%s" % (p["id"], p["package"] + " " + p["version"], p["runtime"], p["description"],
+                                       " [indisponível: %s]" % p["unavailable"] if p.get("unavailable") else ""))
+        if r:
+            print("    recursos: " + ", ".join("%s=%s" % kv for kv in sorted(r.items())))
+        for k, d in sorted((p.get("params") or {}).items()):
+            extra = ", ".join("%s=%s" % (x, d[x]) for x in ("default", "min", "max", "values", "area") if x in d)
+            print("    --params %-16s %-6s %s%s%s" % (k, d["type"], "obrigatório " if d.get("required") else "",
+                                                    d.get("description", ""), " (%s)" % extra if extra else ""))
 
 
 def cmd_plugin(a):
@@ -125,7 +145,9 @@ def cmd_plugin(a):
         jid = pkagent_plugins.run(a.id, params, a.name, a.foreground, reserve=reserve_of(a), force=a.force)
     except KeyError as e:
         sys.exit(str(e).strip("'\""))
-    except pkagent_tasks.Maintenance as e:
+    except pkagent_executor.ParamError as e:
+        sys.exit("Parâmetros inválidos: %s" % e)
+    except (pkagent_tasks.Maintenance, pkagent_tasks.Refused, pkagent_executor.RuntimeUnavailable) as e:
         sys.exit(str(e))
     if not a.foreground:
         print(jid)
@@ -167,8 +189,12 @@ def main():
     lg = sub.add_parser("logs")
     lg.add_argument("id")
     lg.add_argument("-f", "--follow", action="store_true")
-    for n in ("stop", "result"):
-        sub.add_parser(n).add_argument("id")
+    lg.add_argument("--err", action="store_true", help="stderr (trabalhos do executor)")
+    st = sub.add_parser("stop")
+    st.add_argument("id")
+    st.add_argument("--force", action="store_true", help="SIGKILL imediato")
+    sub.add_parser("result").add_argument("id")
+    sub.add_parser("recover")
     sub.add_parser("plugins")
     pl = sub.add_parser("plugin")
     pl.add_argument("id", help="pacote.plugin")
@@ -186,7 +212,7 @@ def main():
     ma.add_argument("--framework")
     ma.add_argument("--notes")
     a = ap.parse_args()
-    fn = {"run": cmd_run, "list": cmd_list, "logs": cmd_logs, "stop": cmd_stop, "result": cmd_result,
+    fn = {"run": cmd_run, "list": cmd_list, "logs": cmd_logs, "stop": cmd_stop, "result": cmd_result, "recover": cmd_recover,
           "plugins": cmd_plugins, "plugin": cmd_plugin, "models": cmd_models}.get(a.op)
     if not fn:
         return ap.print_help()

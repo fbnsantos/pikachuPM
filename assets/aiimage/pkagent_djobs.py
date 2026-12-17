@@ -18,16 +18,20 @@ comandos livres. Cada execução corre como trabalho do pkagent_tasks, num proce
   * perder a ligação ao PK NÃO interrompe a tarefa — o agente nunca a pára por falta de heartbeat; o lease é só
     do lado do PK (passado o lease sem notícias marca-a "interrupted" e reconcilia quando o agente voltar);
   * reiniciar/actualizar o agente também não (o registo fica em djobs/<run_id>.json).
-O tempo limite da tarefa é imposto aqui (pelo monitor do pkagent_tasks), não pelo PK.
+O tempo limite da tarefa é imposto aqui (pelo monitor do pkagent_tasks), não pelo PK. A execução em si é do
+pkagent_executor: parâmetros validados pelo esquema do plugin, ambiente (python / venv / docker), reserva de
+recursos com admissão (várias tarefas em simultâneo enquanto houver CPUs, memória e GPUs livres) e limites.
+Parâmetros inválidos → "failed" com no_retry (repetir não adianta); recursos ou ambiente em falta → "rejected"
+(o PK volta a pô-la na fila e tenta outro servidor).
 """
 import json
 import os
 import re
-import signal
 import tempfile
 import time
 
 import pk_aiimage_agent as boot
+import pkagent_executor
 import pkagent_plugins
 import pkagent_storage
 import pkagent_tasks
@@ -99,11 +103,7 @@ def refresh(r):
         if now - r.get("received", now) > START_GRACE:
             st, err = "interrupted", "o registo local do trabalho desapareceu"
     else:
-        js = j.get("status")
-        if js in ("running", "starting") and j.get("pid") and not boot.pid_alive(j["pid"]):
-            js = "lost"
-        if js == "starting" and not j.get("pid") and now - (j.get("started") or now) > START_GRACE:
-            js = "lost"
+        js = pkagent_tasks.effective(j)
         if js == "running":
             st = "running"
             if r.get("cancel"):   # o cancelamento chegou antes de o processo arrancar: pára agora
@@ -117,6 +117,12 @@ def refresh(r):
                 st, err = "cancelled", r.get("cancel_reason") or "cancelada"
             elif j.get("timed_out"):
                 st, err = "failed", "tempo limite de %ss esgotado" % j.get("timeout")
+            elif j.get("stop_reason") == "memory":
+                st, err = "failed", "limite de memória excedido (%s MB)" % (j.get("limits") or {}).get("mem_mb")
+            elif j.get("stop_reason") == "output":
+                st, err = "failed", "saída demasiado grande"
+            elif j.get("exit_code") == 125 and (j.get("runtime") or {}).get("type") == "docker":
+                st, err = "failed", "o contentor não arrancou (ver o log)"
             else:
                 st, err = "failed", "o plugin terminou com o código %s" % j.get("exit_code")
         r["progress"] = j.get("progress") or r.get("progress")
@@ -157,6 +163,17 @@ def _result(r):
         return None
 
 
+def job_log(jid, n):
+    """Fim do stdout (sem as linhas de progresso) e, se houver, do stderr."""
+    out = _tail(pkagent_tasks.jpath(jid, "log"), n)
+    if out is not None:
+        out = "\n".join(l for l in out.split("\n") if not l.startswith("##pk-progress "))
+    err = _tail(pkagent_tasks.jpath(jid, "err"), n // 2)
+    if err:
+        out = ((out or "").rstrip("\n")[-(n // 2):] + "\n── stderr ──\n" + err) if out else err
+    return out
+
+
 def report():
     """Relatórios para o heartbeat: execuções activas primeiro, depois as finais que o PK ainda não confirmou."""
     out = []
@@ -169,8 +186,10 @@ def report():
         e = {"uuid": r["uuid"], "run_id": r["run_id"], "status": r["status"], "local_id": r.get("local_id"),
              "progress": r.get("progress"), "exit_code": r.get("exit_code"), "error": r.get("error"),
              "started": r.get("started"), "ended": r.get("ended")}
+        if r.get("no_retry"):
+            e["no_retry"] = True
         if r.get("local_id") and r["status"] != "rejected":
-            e["log"] = _tail(pkagent_tasks.jpath(r["local_id"], "log"), LOG_FINAL if fin else LOG_RUNNING)
+            e["log"] = job_log(r["local_id"], LOG_FINAL if fin else LOG_RUNNING)
             if fin:
                 e["result"] = _result(r)
         out.append(e)
@@ -182,11 +201,13 @@ def active():
 
 
 def max_jobs(ngpus, cfg=None):
+    """Máximo de tarefas em simultâneo (PK_AIIMAGE_DJOBS_MAX / djobs_max no config). Por omissão: o maior entre o
+    nº de GPUs e min(8, CPUs) — cada tarefa só arranca se a sua reserva couber nos recursos livres."""
     v = os.environ.get("PK_AIIMAGE_DJOBS_MAX") or (cfg or {}).get("djobs_max")
     try:
         return max(0, min(64, int(v)))
     except (TypeError, ValueError):
-        return max(1, ngpus)
+        return max(1, ngpus, min(8, pkagent_tasks.cpus_total()))
 
 
 def capacity(gpus, cfg=None):
@@ -197,8 +218,10 @@ def capacity(gpus, cfg=None):
     mx = max_jobs(n, cfg)
     res = set(pkagent_tasks.reserved()["gpus"])
     mt = pkagent_tasks.maintenance()
+    c = pkagent_tasks.capacity()
     return {"max": mx, "running": run, "free_gpus": [i for i in range(n) if i not in res],
-            "accepting": bool(not mt.get("on") and run < mx)}
+            "accepting": bool(not mt.get("on") and run < mx), "cpus_total": c["cpus_total"], "cpus_free": c["cpus_free"],
+            "mem_free_mb": c["mem_free_mb"], "docker": pkagent_executor.docker_info()["ok"]}
 
 
 def _refs(v):
@@ -238,6 +261,10 @@ def receive(offers, gpus, cfg=None):
             why = "sem capacidade (%d/%d tarefas)" % (cap["running"], cap["max"])
         elif not pkagent_plugins.ID_RE.match(typ) or typ not in pkagent_plugins.discover():
             why = "tipo %s não instalado neste servidor" % typ
+        else:
+            want = max(want, int(pkagent_plugins.discover()[typ]["exec"]["resources"].get("gpus") or 0))
+        if why:
+            pass
         elif want:
             pick = _pick_gpus(want, int(req.get("vram_mb") or 0), gpus, cap["free_gpus"])
             if pick is None:
@@ -263,6 +290,14 @@ def receive(offers, gpus, cfg=None):
                                 meta={"uuid": uuid, "djob": {"uuid": uuid, "run_id": run_id, "inputs": _refs(o.get("inputs")),
                                                              "outputs": _refs(o.get("outputs")), "resume": resume}})
             boot.log("Tarefa %s (%s) aceite: execução %s, trabalho %s" % (uuid, typ, run_id[:8], r["local_id"]))
+        except pkagent_executor.ParamError as e:   # repetir não adianta
+            r.update(status="failed", error="parâmetros inválidos: %s" % e, ended=int(time.time()), no_retry=True)
+            _save(r)
+            boot.log("Tarefa %s recusada: parâmetros inválidos (%s)" % (uuid, e))
+        except (pkagent_tasks.Refused, pkagent_executor.RuntimeUnavailable) as e:   # o PK tenta mais tarde / outro servidor
+            r.update(status="rejected", error=str(e), ended=int(time.time()))
+            _save(r)
+            boot.log("Tarefa %s recusada: %s" % (uuid, e))
         except Exception as e:   # não arrancou: o PK volta a pô-la na fila
             r.update(status="rejected", error="não arrancou: %s" % e, ended=int(time.time()))
             _save(r)
@@ -271,12 +306,12 @@ def receive(offers, gpus, cfg=None):
 def _stop(r):
     """SIGTERM; se o processo continuar 60 s depois do pedido de paragem, SIGKILL."""
     j = _local(r)
-    if not (j and j.get("status") == "running" and boot.pid_alive(j.get("pid"))):
+    if not (j and pkagent_tasks.effective(j) in pkagent_tasks.ACTIVE):
         return
     try:
         if time.time() - (r.get("cancel_at") or time.time()) > 60:
-            os.kill(j["pid"], signal.SIGKILL)
-        else:
+            pkagent_tasks.stop(r["local_id"], force=True)
+        elif not j.get("cancel_requested"):
             pkagent_tasks.stop(r["local_id"])
     except (ValueError, OSError):
         pass

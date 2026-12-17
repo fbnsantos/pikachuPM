@@ -24,7 +24,9 @@ $store = [
         $S3["$b/$k"] = $body;
         return null;
     },
-    'head' => fn($b, $k) => isset($S3["$b/$k"]) ? ['sha256' => hash('sha256', $S3["$b/$k"]), 'size' => strlen($S3["$b/$k"])] : ['sha256' => null, 'size' => -1],
+    // por referência (uma arrow function copiaria o $S3 vazio do momento em que foi criada)
+    'head' => function ($b, $k) use (&$S3) { return isset($S3["$b/$k"]) ? ['sha256' => hash('sha256', $S3["$b/$k"]), 'size' => strlen($S3["$b/$k"])] : ['sha256' => null, 'size' => -1]; },
+    'get' => function ($b, $k) use (&$S3) { return $S3["$b/$k"] ?? null; },
 ];
 $jobs = $jobStatus = [];
 $deps = ['store' => $store, 'job' => function (array $spec) use (&$jobs, &$jobStatus) { $jobs[] = $spec; $jobStatus[$spec['uuid']] = 'queued'; return ['ok' => true, 'uuid' => $spec['uuid']]; },
@@ -154,6 +156,60 @@ ok(array_column($img(MGR, 1)[1]['editors'], 'name') === ['dani'] && call(VIEW, '
 [$c, $h] = call(VIEW, 'as_history', [], ['version_id' => $V, 'sha256' => $sha(1)]);
 ok($c === 200 && count($h['saves']) === 7 && $h['saves'][0]['by'] === 'eva' && count(array_filter($h['revisions'], fn($x) => $x['id'] === 'a1')) === 2 && $h['coverage'][0]['status'] === 'complete',
    'histórico: gravações (quem, quando, o quê), todas as revisões e a cobertura ' . json_encode(array_column($h['saves'] ?? [], 'by')));
+
+// ── tipos da 2.ª versão: polígonos com buracos, caixas orientadas, pontos-chave, máscaras (no documento e no MinIO), mapa semântico ──
+$rle = function (int $w, int $h, callable $on): array {   // RLE do PK: fundo/objecto alternados, linha a linha, a começar pelo fundo
+    $c = []; $cur = 0; $len = 0;
+    for ($y = 0; $y < $h; $y++) for ($x = 0; $x < $w; $x++) { $v = $on($x, $y) ? 1 : 0; if ($v !== $cur) { $c[] = $len; $len = 0; $cur = $v; } $len++; }
+    $c[] = $len;
+    return $c;
+};
+$png = function (int $w, int $h, callable $px, int $ct = 0): string {
+    $raw = '';
+    for ($y = 0; $y < $h; $y++) { $raw .= "\0"; for ($x = 0; $x < $w; $x++) { $v = $px($x, $y); $raw .= $ct === 0 ? chr($v) : str_repeat(chr($v), 3); } }
+    $ch = fn($t, $d) => pack('N', strlen($d)) . $t . $d . pack('N', crc32($t . $d));
+    return "\x89PNG\r\n\x1a\n" . $ch('IHDR', pack('NNCCCCC', $w, $h, 8, $ct, 0, 0, 0)) . $ch('IDAT', gzcompress($raw)) . $ch('IEND', '');
+};
+[, $r] = $img(ANN, 3);
+$up = [['id' => 'pg1', 'type' => 'polygon', 'class' => ['id' => 0], 'polygons' => [['outer' => [[10, 10], [120, 10], [120, 100], [10, 100]], 'holes' => [[[40, 40], [60, 40], [50, 60]]]], ['outer' => [[150, 20], [190, 20], [170, 60]]]]],
+       ['id' => 'ob1', 'type' => 'obbox', 'class' => ['id' => 1], 'obbox' => ['cx' => 100, 'cy' => 75, 'w' => 60, 'h' => 20, 'angle' => -35.5]],
+       ['id' => 'kp1', 'type' => 'keypoints', 'class' => ['id' => 0], 'keypoints' => [['name' => 'base', 'x' => 20, 'y' => 30, 'v' => 2], ['name' => 'ponta', 'x' => 80, 'y' => 35, 'v' => 1], ['name' => 'meio', 'x' => null, 'y' => null, 'v' => 0]]],
+       ['id' => 'mk1', 'type' => 'mask', 'class' => ['id' => 1], 'bbox' => ['x' => 20, 'y' => 10, 'w' => 30, 'h' => 10], 'mask' => ['encoding' => 'rle', 'size' => [150, 200], 'counts' => $rle(200, 150, fn($x, $y) => $x >= 20 && $x < 50 && $y >= 10 && $y < 20)]]];
+[$c, $r] = $save(ANN, 3, $r['state'], $up);
+$by = fn($r) => array_column($r['annotations'] ?? [], null, 'id');
+ok($c === 200 && $r['summary']['created'] === 4 && count($by($r)['pg1']['polygons'][0]['holes']) === 1 && $by($r)['ob1']['obbox']['angle'] == -35.5 && $by($r)['kp1']['keypoints'][2]['v'] === 0
+   && $by($r)['mk1']['mask']['counts'][0] === 10 * 200 + 20, 'polígono com buraco e 2 partes, caixa orientada, pontos-chave (oculto e não marcado) e máscara RLE no documento ' . json_encode($c === 200 ? $r['summary'] : $r));
+[$c, $m] = call(VIEW, 'as_mask', [], ['version_id' => $V, 'sha256' => $sha(3), 'id' => 'mk1']);
+ok($c === 200 && $m['encoding'] === 'rle' && $m['size'] === [150, 200] && array_sum($m['counts']) === 30000 && $m['counts'][1] === 30, 'as_mask: RLE do documento (o leitor pode ver)');
+// RLE com mais de 20 000 números → o PK grava-o no MinIO e a anotação fica com ref
+$big = $rle(200, 150, fn($x, $y) => ($x + $y) % 2 === 0);
+ok(count($big) > AI_AN_RLE_INLINE, 'máscara de teste com ' . count($big) . ' números (> ' . AI_AN_RLE_INLINE . ')');
+[$c, $r] = $save(ANN, 3, $r['state'], [['id' => 'mk2', 'type' => 'mask', 'class' => ['id' => 0], 'mask' => ['encoding' => 'rle', 'size' => [150, 200], 'counts' => $big]]]);
+$ref = $c === 200 ? ($by($r)['mk2']['mask'] ?? []) : [];
+ok($c === 200 && isset($ref['ref'], $ref['sha256']) && !isset($ref['counts']) && isset($S3[$ref['ref']]), 'RLE grande: vai para o MinIO (ref + sha256), não para a BD ' . json_encode($c === 200 ? $ref : $r));
+[$c, $m] = call(ANN, 'as_mask', [], ['version_id' => $V, 'sha256' => $sha(3), 'id' => 'mk2']);
+ok($c === 200 && $m['counts'] === $big, 'as_mask: o PK lê o RLE do MinIO e devolve os mesmos números ' . ($c === 200 ? '' : json_encode($m)));
+$mk2 = $by($r)['mk2'];
+[$c, $r] = $save(ANN, 3, $r['state'], [['id' => 'mk2', 'type' => 'mask', 'class' => ['id' => 1], 'mask' => $mk2['mask'], 'revision' => 2]]);
+ok($c === 200 && $by($r)['mk2']['class']['id'] === 1 && $by($r)['mk2']['revision'] === 2 && $by($r)['mk2']['mask']['ref'] === $ref['ref'], 'mudar a classe de uma máscara do MinIO: a referência confirma-se (head) e não se reenvia ' . ($c === 200 ? '' : json_encode($r)));
+// mapa semântico: PNG em tons de cinzento, valor do píxel → classe
+$sem = $png(200, 150, fn($x, $y) => $y < 50 ? 0 : ($x < 100 ? 1 : 2));
+[$c, $r] = $save(ANN, 3, $r['state'], [['id' => 'sm1', 'type' => 'semantic', 'labels' => ['0' => null, '1' => 0, '2' => 1], 'mask' => ['encoding' => 'png', 'size' => [150, 200], 'data' => base64_encode($sem)]]]);
+$sm = $c === 200 ? $by($r)['sm1'] : null;
+ok($c === 200 && isset($sm['mask']['ref']) && !isset($sm['mask']['data']) && !isset($sm['class']) && $sm['labels'] == ['0' => null, '1' => 0, '2' => 1], 'segmentação semântica: o PNG vai para o MinIO, labels guardadas ' . json_encode($c === 200 ? $sm : $r));
+[$c, $m] = call(ANN, 'as_mask', [], ['version_id' => $V, 'sha256' => $sha(3), 'id' => 'sm1']);
+ok($c === 200 && $m['encoding'] === 'png' && base64_decode($m['data']) === $sem && $m['type'] === 'semantic', 'as_mask: devolve o PNG tal como foi gravado');
+$st = $r['state'];
+ok($save(ANN, 3, $st, [['id' => 'sm2', 'type' => 'semantic', 'labels' => ['1' => 0], 'mask' => ['encoding' => 'png', 'size' => [150, 200], 'data' => base64_encode($png(200, 150, fn() => 1, 2))]]])[0] === 422,
+   'semântica em PNG a cores (RGB) → 422');
+ok($save(ANN, 3, $st, [['id' => 'mk3', 'type' => 'mask', 'class' => ['id' => 0], 'mask' => ['encoding' => 'rle', 'size' => [100, 100], 'counts' => [10000]]]])[0] === 422, 'máscara com outras dimensões → 422 (referencial da imagem original)');
+ok($save(ANN, 3, $st, [['id' => 'pg2', 'type' => 'polygon', 'class' => ['id' => 0], 'polygons' => [['outer' => [[10, 10], [250, 10], [100, 100]]]]]])[0] === 422, 'polígono fora da imagem → 422');
+ok(call(ANN, 'as_mask', [], ['version_id' => $V, 'sha256' => $sha(1), 'id' => 'mk1'])[0] === 404 && call(ANN, 'as_mask', [], ['version_id' => $V, 'sha256' => $sha(3), 'id' => 'pg1'])[0] === 404
+   && call(OUT, 'as_mask', [], ['version_id' => $V, 'sha256' => $sha(3), 'id' => 'mk1'])[0] === 404, 'as_mask: só máscaras da própria imagem, só quem vê o projecto');
+$S3[$ref['ref']] .= ' ';
+ok(call(ANN, 'as_mask', [], ['version_id' => $V, 'sha256' => $sha(3), 'id' => 'mk2'])[0] === 409, 'as_mask: ficheiro adulterado no MinIO (SHA-256 diferente) → 409');
+[$c, $r] = $save(ANN, 3, $st, [], [['id' => 'mk1', 'revision' => 1]]);
+ok($c === 200 && call(ANN, 'as_mask', [], ['version_id' => $V, 'sha256' => $sha(3), 'id' => 'mk1'])[0] === 404, 'máscara retirada: já não se lê');
 
 // ── agregados ──
 call(MGR, 'ds_publish', ['version_id' => $V]);

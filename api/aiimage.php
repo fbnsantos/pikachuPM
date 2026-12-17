@@ -3002,6 +3002,16 @@ function ai_md_deps(PDO $pdo, int $uid, bool $isAdmin): array {
              'encrypt' => fn(string $v) => bk_encrypt($v), 'pk_access_key' => $scfg['access_key']];
     if (!$scfg['enabled']) return $deps;
     $cpk = ai_st_client($scfg, $secret);
+    // máscaras de anotações (Annotation Studio): confirmar uma referência e ler o ficheiro (no máximo 64 MB, como na entrada)
+    $deps['store']['head'] = function (string $b, string $k) use ($cpk) {
+        $h = ai_st_head($cpk, $b, $k);
+        return is_array($h) && !isset($h['error']) ? $h : ($h === null ? ['sha256' => null, 'size' => -1] : null);
+    };
+    $deps['store']['get'] = function (string $b, string $k) use ($cpk) {
+        if (ai_st_key_problem($b, $k)) return null;
+        $r = ai_st_s3($cpk, 'GET', $b, $k, [], ['timeout' => 120]);
+        return $r['status'] === 200 && strlen((string)$r['body']) <= 64 * 1048576 ? $r['body'] : null;
+    };
     $deps['store']['put'] = function (string $b, string $k, string $body, string $sha, string $ctype = 'application/json') use ($cpk, $scfg, $pdo, $uid) {
         if ($p = ai_st_key_problem($b, $k)) return $p;
         $h = ai_st_head($cpk, $b, $k);

@@ -42,6 +42,10 @@ $store = [
         $o = $pdo->prepare("SELECT body FROM fake_s3 WHERE k=?"); $o->execute(["$b/$k"]); $o = $o->fetchColumn();
         return $o === false ? ['sha256' => null, 'size' => -1] : ['sha256' => hash('sha256', $o), 'size' => strlen($o)];
     },
+    'get' => function ($b, $k) use ($pdo) {
+        $o = $pdo->prepare("SELECT body FROM fake_s3 WHERE k=?"); $o->execute(["$b/$k"]); $o = $o->fetchColumn();
+        return $o === false ? null : $o;
+    },
 ];
 if ($fresh) {   // dados de exemplo, criados pela própria API
     $pdo->exec("CREATE TABLE aiimg_store_objects (bucket TEXT, okey TEXT, key_hash TEXT, sha256 TEXT, size INT, name TEXT)");

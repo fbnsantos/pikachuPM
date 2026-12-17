@@ -42,7 +42,7 @@ foreach ($AIIMG_NAV as $sec => $items) {
     foreach ($items as $id => [$label, $icon, $opt]) {
         $hasFile = !empty($opt['file']) && is_file($aiDir . $id . '.js');
         $aiMods[] = ['id' => $id, 'label' => $label, 'icon' => $icon, 'section' => $sec, 'desc' => $opt['desc'] ?? '',
-                     'collapse' => !empty($opt['collapse']), 'ctx' => !empty($opt['ctx']), 'file' => $hasFile, 'v' => $hasFile ? filemtime($aiDir . $id . '.js') : 0];
+                     'collapse' => !empty($opt['collapse']), 'ctx' => !empty($opt['ctx']), 'file' => $hasFile, 'v' => $hasFile ? max(array_map('filemtime', array_merge([$aiDir . $id . '.js'], glob($aiDir . $id . '_*.js') ?: []))) : 0];
     }
 }
 $aiCoreV = @filemtime($aiDir . 'core.js') ?: 1;

@@ -4,6 +4,8 @@
 //   • as_save    POST {version_id, sha256, base, width, height, upsert[], remove[], coverage?, force?} → grava (revisões novas) ou devolve o conflito
 //   • as_lock    POST {version_id, sha256, release?} → sinal "estou a editar" (90 s, renovado pelo browser); devolve os outros editores
 //   • as_history GET  ?version_id&sha256 → gravações do estúdio e todas as revisões das anotações da imagem
+//   • as_mask    GET  ?version_id&sha256&id → conteúdo da máscara (instância ou semântica) de uma anotação actual da imagem: RLE do documento
+//                     ou o ficheiro do MinIO lido pelo PK (o browser nunca recebe credenciais nem escolhe a chave: só o id da anotação)
 // Concorrência: o estado (revisões actuais + cobertura) vai em cada gravação; se alguém mudou a imagem entretanto → {ok:false, conflict}
 // com o estado novo, e o browser decide (recarregar ou reaplicar por cima com force). Mesmo com force, o an_put verifica a revisão de cada
 // anotação na transacção: duas pessoas nunca se sobrescrevem em silêncio.
@@ -12,8 +14,8 @@
 // de anotar; as dos outros (ou validadas, ou de modelos) precisam de "rever".
 // Uma imagem sem objectos anota-se com a cobertura "verificada sem objectos" (empty): não é preciso nenhum modelo de IA.
 
-const AI_AS_ACTIONS = ['as_image', 'as_save', 'as_lock', 'as_history'];
-const AI_AS_GET = ['as_image', 'as_history'];
+const AI_AS_ACTIONS = ['as_image', 'as_save', 'as_lock', 'as_history', 'as_mask'];
+const AI_AS_GET = ['as_image', 'as_history', 'as_mask'];
 const AI_AS_LOCK_SECS = 90;
 const AI_AS_MAX_CHANGES = 1000;
 
@@ -73,7 +75,7 @@ function ai_as_locks(PDO $pdo, int $did, string $sha, int $uid, callable $uname)
 function ai_as_view(PDO $pdo, array $S, array $it, int $uid, callable $uname, array $deps): array {
     $did = (int)$S['dataset_id'];
     $sha = $it['sha256'];
-    $pub = ai_md_items_public($pdo, $S, [$it], $deps, ['thumb', 'preview', 'webp', 'meta'])[0];
+    $pub = ai_md_items_public($pdo, $S, [$it], $deps, ['thumb', 'preview', 'webp', 'tiles', 'meta'])[0];   // tiles: pirâmide para imagens grandes
     $cur = ai_an_current($pdo, $did, $sha);
     $cov = ai_as_cov($pdo, $did, $sha);
     $dims = ai_as_dims($pdo, $sha, $pub);
@@ -125,6 +127,28 @@ function ai_as_api(PDO $pdo, string $action, string $method, int $uid, bool $isA
         $st->execute([$did, $it['sha256']]);
         $cov = array_map(fn($r) => ['revision' => (int)$r['revision'], 'status' => $r['status'], 'by' => $r['set_by'] ? $uname((int)$r['set_by']) : null, 'at' => $r['set_at']], $st->fetchAll(PDO::FETCH_ASSOC));
         return ['saves' => $saves, 'revisions' => $revs, 'coverage' => $cov];
+    }
+    case 'as_mask': {
+        [$S, $it] = ai_as_scope($pdo, $P, $uid, $isAdmin);
+        $id = (string)($P['id'] ?? '');
+        $r = ai_an_current($pdo, (int)$S['dataset_id'], $it['sha256'])[$id] ?? null;
+        $a = $r && $r['status'] !== 'rejected' ? json_decode($r['data_json'], true) : null;
+        $m = is_array($a['mask'] ?? null) ? $a['mask'] : null;
+        if (!$m) ai_pj_fail(404, 'Máscara não encontrada nesta imagem');
+        $out = ['id' => $id, 'revision' => (int)$r['revision'], 'type' => $a['type'], 'encoding' => $m['encoding'], 'size' => $m['size']];
+        if (isset($m['counts'])) return $out + ['counts' => $m['counts']];
+        if (empty($store['get'])) ai_pj_fail(409, 'O armazenamento MinIO não está configurado (página Storage): não é possível ler a máscara');
+        [$b, $k] = explode('/', (string)$m['ref'], 2) + [1 => ''];
+        if (!in_array($b, AI_AN_MASK_BUCKETS, true) || $k === '') ai_pj_fail(422, 'Referência da máscara inválida');
+        $body = ($store['get'])($b, $k);
+        if (!is_string($body)) ai_pj_fail(404, 'A máscara não está no MinIO (' . $m['ref'] . ')');
+        if (hash('sha256', $body) !== $m['sha256']) ai_pj_fail(409, 'O ficheiro da máscara no MinIO não corresponde ao SHA-256 da anotação');
+        if ($m['encoding'] === 'rle') {
+            $j = json_decode($body, true);
+            if (!is_array($j['counts'] ?? null)) ai_pj_fail(422, 'Ficheiro RLE inválido');
+            return $out + ['counts' => $j['counts']];
+        }
+        return $out + ['data' => base64_encode($body)];
     }
     case 'as_save': {
         [$S, $it] = ai_as_scope($pdo, $P, $uid, $isAdmin, 'annotate');

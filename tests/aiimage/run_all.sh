@@ -43,7 +43,7 @@ echo "== contexto de trabalho comum (projecto, dataset, versão, servidor; aiima
 php tests/aiimage/test_context.php || rc=1
 echo "== Data Explorer (filtros, facetas, tags, comparação, subconjuntos, envio, semelhança; aiimage_explorer.php) =="
 php tests/aiimage/test_explorer.php || rc=1
-echo "== Annotation Studio (concorrência, retirar, imagens vazias, histórico; aiimage_studio.php) =="
+echo "== Annotation Studio (concorrência, retirar, imagens vazias, histórico, máscaras e as_mask; aiimage_studio.php) =="
 php tests/aiimage/test_studio.php || rc=1
 echo "== interface (Chrome/Edge sem janela sobre o ui_harness; saltado sem browser) =="
 python3 -I tests/aiimage/test_ui.py || rc=1

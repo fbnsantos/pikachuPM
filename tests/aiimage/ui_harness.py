@@ -14,6 +14,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.abspath(os.path.join(HERE, "..", ".."))
 PORT = int(sys.argv[1]) if len(sys.argv) > 1 else 8765
 
+PJ_ACTIONS = json.loads(subprocess.check_output(["php", "-r", "require 'api/aiimage_projects.php'; echo json_encode(AI_PJ_ACTIONS);"], cwd=REPO).decode())
 tab = subprocess.check_output(["php", os.path.join(REPO, "tabs", "aiimage.php")], cwd=REPO).decode()
 now, ts = int(time.time()), time.strftime("%Y-%m-%d %H:%M:%S")
 # plugins do pacote de demonstração tal como o agente 2.5 os reporta (runtime, esquema, recursos; Docker indisponível)
@@ -206,9 +207,13 @@ html = """<!doctype html><html><head><meta charset="utf-8"><title>AI Image (simu
 <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.0/dist/js/bootstrap.bundle.min.js"></script>
 <script>
 window.__calls = []; const MOCK = %s, HIST = %s, INST = %s, JOBS = %s, SERIES = %s, STORE = %s, LS = %s;
+const realFetch = window.fetch, PJ = %s;
+// Projects: backend real (projects_cli.php sobre SQLite). Utilizador: ?uid=N no URL (1 admin, 2 ana, 3 rui, 4 marta, 5 joão, 6 sofia)
+window.__uid = +(new URLSearchParams(location.search).get('uid') || 2);
 window.fetch = async (url, opt) => { window.__calls.push([url, opt && opt.body]);
   const a = new URL(url, location.href).searchParams.get('action');
   const q = new URL(url, location.href).searchParams;
+  if (PJ.includes(a)) return realFetch('/pj?' + q + '&uid=' + window.__uid, opt && opt.body ? {method: 'POST', body: opt.body} : {});
   const body = a === 'list' ? MOCK : a === 'history' ? HIST : a === 'install_get' ? {install: INST[q.get('id')]} : a === 'install_create' ? {ok: true, id: 8, status: 'queued'}
     : a === 'sched_config' && !(opt && opt.body) ? {config: MOCK.sched, categories: ['interactive', 'batch', 'training']}
     : a === 'sched_config' ? {ok: true, config: JSON.parse(opt.body).config}
@@ -228,15 +233,45 @@ window.fetch = async (url, opt) => { window.__calls.push([url, opt && opt.body])
   return {ok: true, status: 200, json: async () => body}; };
 window.onerror = (m, s, l) => { document.title = 'ERR ' + m + ' @' + l; };
 </script></head><body><header style="background:#ffcc00;padding:10px">Cabeçalho do PK (simulado)</header><main style="padding:20px">%s</main></body></html>
-""" % (json.dumps(MOCK), json.dumps(HIST), json.dumps(INST), json.dumps(JOBS), json.dumps(SERIES), json.dumps(STORE), json.dumps(LS), tab)
+""" % (json.dumps(MOCK), json.dumps(HIST), json.dumps(INST), json.dumps(JOBS), json.dumps(SERIES), json.dumps(STORE), json.dumps(LS), json.dumps(PJ_ACTIONS), tab)
 
 root = tempfile.mkdtemp(prefix="aiimg-ui-")
+PJ_DB = os.path.join(root, "projects.sqlite")
+
+
+class Handler(http.server.SimpleHTTPRequestHandler):
+    def _pj(self, body):
+        from urllib.parse import urlparse, parse_qs
+        q = {k: v[0] for k, v in parse_qs(urlparse(self.path).query).items()}
+        uid, action = q.pop("uid", "2"), q.get("action", "")
+        r = subprocess.run(["php", os.path.join(HERE, "projects_cli.php"), PJ_DB, action, "POST" if body is not None else "GET", uid],
+                           input=json.dumps({"in": json.loads(body or "{}") if body else {}, "get": q}).encode(), stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        try:
+            out = json.loads(r.stdout.decode())
+        except ValueError:
+            out = {"code": 500, "body": {"error": (r.stdout + r.stderr).decode()[-500:]}}
+        data = json.dumps(out["body"]).encode()
+        self.send_response(out["code"])
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_GET(self):
+        if self.path.startswith("/pj?"):
+            return self._pj(None)
+        return super().do_GET()
+
+    def do_POST(self):
+        if self.path.startswith("/pj?"):
+            return self._pj(self.rfile.read(int(self.headers.get("Content-Length") or 0)).decode())
+        self.send_error(404)
 shutil.copytree(os.path.join(REPO, "assets", "aiimage", "app"), os.path.join(root, "assets", "aiimage", "app"))
 open(os.path.join(root, "index.html"), "w", encoding="utf-8").write(html)
 os.chdir(root)
 print("http://127.0.0.1:%d/#/overview  (Ctrl+C para parar)" % PORT, flush=True)
 try:
-    http.server.ThreadingHTTPServer(("127.0.0.1", PORT), http.server.SimpleHTTPRequestHandler).serve_forever()
+    http.server.ThreadingHTTPServer(("127.0.0.1", PORT), Handler).serve_forever()
 except KeyboardInterrupt:
     pass
 finally:

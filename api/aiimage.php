@@ -45,6 +45,7 @@ const AI_PKG_NAME    = '/^[a-z][a-z0-9_]{1,39}$/';
 
 require_once __DIR__ . '/broker_lib.php';      // bk_encrypt / bk_decrypt (secret do MinIO cifrada)
 require_once __DIR__ . '/aiimage_store.php';   // armazenamento MinIO do AI Image (funções puras; inclui s3_lib.php)
+require_once __DIR__ . '/aiimage_projects.php';   // Projects: papéis, permissões por projecto, referências partilhadas, auditoria
 
 function ai_err(int $code, string $msg): void {
     http_response_code($code);
@@ -607,7 +608,7 @@ try {
 
 // ── Schema ───────────────────────────────────────────────────────
 // Só corre quando AI_SCHEMA muda (sobe-o ao alterar tabelas/colunas abaixo); o normal é uma consulta por pedido.
-const AI_SCHEMA = '10';
+const AI_SCHEMA = '11';
 $aiSchemaOk = false;
 try { $aiSchemaOk = $pdo->query("SELECT v FROM aiimg_settings WHERE k='schema'")->fetchColumn() === AI_SCHEMA; } catch (PDOException $e) {}
 if (!$aiSchemaOk) {
@@ -911,6 +912,7 @@ $pdo->exec("CREATE TABLE IF NOT EXISTS aiimg_store_perms (
     updated_at DATETIME NOT NULL,
     PRIMARY KEY (user_id, bucket)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci");
+ai_pj_schema($pdo);   // Projects (schema 11): projectos, membros, registos de datasets/modelos/…, referências, auditoria
 $pdo->prepare("REPLACE INTO aiimg_settings (k, v) VALUES ('schema', ?)")->execute([AI_SCHEMA]);
 }
 
@@ -2878,6 +2880,12 @@ function ai_new_pair_code(PDO $pdo, int $id): void {
 $in = $method === 'POST' ? ai_body() : [];
 $POST = fn() => $method === 'POST' || ai_err(405, 'POST');
 
+// Projects (api/aiimage_projects.php): permissões verificadas lá, por projecto e por acção
+if (in_array($action, AI_PJ_ACTIONS, true)) {
+    try { ai_json(ai_pj_api($pdo, $action, $method, $uid, $isAdmin, ai_names($pdo), $method === 'POST' ? ai_body() : [], $_GET)); }
+    catch (AiPjError $e) { ai_err($e->getCode(), $e->getMessage()); }
+}
+
 switch ($action) {
     case 'list': {
         $names = ai_names($pdo);
@@ -3238,6 +3246,7 @@ switch ($action) {
         $pdo->exec("DELETE FROM aiimg_store_perms");
         $ins = $pdo->prepare("INSERT INTO aiimg_store_perms (user_id, bucket, level, updated_by, updated_at) VALUES (?,?,?,?,NOW())");
         foreach ($ok as [$u, $b, $l]) $ins->execute([$u, $b, $l, $uid]);
+        ai_pj_audit($pdo, $uid, null, 'store.perms', 'storage', ['rules' => count($ok)]);
         $pdo->commit();
         ai_json(['ok' => true, 'rules' => ai_st_rules($pdo)]);
     }

@@ -3,7 +3,7 @@
 cd "$(dirname "$0")/../.." || exit 1
 rc=0
 echo "== lint =="
-php -l api/aiimage.php >/dev/null && php -l api/aiimage_store.php >/dev/null && php -l api/s3_lib.php >/dev/null && php -l tabs/aiimage.php >/dev/null || rc=1
+php -l api/aiimage.php >/dev/null && php -l api/aiimage_store.php >/dev/null && php -l api/aiimage_projects.php >/dev/null && php -l api/s3_lib.php >/dev/null && php -l tabs/aiimage.php >/dev/null || rc=1
 python3 -c "import ast,sys; [ast.parse(open(f).read(), f) for f in sys.argv[1:]]" assets/aiimage/*.py assets/aiimage/packages/*/*.py tests/aiimage/*.py tests/aiimage/fixtures/fake_sys.py || rc=1
 PYTHONDONTWRITEBYTECODE=1 python3 assets/aiimage/pk_aiimage_agent.py --selftest >/dev/null || rc=1
 php tests/aiimage/test_api_consts.php || rc=1
@@ -21,6 +21,8 @@ echo "== armazenamento MinIO (chaves, permissões, partes, tickets, URLs assinad
 php tests/aiimage/test_store.php || rc=1
 echo "== armazenamento MinIO de ponta a ponta (MinIO simulado com SigV4, PK real, agente real) =="
 python3 -I tests/aiimage/test_store_e2e.py || rc=1
+echo "== Projects (papéis, permissões no servidor, partilha sem duplicar, auditoria; SQLite) =="
+php tests/aiimage/test_projects.php || rc=1
 echo "== executor genérico (pacote pkdemo, processos reais) =="
 python3 -I tests/aiimage/test_executor.py || rc=1
 echo "== Installation Manager (receitas reais, ferramentas de sistema simuladas) =="

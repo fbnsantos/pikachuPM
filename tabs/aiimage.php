@@ -12,7 +12,7 @@
 $AIIMG_NAV = [
     'WORKSPACE' => [
         'overview'   => ['Overview', 'speedometer2', ['file' => true]],
-        'projects'   => ['Projects', 'folder2-open', ['desc' => 'Projectos de visão/IA: datasets, modelos e experiências agrupados.']],
+        'projects'   => ['Projects', 'folder2-open', ['file' => true, 'desc' => 'Projectos de visão/IA: datasets, modelos e experiências agrupados.']],
         'datasets'   => ['Datasets', 'collection', ['desc' => 'Conjuntos de imagens, versões e divisões treino/validação/teste.']],
         'explorer'   => ['Data Explorer', 'grid-3x3-gap', ['desc' => 'Pesquisa e filtragem de imagens, metadados e anotações.']],
         'annotation' => ['Annotation Studio', 'bounding-box', ['collapse' => true, 'desc' => 'Anotação de imagens (caixas, polígonos, máscaras, classes).']],

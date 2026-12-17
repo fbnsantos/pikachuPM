@@ -52,6 +52,7 @@ require_once __DIR__ . '/aiimage_io.php';            // importação/exportaçã
 require_once __DIR__ . '/aiimage_ontology.php';      // ontologias, correspondências, cobertura das anotações, datasets agregados
 require_once __DIR__ . '/aiimage_media.php';         // derivados de imagens (pkmedia.prepare) e entrega autenticada ao browser
 require_once __DIR__ . '/aiimage_context.php';       // contexto de trabalho (projecto, dataset, versão, servidor) por utilizador
+require_once __DIR__ . '/aiimage_explorer.php';      // Data Explorer: pesquisa, facetas, tags, selecções, comparação, subconjuntos, semelhança
 
 function ai_err(int $code, string $msg): void {
     http_response_code($code);
@@ -614,7 +615,7 @@ try {
 
 // ── Schema ───────────────────────────────────────────────────────
 // Só corre quando AI_SCHEMA muda (sobe-o ao alterar tabelas/colunas abaixo); o normal é uma consulta por pedido.
-const AI_SCHEMA = '17';
+const AI_SCHEMA = '18';
 $aiSchemaOk = false;
 try { $aiSchemaOk = $pdo->query("SELECT v FROM aiimg_settings WHERE k='schema'")->fetchColumn() === AI_SCHEMA; } catch (PDOException $e) {}
 if (!$aiSchemaOk) {
@@ -925,6 +926,7 @@ ai_an_schema($pdo);   // anotações (schema 13): revisões no formato pk-aiimag
 ai_on_schema($pdo);   // ontologias, correspondências, cobertura, agregados (schema 15)
 ai_md_schema($pdo);   // derivados de imagens (schema 16)
 ai_cx_schema($pdo);   // preferências por utilizador: contexto de trabalho (schema 17)
+ai_ex_schema($pdo);   // Data Explorer: tags, selecções, índices de semelhança (schema 18)
 $pdo->prepare("REPLACE INTO aiimg_settings (k, v) VALUES ('schema', ?)")->execute([AI_SCHEMA]);
 }
 
@@ -3109,9 +3111,11 @@ if ($action === 'md_get') {   // GET ?s=<sha256>&v=orig|thumb|preview|webp|tiles
     ai_md_deliver($pdo, $plan, $scfg, $secret, $mcfg);
     exit;
 }
-if (in_array($action, AI_MD_ACTIONS, true)) {
+if (in_array($action, AI_MD_ACTIONS, true) || in_array($action, AI_EX_ACTIONS, true)) {
     try {
-        $res = ai_md_api($pdo, $action, $method, $uid, $isAdmin, $method === 'POST' ? ai_body() : [], $_GET, ai_md_deps($pdo, $uid, $isAdmin));
+        $res = in_array($action, AI_EX_ACTIONS, true)
+             ? ai_ex_api($pdo, $action, $method, $uid, $isAdmin, ai_names($pdo), $method === 'POST' ? ai_body() : [], $_GET, ai_md_deps($pdo, $uid, $isAdmin))
+             : ai_md_api($pdo, $action, $method, $uid, $isAdmin, $method === 'POST' ? ai_body() : [], $_GET, ai_md_deps($pdo, $uid, $isAdmin));
     } catch (AiPjError $e) { ai_err($e->getCode(), $e->getMessage()); }
     if ($method === 'GET') {   // listagens: ETag do conteúdo; o browser revalida (304 sem corpo)
         $body = json_encode($res, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_INVALID_UTF8_SUBSTITUTE);

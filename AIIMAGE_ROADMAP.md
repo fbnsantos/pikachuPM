@@ -18,6 +18,7 @@ Arquitectura e contratos: [AIIMAGE_ARCHITECTURE.md](AIIMAGE_ARCHITECTURE.md). Es
 - [x] **Importação/exportação de datasets** — pacote `pkio` (plugins Python pelo Job Manager): pastas dos servidores, MinIO, S3, ZIP/TAR, Git/Git LFS; COCO, YOLO, Pascal VOC, LabelMe e imagens sem anotação; originais imutáveis no `ai-raw` com proveniência; duplicados, ficheiros inválidos e anotações inconsistentes no relatório da página Datasets; aplicação com escolha explícita das classes (nunca alteradas automaticamente); exportação das versões publicadas para COCO/YOLO/VOC/LabelMe (PK schema 14). Por validar: S3 externo, MinIO e Git LFS reais.
 - [x] **Ontologies** — ontologias com hierarquia, aliases, sinónimos, atributos, papéis (objecto, desconhecida, ignorar) e relações; biblioteca do projecto com revisões; correspondências entre ontologias propostas pelo PK e validadas por pessoas, com conflitos; cobertura das anotações por imagem e classe (não anotada, parcial, completa, verificada ausente/sem objectos); datasets agregados por referência (versões publicadas e colecções sem anotação), com exportação que respeita a cobertura (`pkio` 1.1.0)
 - [x] **Imagens para o browser / Data Explorer** — pacote `pkmedia` (miniaturas e pré-visualizações WebP, WebP integral, tiles para alta resolução, rasterização de máscaras, metadados, composição multiespectral) nos servidores emparelhados, derivados no ai-derived com cache por (original, variante, receita); galeria paginada com carregamento progressivo; entrega autenticada pelo PK (stream com Range, reverse proxy nginx ou URL assinado com chave só de leitura), cache HTTP imutável
+- [x] **Data Explorer** — grelha virtualizada, facetas e filtros no servidor (tags, classes, cobertura, revisão, origem, metadados, versão), selecção, anotações sobrepostas (caixas, caixas orientadas, polígonos, pontos-chave, máscaras), comparação de versões, subconjuntos (agregados), envio para anotação/revisão/lote, semelhança preparada (`pkembed/1`)
 - [x] **Contexto de trabalho comum** — selectores de projecto, dataset, versão e servidor (automático ou indicado) no topo de Datasets, Data Explorer, Annotation Studio, Models, AI Assistant e Training; preservado entre páginas, guardado por utilizador, partilhável pelo URL; validado sempre no PK
 - [x] **Agent Updates** — releases assinadas, teste num servidor, aprovação (normal/urgente), retirar, pausa global e por servidor, "Tentar de novo", histórico por servidor
 - [x] Placeholders "Em desenvolvimento" para os outros módulos
@@ -55,7 +56,7 @@ Arquitectura e contratos: [AIIMAGE_ARCHITECTURE.md](AIIMAGE_ARCHITECTURE.md). Es
 
 | Módulo | Ideia | Depende de |
 |---|---|---|
-| Data Explorer — pesquisa | filtros por metadados (EXIF, GPS, bandas) e anotações na galeria | Datasets, Imagens para o browser |
+| Data Explorer — embeddings | pacote `pkembed` (plugin `pkembed.index`, CLIP/DINOv2 num servidor GPU) para o contrato `pkembed/1` já suportado; pesquisa por texto; filtros por EXIF/GPS | Data Explorer |
 | Annotation Studio | caixas, polígonos, máscaras, classes (barra lateral recolhida) | Datasets |
 | Models | registo de modelos, versões, métricas, pesos | Storage |
 | AI Assistant | ajuda a explorar dados, sugerir anotações, configurar treinos | Datasets, Models |

@@ -177,6 +177,39 @@ function ai_md_rows(PDO $pdo, array $shas): array {
     return $o;
 }
 
+// Itens (linhas de aiimg_items com id, sha256, size, name, split) → cartões públicos com o estado e o URL de cada variante
+// (sincroniza as tarefas que terminaram); $variants: as que interessam (a máscara obriga a ler as anotações: só no visualizador)
+function ai_md_items_public(PDO $pdo, array $S, array $items, array $deps, array $variants, ?array $bands = null): array {
+    $shas = array_values(array_unique(array_column($items, 'sha256')));
+    $cur = ai_md_current($pdo, $S, $shas, $variants, $bands);
+    $rows = ai_md_rows($pdo, $shas);
+    $q = [];
+    foreach ($shas as $s) foreach ($cur[$s] as $v => $rc) if (($rows[$s]["$v:$rc"]['status'] ?? '') === 'queued') $q[$rows[$s]["$v:$rc"]['job_uuid']] = true;
+    if ($q && ai_md_sync($pdo, $deps, array_keys($q))['synced']) $rows = ai_md_rows($pdo, $shas);
+    $dims = [];
+    if ($shas) {
+        $st = $pdo->prepare("SELECT sha256, width, height FROM aiimg_an_images WHERE sha256 IN (" . implode(',', array_fill(0, count($shas), '?')) . ")");
+        $st->execute($shas);
+        foreach ($st->fetchAll(PDO::FETCH_ASSOC) as $r) $dims[$r['sha256']] = [(int)$r['width'], (int)$r['height']];
+    }
+    $out = [];
+    foreach ($items as $it) {
+        $s = $it['sha256'];
+        $V = [];
+        foreach ($variants as $v) {
+            if (!isset($cur[$s][$v])) { if ($v === 'mask') $V[$v] = ['status' => $S['kind'] === 'version' ? 'none' : 'n/a']; continue; }
+            $V[$v] = ai_md_variant_public($rows[$s][$v . ':' . $cur[$s][$v]] ?? null, $s);
+        }
+        $m = $V['meta']['meta'] ?? null;
+        $wh = $dims[$s] ?? ($m && isset($m['width'], $m['height']) ? [(int)$m['width'], (int)$m['height']] : null);
+        $ct = ai_md_guess_ctype((string)$it['name']);
+        $out[] = ['id' => (int)$it['id'], 'sha256' => $s, 'name' => $it['name'], 'size' => (int)$it['size'], 'split' => $it['split'],
+                  'width' => $wh[0] ?? null, 'height' => $wh[1] ?? null, 'ctype' => $ct, 'browser_native' => in_array($ct, AI_MD_INLINE, true),
+                  'original' => ai_md_url($s, 'orig'), 'v' => $V];
+    }
+    return $out;
+}
+
 // ── resultados das tarefas → aiimg_media ──
 // $deps: job_status(uuid) → estado|null; lines(bucket, key, callable(array linha)) → true | false (não existe) | string (erro)
 function ai_md_sync(PDO $pdo, array $deps, ?array $uuids = null): array {
@@ -341,34 +374,8 @@ function ai_md_api(PDO $pdo, string $action, string $method, int $uid, bool $isA
         $after = max(0, (int)($get['after'] ?? 0));
         $split = isset($get['split']) && isset(AI_DS_SPLITS[$get['split']]) ? (string)$get['split'] : null;
         [$items, $next] = ai_md_items($pdo, $S, $after, $limit, $split);
-        $shas = array_values(array_unique(array_column($items, 'sha256')));
         $bands = isset($get['bands']) ? ai_md_bands((string)$get['bands']) : null;
-        $cur = ai_md_current($pdo, $S, $shas, array_keys(AI_MD_VARIANTS), $bands);
-        $rows = ai_md_rows($pdo, $shas);
-        $q = [];
-        foreach ($shas as $s) foreach ($cur[$s] as $v => $rc) if (($rows[$s]["$v:$rc"]['status'] ?? '') === 'queued') $q[$rows[$s]["$v:$rc"]['job_uuid']] = true;
-        if ($q && ai_md_sync($pdo, $deps, array_keys($q))['synced']) $rows = ai_md_rows($pdo, $shas);
-        $dims = [];
-        if ($shas) {
-            $st = $pdo->prepare("SELECT sha256, width, height FROM aiimg_an_images WHERE sha256 IN (" . implode(',', array_fill(0, count($shas), '?')) . ")");
-            $st->execute($shas);
-            foreach ($st->fetchAll(PDO::FETCH_ASSOC) as $r) $dims[$r['sha256']] = [(int)$r['width'], (int)$r['height']];
-        }
-        $out = [];
-        foreach ($items as $it) {
-            $s = $it['sha256'];
-            $V = [];
-            foreach (AI_MD_VARIANTS as $v => $_) {
-                if (!isset($cur[$s][$v])) { if ($v === 'mask') $V[$v] = ['status' => $S['kind'] === 'version' ? 'none' : 'n/a']; continue; }
-                $V[$v] = ai_md_variant_public($rows[$s][$v . ':' . $cur[$s][$v]] ?? null, $s);
-            }
-            $m = $V['meta']['meta'] ?? null;
-            $wh = $dims[$s] ?? ($m && isset($m['width'], $m['height']) ? [(int)$m['width'], (int)$m['height']] : null);
-            $ct = ai_md_guess_ctype((string)$it['name']);
-            $out[] = ['id' => (int)$it['id'], 'sha256' => $s, 'name' => $it['name'], 'size' => (int)$it['size'], 'split' => $it['split'],
-                      'width' => $wh[0] ?? null, 'height' => $wh[1] ?? null, 'ctype' => $ct, 'browser_native' => in_array($ct, AI_MD_INLINE, true),
-                      'original' => ai_md_url($s, 'orig'), 'v' => $V];
-        }
+        $out = ai_md_items_public($pdo, $S, $items, $deps, array_keys(AI_MD_VARIANTS), $bands);
         return ['scope' => ['kind' => $S['kind'], 'id' => $S['id'], 'name' => $S['name'], 'modality' => $S['modality'], 'dataset_id' => $S['dataset_id'],
                             'can_run' => in_array('run', $S['caps'], true)],
                 'total' => $after === 0 ? ai_md_count($pdo, $S, $split) : null, 'items' => $out, 'next' => $next, 'limit' => $limit,

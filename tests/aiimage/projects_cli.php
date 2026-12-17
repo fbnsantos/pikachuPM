@@ -7,6 +7,7 @@
 if (PHP_SAPI !== 'cli') { http_response_code(404); exit; }
 require __DIR__ . '/../../api/aiimage_media.php';   // inclui ontologias, datasets e anotações
 require __DIR__ . '/../../api/aiimage_context.php';
+require __DIR__ . '/../../api/aiimage_explorer.php';
 [, $db, $action, $method, $uid] = $argv + [null, null, '', 'GET', '2'];
 $uid = (int)$uid;
 $pdo = new PDO('sqlite:' . $db, null, null, [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION, PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC]);
@@ -19,6 +20,7 @@ ai_an_schema($pdo);
 ai_on_schema($pdo);
 ai_md_schema($pdo);
 ai_cx_schema($pdo);
+ai_ex_schema($pdo);
 // servidores emparelhados (só as colunas que o contexto lê): dois online, um offline, um em manutenção
 $pdo->exec("CREATE TABLE IF NOT EXISTS aiimg_servers (id INTEGER PRIMARY KEY, name TEXT, owner_id INT, token_hash TEXT, last_seen TEXT, maintenance INT DEFAULT 0, runtime_json TEXT)");
 $pdo->exec("INSERT OR IGNORE INTO aiimg_servers VALUES (1, 'gpu-lab-01', 1, 'h1', NULL, 0, '{\"plugins\":[{\"id\":\"pkmedia.prepare\"},{\"id\":\"pkio.ds_import\"}]}'),
@@ -81,6 +83,24 @@ if ($fresh) {   // dados de exemplo, criados pela própria API
     $ds(4, 'ds_split_auto', ['version_id' => $v, 'ratios' => ['train' => 70, 'val' => 15, 'test' => 15], 'group_by' => ['site', 'acq_date'], 'seed' => 'pk']);
     $nd = $ds(3, 'ds_publish', ['version_id' => $v, 'notes' => 'Primeira versão: campanha 2025.'])['draft_id'];
     $ds(4, 'ds_members_add', ['version_id' => $nd, 'filter' => ['collection_id' => $c, 'campaign' => '2026-poda']]);
+    // anotações de exemplo (Data Explorer): caixas, caixa orientada, polígono com buraco, pontos-chave, máscara RLE, proposta de modelo
+    $an = fn($u, $a, $in) => $a === 'cov_set' ? ai_on_api($pdo, $a, 'POST', $u, $u === 1, $names, $in, []) : ai_an_api($pdo, $a, 'POST', $u, $u === 1, $names, $in, [], $store);
+    $sh = $pdo->query("SELECT i.sha256 FROM aiimg_ds_members m JOIN aiimg_items i ON i.id=m.item_id WHERE m.version_id=$v ORDER BY i.id LIMIT 6")->fetchAll(PDO::FETCH_COLUMN);
+    $doc = fn($img, $anns) => ['format' => AI_AN_FORMAT, 'schema_version' => '1.0', 'image' => ['sha256' => $img, 'width' => 6000, 'height' => 4000], 'annotations' => $anns];
+    $A = fn($id, $img, $t, $cid, $g, $o = 'human') => ['id' => $id, 'image' => $img, 'type' => $t, 'class' => ['id' => $cid], 'origin' => $o] + $g + ($o === 'model' ? ['model' => ['name' => 'yolo-mildio', 'version' => '3'], 'confidence' => 0.74] : []);
+    $rle = [];   // um rectângulo 800×600 em (3000, 2000) numa imagem 4000×6000 (linha a linha)
+    $rle[] = 2000 * 6000 + 3000;
+    for ($y = 0; $y < 600; $y++) { $rle[] = 800; $rle[] = $y < 599 ? 6000 - 800 : 6000 * (4000 - 2600) + 6000 - 3800; }
+    $an(5, 'an_put', ['dataset_id' => $d, 'document' => $doc($sh[0], [
+        $A('f1', $sh[0], 'bbox', 0, ['bbox' => ['x' => 400, 'y' => 300, 'w' => 1600, 'h' => 1200]]),
+        $A('f2', $sh[0], 'polygon', 1, ['polygons' => [['outer' => [[2500, 500], [4200, 700], [4600, 1900], [3000, 2400], [2300, 1500]], 'holes' => [[[3200, 1200], [3700, 1200], [3500, 1600]]]]]]),
+        $A('f3', $sh[0], 'obbox', 2, ['obbox' => ['cx' => 1500, 'cy' => 3000, 'w' => 1400, 'h' => 500, 'angle' => 25]]),
+        $A('f4', $sh[0], 'mask', 1, ['mask' => ['encoding' => 'rle', 'size' => [4000, 6000], 'counts' => $rle]]),
+        $A('f5', $sh[0], 'keypoints', 0, ['keypoints' => [['name' => 'pecíolo', 'x' => 5000, 'y' => 3500, 'v' => 2], ['name' => 'ápice', 'x' => 5600, 'y' => 2600, 'v' => 2], ['name' => 'nervura', 'x' => 5300, 'y' => 3000, 'v' => 1]]])])]);
+    $an(5, 'an_put', ['dataset_id' => $d, 'document' => $doc($sh[1], [$A('g1', $sh[1], 'bbox', 1, ['bbox' => ['x' => 2000, 'y' => 1000, 'w' => 900, 'h' => 700]], 'model')])]);
+    $an(5, 'an_put', ['dataset_id' => $d, 'document' => $doc($sh[2], [$A('h1', $sh[2], 'bbox', 0, ['bbox' => ['x' => 100, 'y' => 100, 'w' => 3000, 'h' => 2000]])])]);
+    $an(5, 'cov_set', ['dataset_id' => $d, 'images' => [$sh[0]], 'coverage' => ['status' => 'complete']]);
+    $an(5, 'cov_set', ['dataset_id' => $d, 'images' => [$sh[3]], 'coverage' => ['status' => 'empty']]);
 }
 if ($fresh) {   // derivados de exemplo (Data Explorer): o ui_harness.py gera as imagens; a tarefa "a correr" nunca termina
     $now = ai_pj_now();
@@ -106,6 +126,7 @@ try {
     $mdDeps = ['store' => $store, 'job' => fn(array $s) => ['uuid' => $s['uuid'], 'warning' => 'Nenhum servidor emparelhado tem o plugin pkmedia.prepare (página de teste)'],
                'job_status' => fn($u) => 'running', 'lines' => fn() => false, 'setting' => $kv,
                'set_setting' => function ($k, $v) use ($pdo) { $pdo->prepare("REPLACE INTO fake_kv VALUES (?, ?)")->execute([$k, $v]); }, 'encrypt' => fn($v) => 'enc', 'pk_access_key' => 'PKKEY', 'browser_presign' => fn() => null];
+    if (in_array($action, AI_EX_ACTIONS, true)) $body = ai_ex_api($pdo, $action, $method, $uid, $uid === 1, $names, $in, $get, $mdDeps); else
     if (in_array($action, AI_CX_ACTIONS, true)) $body = ai_cx_api($pdo, $action, $method, $uid, $uid === 1, $in, $get); else
     if (in_array($action, AI_MD_ACTIONS, true)) $body = ai_md_api($pdo, $action, $method, $uid, $uid === 1, $in, $get, $mdDeps); else
     $body = in_array($action, AI_ON_ACTIONS, true) ? ai_on_api($pdo, $action, $method, $uid, $uid === 1, $names, $in, $get)

@@ -52,6 +52,13 @@ function ai_err(int $code, string $msg): void {
     echo json_encode(['error' => $msg], JSON_UNESCAPED_UNICODE);
     exit;
 }
+// Erro não previsto (ex.: SQL): fica no log do PHP e a resposta diz qual foi — sem isto um agente só via "HTTP 500" sem texto.
+set_exception_handler(function (Throwable $e) {
+    error_log('aiimage.php ' . ($_GET['action'] ?? '') . ': ' . $e);
+    if (!headers_sent()) { http_response_code(500); header('Content-Type: application/json; charset=utf-8'); }
+    echo json_encode(['error' => 'Erro interno do PK (' . ($_GET['action'] ?? '?') . '): ' . get_class($e) . ': ' . mb_substr($e->getMessage(), 0, 300)
+                                 . ' @ ' . basename($e->getFile()) . ':' . $e->getLine()], JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE);
+});
 function ai_json($data, int $code = 200): void {
     if ($code !== 200) http_response_code($code);
     header('Content-Type: application/json; charset=utf-8');

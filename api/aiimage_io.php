@@ -20,7 +20,7 @@
 // exportar = view do dataset + run (no projecto de origem ou no projecto com que foi partilhado). Auditoria io.*.
 
 require_once __DIR__ . '/aiimage_ontology.php';   // cobertura das anotações e agregados (exportação)
-const AI_IO_ACTIONS = ['io_list', 'io_get', 'io_problems', 'io_import', 'io_apply', 'io_export', 'io_upload_start', 'io_upload_part', 'io_upload_done'];
+const AI_IO_ACTIONS = ['io_list', 'io_get', 'io_problems', 'io_import', 'io_apply', 'io_export', 'io_upload_start', 'io_upload_part', 'io_upload_done', 'mr_upload_start'];
 const AI_IO_GET = ['io_list', 'io_get', 'io_problems'];
 const AI_IO_SOURCES = ['path', 'minio', 's3', 'archive', 'git'];
 const AI_IO_IN_FORMATS = ['auto', 'coco', 'yolo', 'voc', 'labelme', 'images'];
@@ -279,6 +279,33 @@ function ai_io_api(PDO $pdo, string $action, string $method, int $uid, bool $isA
         $t = ai_st_ticket($up['key'], ['b' => 'ai-derived', 'k' => $key, 'u' => $u, 'z' => $size, 'p' => $part, 'uid' => $uid, 'pid' => (int)$p['id'], 'n' => $name, 'exp' => time() + 2 * 86400]);
         ai_pj_audit($pdo, $uid, $p['id'], 'io.upload', "ai-derived/$key", ['name' => $name, 'size' => $size]);
         return ['ticket' => $t, 'part_size' => $part, 'parts' => (int)ceil($size / $part), 'ref' => "ai-derived/$key"];
+    }
+    case 'mr_upload_start': {   // admin: {model_id, version, name, size} → envio por partes de um ficheiro de pesos para ai-models/models/<id>/<versão>/<nome>
+        // (partes e conclusão: io_upload_part / io_upload_done, comuns). Nunca substitui um objecto existente; o SHA-256 do ficheiro inteiro calcula-o o browser
+        // e o agente volta a verificá-lo ao instalar (um valor errado no manifesto faz a instalação falhar, nunca aceitar bytes diferentes).
+        if (!$isAdmin) ai_pj_fail(403, 'Só os administradores enviam pesos de modelos');
+        $up = $deps['upload'] ?? null;
+        if (!$up || empty($store['head'])) ai_pj_fail(409, 'O armazenamento MinIO não está configurado (página Storage)');
+        $mid = (string)($in['model_id'] ?? ''); $ver = (string)($in['version'] ?? ''); $name = (string)($in['name'] ?? '');
+        if (!preg_match('/^[a-z0-9][a-z0-9._-]{1,63}$/', $mid) || !preg_match('/^\d+(\.\d+){1,3}([-+][A-Za-z0-9.]{1,20})?$/', $ver)) ai_pj_fail(422, 'model_id/versão inválidos');
+        if (!preg_match('/^[A-Za-z0-9_][A-Za-z0-9_.-]{0,100}$/', $name) || str_contains($name, '..')) ai_pj_fail(422, 'Nome de ficheiro inválido (sem pastas)');
+        $size = $in['size'] ?? null;
+        if (!is_int($size) || $size < 1) ai_pj_fail(422, 'Tamanho inválido');
+        if ($size > 40 << 30) ai_pj_fail(413, 'Ficheiro com mais de 40 GB');
+        $max = (int)$up['part_max'];
+        if ($max < 5 << 20) ai_pj_fail(409, 'O PHP do PK aceita pedidos de só ' . round($max / 1048576, 1) . ' MB: aumenta post_max_size para pelo menos 16M (o S3 exige partes ≥ 5 MB)');
+        $part = min($max, max(8 << 20, (int)ceil($size / 10000)));
+        if ((int)ceil($size / $part) > 10000) ai_pj_fail(413, 'Ficheiro grande demais para o post_max_size actual (máx. 10 000 partes)');
+        $key = "models/$mid/$ver/$name";
+        if ($pr = ai_st_key_problem('ai-models', $key)) ai_pj_fail(422, $pr);
+        $h = ($store['head'])('ai-models', $key);
+        if (!is_array($h)) ai_pj_fail(502, 'Não foi possível consultar o MinIO');
+        if (($h['size'] ?? -1) >= 0) ai_pj_fail(409, "ai-models/$key já existe e o PK nunca substitui objectos: usa uma versão nova do modelo");
+        $u = ($up['start'])('ai-models', $key, $name);
+        if (is_array($u)) ai_pj_fail(502, 'Não foi possível iniciar o envio para o MinIO: ' . $u['error']);
+        $t = ai_st_ticket($up['key'], ['b' => 'ai-models', 'k' => $key, 'u' => $u, 'z' => $size, 'p' => $part, 'uid' => $uid, 'pid' => null, 'n' => $name, 'exp' => time() + 2 * 86400]);
+        ai_pj_audit($pdo, $uid, null, 'models.upload', "ai-models/$key", ['size' => $size]);
+        return ['ticket' => $t, 'part_size' => $part, 'parts' => (int)ceil($size / $part), 'ref' => "ai-models/$key"];
     }
     case 'io_upload_part': {   // ?ticket&n&sha=<base64 SHA-256 da parte>, corpo = bytes da parte → {n, etag}
         $up = $deps['upload'] ?? null;

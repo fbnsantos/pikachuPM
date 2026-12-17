@@ -37,12 +37,51 @@
   }
 
   // ── lista ──
+  // ── manual: das imagens no computador até à anotação ──
+  function manual() {
+    const step = (n, t, html) => `<div class="d-flex gap-3 mb-3"><div class="flex-shrink-0 rounded-circle bg-primary text-white d-flex align-items-center justify-content-center fw-semibold" style="width:28px;height:28px">${n}</div>
+      <div class="flex-grow-1"><div class="fw-semibold mb-1">${t}</div><div class="small">${html}</div></div></div>`;
+    const mb = A.modal('Manual — das imagens do computador até à anotação', `
+      <div class="small text-muted mb-3">Os originais nunca são alterados: ficam no MinIO (<code>ai-raw</code>) identificados pelo SHA-256, e o mesmo ficheiro enviado duas vezes só se guarda uma vez.
+        O processamento (importar, miniaturas) corre nos servidores emparelhados; o browser só envia e mostra.</div>
+      <div class="alert alert-light border small py-2 mb-3"><b>Antes (uma vez, administrador):</b> um servidor emparelhado e online (<a href="#/servers">Servers</a>), o MinIO ligado (<a href="#/storage">Storage</a>)
+        e o pacote <b>pkio</b> instalado nesse servidor (<a href="#/updates">Agent Updates → Pacotes</a>; o <b>pkmedia</b> também, para as miniaturas).
+        Para enviar pelo browser, uma ligação no menu <b>S3</b> do PK com um bucket de entrada (ex.: <code>entradas</code>).</div>
+      ${step(1, 'Criar o projecto', `<b>Novo projecto</b> (nesta página) e, no separador <b>Colaboradores</b>, quem vai anotar com o papel <b>annotator</b> (ou superior). As permissões são verificadas no servidor.`)}
+      ${step(2, 'Criar o dataset e as classes', `<a href="#/datasets">Datasets</a> → <b>Novo dataset</b>: escolhe o projecto, dá-lhe um nome e escreve as classes em
+        <b>Ontologia — uma classe por linha</b> (ex.: <code>folha sã</code>, <code>míldio</code>). Atributos por classe (oclusão, etc.) editam-se em <a href="#/ontologies">Ontologies</a>.`)}
+      ${step(3, 'Levar as imagens do computador para fora dele — escolhe um caminho', `
+        <div class="mb-2"><b>a) Pelo browser, sem instalar nada</b> (o mais simples): no menu principal do PK abre <b>S3</b>, escolhe a ligação e o bucket de entrada,
+          cria uma pasta (ex.: <code>vindima-2025/</code>) e carrega em <b>Ficheiros</b> para escolher as imagens (há um limite de tamanho por ficheiro, mostrado se for ultrapassado).
+          Pelo PK não se apagam nem substituem ficheiros.</div>
+        <div class="mb-2"><b>b) Copiar a pasta para o servidor</b> (muitas imagens ou ficheiros grandes): para dentro de <code>data/datasets</code> do agente, por exemplo
+          ${A.cmdBlock('', 'scp -r C:\\Fotos\\vindima-2025 utilizador@servidor:~/.local/share/pk-aiimage/data/datasets/')}
+          (ou <code>rsync -av</code>, ou uma pasta de rede ligada lá pelo administrador do servidor).</div>
+        <div><b>c) Num ZIP</b>: um <code>.zip</code>/<code>.tar</code> copiado para <code>data/datasets</code> ou enviado para o MinIO também serve.</div>`)}
+      ${step(4, 'Importar para o dataset', `No dataset, <b>Importar</b> → <b>Origem</b>: <i>ligação S3</i> (ligação, bucket e o prefixo da pasta, ex.: <code>vindima-2025/</code>) ou <i>pasta do servidor</i>
+        (ex.: <code>vindima-2025</code>) ou <i>ZIP/TAR</i> · <b>Formato</b>: <i>só imagens</i> (ou COCO/YOLO/VOC/LabelMe se já tiverem anotações) · <b>Criar tarefa de importação</b>.
+        A tarefa corre no servidor; quando terminar abre o <b>Relatório</b> (duplicados, ficheiros inválidos) e carrega em <b>Aplicar</b>.
+        As imagens ficam numa colecção de originais e entram na <b>versão de trabalho</b> do dataset. Nada muda antes de Aplicar.`)}
+      ${step(5, 'Preparar as imagens (recomendado)', `<a href="#/explorer">Data Explorer</a> com o dataset no contexto (barra do topo) → <b>Preparar imagens</b>: o servidor gera miniaturas e pré-visualizações,
+        e lê as dimensões. Sem isto também se anota, mas cada imagem abre mais devagar (o browser carrega o original).`)}
+      ${step(6, 'Anotar', `<b>Ou</b> no Data Explorer filtra/selecciona as imagens e carrega em <b>Annotation Studio</b> (cria uma fila só com essas), <b>ou</b> abre directamente
+        <a href="#/annotation">Annotation Studio</a> e carrega em <b>Anotar</b> (todas as imagens da versão de trabalho do contexto).
+        <div class="mt-1">No estúdio: <kbd>B</kbd> caixa (arrastar), <kbd>V</kbd> seleccionar/mover/redimensionar, <kbd>1</kbd>–<kbd>9</kbd> classe, roda = zoom, <kbd>H</kbd>/espaço = mão,
+          <kbd>A</kbd>/<kbd>D</kbd> imagem anterior/seguinte, <kbd>Ctrl</kbd>+<kbd>Z</kbd>/<kbd>Y</kbd> desfazer/refazer, <kbd>Del</kbd> retirar,
+          <kbd>C</kbd> «completa» (todos os objectos marcados), <kbd>E</kbd> «sem objectos» (imagem vazia verificada), <kbd>?</kbd> todos os atalhos.
+          Grava sozinho; se a rede falhar fica uma cópia no browser para recuperar. Se outra pessoa gravou a mesma imagem entretanto, aparece um aviso em vez de se sobrepor.</div>`)}
+      ${step(7, 'Rever e publicar', `Quem tem o papel de revisão valida ou rejeita as anotações; quando a versão estiver pronta, no dataset → <b>Publicar</b> (fica imutável e pode ser exportada ou usada em treino).
+        Para continuar a anotar depois, cria uma nova versão de trabalho a partir da publicada.`)}`, 'lg');
+    mb.onclick = ev => { if (ev.target.closest('a[href^="#/"]')) A.closeModal(); };
+  }
+
   async function loadList() {
     try { meta = await A.api('projects'); } catch (e) { el.innerHTML = `<div class="alert alert-danger">${esc(e.message)}</div>`; return; }
     cur = null;
     el.innerHTML = `
       <h4 class="d-flex align-items-center gap-2"><i class="bi bi-folder2-open"></i> Projects
-        <span class="ms-auto d-flex gap-2">${meta.is_admin ? '<button class="btn btn-sm btn-outline-secondary" data-act="gaudit"><i class="bi bi-journal-text"></i> Auditoria global</button>' : ''}
+        <span class="ms-auto d-flex gap-2"><button class="btn btn-sm btn-outline-info" data-act="manual" title="Como levar imagens do teu computador até à anotação"><i class="bi bi-book"></i> Manual</button>
+          ${meta.is_admin ? '<button class="btn btn-sm btn-outline-secondary" data-act="gaudit"><i class="bi bi-journal-text"></i> Auditoria global</button>' : ''}
           <button class="btn btn-sm btn-primary" data-act="new"><i class="bi bi-plus-lg"></i> Novo projecto</button></span></h4>
       <div class="ai-meta mb-3">Cada projecto agrupa datasets, modelos, pipelines e experiências e define quem colabora e com que papel.
         Datasets e modelos podem ser partilhados com outros projectos sem copiar ficheiros: é o mesmo registo, a apontar para os mesmos objectos no MinIO.
@@ -351,6 +390,7 @@
     try {
       if (act === 'new') return projectForm(null);
       if (act === 'gaudit') return globalAudit(false);
+      if (act === 'manual') return manual();
       if (act === 'edit') return projectForm(cur.project);
       if (act === 'transfer') return transferForm();
       if (act === 'delete') return deleteForm();

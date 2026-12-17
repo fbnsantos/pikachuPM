@@ -244,11 +244,46 @@ set_state(containers=[])
 
 # Python, PyTorch, OpenCV, Transformers, MinIO
 x = run("minio-sdk", "apply")
-ok(x["_status"] == "failed" and any(not d["ok"] for d in x["deps"]), "dependência em falta (ambiente) bloqueia a instalação")
+ok(x["_status"] == "failed" and any(not d["ok"] and "requisitos da dependência" in d["detail"] for d in x["deps"]),
+   "dependência em falta que não se pode instalar (requisitos dela: %s) bloqueia a instalação" % "; ".join(d["detail"] for d in x["deps"])[:160])
 x = run("python-venv", "apply", params={"python": "python3.99"})
 ok(x["ok"] and os.path.exists(boot.DATA_DIR + "/envs/pk-ai/.pk-venv"), "ambiente virtual criado em data/envs/pk-ai (%s)" % (x.get("error") or "ok"))
 x = run("python-venv", "apply", params={"python": "python3.99"})
 ok(x["ok"] and steps(x).get("venv") == "ok", "idempotente: ambiente já existe")
+
+# dependências em falta instalam-se antes dos passos: o dry-run mostra os passos delas, o apply instala e verifica,
+# a recuperação desfaz com as regras de cada receita; privilegiadas e com dependências próprias continuam a bloquear
+def custom(rid_base, change):
+    m = json.loads(PUB[rid_base]["manifest"])
+    change(m["recipe"])
+    return json.loads(php(HERE + "/sign_helper.php", API, "raw", stdin=json.dumps(m)))
+auto = custom("minio-sdk", lambda r: (r.update(id="minio-dep"), r["params"]["venv"].update(default="pk-dep"),
+                                      r["depends"][0]["params"].update(python="python3.99")))
+envdir = boot.DATA_DIR + "/envs/pk-dep"
+x = run("minio-sdk", "dry_run", recipe=auto)
+ok(x["ok"] and x["deps"][0].get("auto") and steps(x).get("python-venv/venv") == "planned" and "python-venv/venv" in x["would_change"] and not os.path.exists(envdir),
+   "dry-run: dependência em falta mostrada como \"será instalada antes\" com os passos dela, sem alterar nada (%s)" % (x.get("error") or x["deps"][0]["detail"]))
+x = run("minio-sdk", "apply", recipe=auto)
+ok(x["ok"] and os.path.exists(envdir + "/.pk-venv") and steps(x).get("python-venv/venv") == "done" and steps(x).get("minio") == "done",
+   "apply: instala primeiro o ambiente (dependência), verifica-o e depois a receita (%s)" % (x.get("error") or "ok"))
+jr = (R.load_rec(x["_id"], "journal.json") or {}).get("journal") or []
+ok({e.get("op"): e.get("recipe") for e in jr} == {"venv_create": "python-venv", "pip_install": "minio-dep"} or
+   ({e.get("recipe") for e in jr if e.get("op") == "venv_create"} == {"python-venv"} and {e.get("recipe") for e in jr if e.get("op") == "pip_install"} >= {"minio-dep"}),
+   "diário: cada alteração fica com a receita a que pertence (%s)" % [(e.get("op"), e.get("recipe")) for e in jr])
+x2 = run("minio-sdk", "recover", recover_of=x["_id"], recipe=auto)
+ok(x2["ok"] and not os.path.exists(envdir) and any(r_["op"] == "venv_create" and r_["ok"] for r_ in x2["recovered"]),
+   "recuperação: desfaz também o ambiente criado pela dependência (recover.undo do python-venv) (%s)" % (x2.get("error") or x2.get("recovered")))
+chain = custom("minio-sdk", lambda r: (r.update(id="usa-minio"), r["params"]["venv"].update(default="pk-cadeia"),
+                                       r.update(depends=[{"recipe": "minio-sdk", "params": {"venv": "{venv}"}}])))
+x = run("minio-sdk", "dry_run", recipe=chain)
+ok(not x["ok"] and "dependências próprias" in x["deps"][0]["detail"] and not any(s_["id"].startswith("minio-sdk/") for s_ in x["steps"]),
+   "dependência que tem dependências próprias: não se instala sozinha (bloqueia, com o motivo)")
+priv = custom("minio-sdk", lambda r: (r.update(id="usa-docker"), r.update(depends=[{"recipe": "docker-engine", "params": {}}])))
+keep = state().get("pkgs", {})
+set_state(pkgs={})
+x = run("minio-sdk", "dry_run", recipe=priv)
+set_state(pkgs=keep)
+ok(not x["ok"] and "privilegiada" in x["deps"][0]["detail"], "dependência privilegiada em falta: não se instala sozinha (%s)" % x["deps"][0]["detail"][:120])
 x = run("pytorch-cuda", "dry_run")
 ok(x["ok"] and x["params"]["cuda"] == "cu124" and "cu124" in json.dumps(x["steps"]), "PyTorch: variante cu124 escolhida pelo driver (CUDA 12.4)")
 x = run("pytorch-cuda", "apply")

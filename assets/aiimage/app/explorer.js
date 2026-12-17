@@ -167,7 +167,7 @@
     const def = {thumb: 1, preview: 1, meta: 1, tiles: 1, msi: isMsi, mask: S.kind === 'version'};
     const mb = A.modal('Preparar imagens — ' + S.name, `
       <div class="ai-meta mb-2">Corre o plugin <code>pkmedia.prepare</code> num servidor emparelhado: lê os originais do ai-raw, grava os derivados no ai-derived e o PK regista-os.
-        O que já existe com os mesmos parâmetros <b>não</b> se refaz. Pacote <code>pkmedia</code> e receita <code>pillow</code> (ambiente <code>pk-media</code>) instalados no servidor.</div>
+        O que já existe com os mesmos parâmetros <b>não</b> se refaz. Pacote <code>pkmedia</code> e receita <code>pillow</code> (ambiente <code>pk-ai</code>) instalados no servidor.</div>
       <div class="row g-2">${VAR.map(v => `<div class="col-md-6"><label class="form-check"><input class="form-check-input" type="checkbox" data-v="${v}" ${def[v] ? 'checked' : ''} ${v === 'mask' && S.kind !== 'version' ? 'disabled' : ''}>
         <span class="form-check-label">${esc(last.variants[v])}${v === 'tiles' ? ' <span class="ai-meta">(só acima de 4096 px)</span>' : v === 'mask' && S.kind !== 'version' ? ' <span class="ai-meta">(só em versões de dataset)</span>' : v === 'webp' ? ' <span class="ai-meta">(até 16383 px)</span>' : ''}</span></label></div>`).join('')}</div>
       <div class="row g-2 mt-1"><div class="col-md-6"><label class="form-label small">Bandas da composição (msi)</label><input class="form-control form-control-sm" id="mdBands" placeholder="ex.: 4,3,2 (vazio = as 3 primeiras)"></div>

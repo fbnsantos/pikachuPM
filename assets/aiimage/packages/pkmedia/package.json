@@ -1,12 +1,12 @@
 {
   "name": "pkmedia",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Preparação de imagens para o browser nos servidores emparelhados: miniaturas e pré-visualizações WebP, WebP integral, tiles para imagens de alta resolução, rasterização de máscaras, metadados e pré-visualização RGB de imagens multiespectrais. Os resultados vão para o ai-derived e o PK reutiliza-os (cache). Usa o ambiente pk-media (receita pillow).",
   "requires": {"python": "3.8", "agent": "2.7.0", "min_free_mb": 500},
   "plugins": {
     "prepare": {
       "module": "pkmedia", "function": "prepare", "kind": "plugin", "runtime": "venv",
-      "venv": {"name": "pk-media", "create": false},
+      "venv": {"name": "pk-ai", "create": false},
       "description": "Gera os derivados pedidos pelo PK (miniaturas, WebP, tiles, máscaras, metadados, multiespectral) e o índice; só o que ainda não existe",
       "params": {
         "max_pixels": {"type": "int", "min": 1, "max": 2000, "default": 400, "description": "megapíxeis máximos por imagem (protecção de memória)"}

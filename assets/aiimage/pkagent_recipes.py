@@ -322,6 +322,7 @@ class Ctx:
     def __init__(self, iid, mode, dry):
         self.iid, self.mode, self.dry = iid, mode, dry
         self.journal = []
+        self.recipe_id = None   # receita principal (etiqueta das entradas do diário)
         self.notes = []
         self._t = 0
         self.root = os.geteuid() == 0
@@ -1133,6 +1134,7 @@ def execute(iid):
         ctx.log("Receita %s %s · modo %s · utilizador %s%s" % (r["id"], r["version"], mode, agent_user(), " (root)" if ctx.root else ""))
         vals, steps, checks, deps = resolve(r, req.get("params"), ctx.gpu_cuda)
         res["params"] = ctx.vals = vals
+        ctx.recipe_id = r["id"]
         ctx.log("Parâmetros: %s" % json.dumps(vals, ensure_ascii=False))
         if mode == "recover":
             return recover(ctx, r, req, res, save)
@@ -1140,18 +1142,38 @@ def execute(iid):
         res["requirements"] = requirements(ctx, r, vals) if mode != "verify" else []
         for q in res["requirements"]:
             ctx.log("%s requisito %s: %s" % ("✓" if q["ok"] else "✗", q["check"], q["detail"]))
-        # dependências: as verificações de cada receita de que esta depende
+        # dependências: as verificações de cada receita de que esta depende; as que faltam instalam-se antes dos passos
+        # (só receitas assinadas enviadas pelo PK, não privilegiadas e sem dependências próprias; o dry-run mostra os passos delas)
         by_id = {d["id"]: d for d in req.get("deps") or []}
+        todo = []
         for d in deps:
             dr = by_id.get(d["recipe"])
             if not dr:
                 res["deps"].append({"recipe": d["recipe"], "ok": False, "detail": "receita não enviada pelo PK (não aprovada?)"})
                 continue
-            _, _, dchecks, _ = resolve(dr, d["params"], ctx.gpu_cuda)
+            dvals, dsteps, dchecks, ddeps = resolve(dr, d["params"], ctx.gpu_cuda)
             got = [run_check(ctx, c) for c in dchecks]
             ok = all(c["ok"] for c in got)
-            res["deps"].append({"recipe": d["recipe"], "ok": ok, "detail": "; ".join(c["detail"] for c in got if not c["ok"]) or "verificada"})
-            ctx.log("%s dependência %s: %s" % ("✓" if ok else "✗", d["recipe"], res["deps"][-1]["detail"]))
+            missing = "; ".join(c["detail"] for c in got if not c["ok"])
+            entry = {"recipe": d["recipe"], "ok": ok, "detail": missing or "verificada"}
+            if not ok and mode != "verify":
+                why = None
+                if dr.get("privileged"):
+                    why = "receita privilegiada: instala-a primeiro à parte"
+                elif ddeps:
+                    why = "tem dependências próprias (%s): instala-a primeiro à parte" % ", ".join(x["recipe"] for x in ddeps)
+                else:
+                    dreq = requirements(ctx, dr, dvals)
+                    bad = [q for q in dreq if not q["ok"]]
+                    if bad:
+                        why = "requisitos da dependência em falta: " + "; ".join("%s (%s)" % (q["check"], q["detail"]) for q in bad)
+                if why:
+                    entry["detail"] = "%s — %s" % (missing, why)
+                else:
+                    entry.update(ok=True, auto=True, detail="%s — %s %s %s" % (missing, "será instalada antes:" if ctx.dry else "instalada antes:", dr["id"], dr["version"]))
+                    todo.append((dr, dvals, dsteps, dchecks))
+            res["deps"].append(entry)
+            ctx.log("%s dependência %s: %s" % ("✓" if entry["ok"] else "✗", d["recipe"], entry["detail"]))
         # sem root/sudo só é bloqueio se algum passo privilegiado tiver de mudar alguma coisa (ex.: Docker já instalado à mão)
         priv_req = [q for q in res["requirements"] if q["check"] in ("sudo", "root") and not q["ok"]]
         if priv_req and mode != "verify":
@@ -1176,49 +1198,19 @@ def execute(iid):
             return
         if blockers and mode == "apply":
             raise RecipeError("requisitos/dependências em falta: " + "; ".join((q.get("check") or q.get("recipe")) for q in blockers))
-        changed_ids = set()
-        n = len(steps)
-        for i, s in enumerate(steps):
-            pct = 10 + 75.0 * i / max(1, n)
-            title = s.get("title") or s["id"]
-            impl = OPS[s["op"]][1](ctx, s["args"])
-            entry = {"id": s["id"], "title": title, "op": s["op"], "status": None, "detail": ""}
-            res["steps"].append(entry)
-            if s.get("when") and not vals.get(s["when"]):
-                entry.update(status="skipped", detail="desactivado pelo parâmetro %s" % s["when"])
-                ctx.log("· %s: saltado (%s)" % (title, entry["detail"]))
-                continue
-            if s.get("only_if_changed") and not (set(s["only_if_changed"]) & changed_ids):
-                entry.update(status="skipped", detail="nada mudou nos passos %s" % ", ".join(s["only_if_changed"]))
-                ctx.log("· %s: saltado (%s)" % (title, entry["detail"]))
-                continue
-            ctx.progress(pct, title)
-            done, det = impl.check()
-            if done:
-                entry.update(status="ok", detail="já feito — " + det)
-                ctx.log("✓ %s: já feito (%s)" % (title, det))
-                continue
-            if ctx.dry:
-                try:
-                    entry.update(status="planned", detail=impl.plan())
-                except RecipeError as e:
-                    entry.update(status="blocked", detail=str(e))
-                ctx.log("→ %s: %s" % (title, entry["detail"]))
-                continue
-            ctx.log("→ %s: %s" % (title, impl.plan()))
-            save_rec(iid, {"journal": ctx.journal}, "journal.json")
+        for k, (dr, dvals, dsteps, dchecks) in enumerate(todo):
+            ctx.log("Dependência %s %s: %s" % (dr["id"], dr["version"], "o que faria" if ctx.dry else "instalar"))
+            ctx.vals = dvals
             try:
-                impl.apply()
+                run_steps(ctx, dsteps, dvals, res, 6 + 4.0 * k / len(todo), 6 + 4.0 * (k + 1) / len(todo), dr["id"])
             finally:
-                save_rec(iid, {"journal": ctx.journal}, "journal.json")
-            res["changed"] = True
-            changed_ids.add(s["id"])
-            if s["op"] != "service_restart":
-                done, det = impl.check()
-                if not done:
-                    raise RecipeError("%s: depois de aplicar, a verificação continua a falhar (%s)" % (title, det))
-            entry.update(status="done", detail=det or "feito")
-            ctx.log("✓ %s: feito" % title)
+                ctx.vals = vals
+            if not ctx.dry:
+                got = [run_check(ctx, c) for c in dchecks]
+                if not all(c["ok"] for c in got):
+                    raise RecipeError("dependência %s: a verificação continua a falhar depois de instalar (%s)" % (dr["id"], "; ".join(c["detail"] for c in got if not c["ok"])))
+                ctx.log("✓ dependência %s instalada e verificada" % dr["id"])
+        run_steps(ctx, steps, vals, res, 10, 85, None)
         res["verify"] = verify_all(ctx, checks, 88, 98)
         if ctx.dry:
             res["ok"] = not blockers and not any(s["status"] == "blocked" for s in res["steps"])
@@ -1234,11 +1226,70 @@ def execute(iid):
         ctx.log("✗ ERRO: %s" % res["error"])
         if mode == "apply" and ctx.journal and (r.get("recover") or {}).get("auto"):
             ctx.log("Recuperação automática (recover.auto)…")
-            res["recovered"] = undo_journal(ctx, r, ctx.journal)
+            res["recovered"] = undo_journal(ctx, r, ctx.journal, by_deps(req))
     finally:
         ctx.progress(100, "concluído" if res["ok"] else "falhou")
         save()
     sys.exit(0 if res["ok"] else 1)
+
+
+def by_deps(req):
+    out = {}
+    for d in (req or {}).get("deps") or []:
+        if isinstance(d, dict) and d.get("id"):
+            out[d["id"]] = d
+    return out
+
+
+def run_steps(ctx, steps, vals, res, p0, p1, dep):
+    """Passos de uma receita (ou de uma dependência, dep = id: os ids ficam "dep/passo"); dry-run só planeia."""
+    iid = ctx.iid
+    changed_ids = set()
+    n = len(steps)
+    for i, s in enumerate(steps):
+        pct = p0 + (p1 - p0) * i / max(1, n)
+        title = (s.get("title") or s["id"]) if not dep else "[%s] %s" % (dep, s.get("title") or s["id"])
+        impl = OPS[s["op"]][1](ctx, s["args"])
+        entry = {"id": s["id"] if not dep else "%s/%s" % (dep, s["id"]), "title": title, "op": s["op"], "status": None, "detail": ""}
+        res["steps"].append(entry)
+        if s.get("when") and not vals.get(s["when"]):
+            entry.update(status="skipped", detail="desactivado pelo parâmetro %s" % s["when"])
+            ctx.log("· %s: saltado (%s)" % (title, entry["detail"]))
+            continue
+        if s.get("only_if_changed") and not (set(s["only_if_changed"]) & changed_ids):
+            entry.update(status="skipped", detail="nada mudou nos passos %s" % ", ".join(s["only_if_changed"]))
+            ctx.log("· %s: saltado (%s)" % (title, entry["detail"]))
+            continue
+        ctx.progress(pct, title)
+        done, det = impl.check()
+        if done:
+            entry.update(status="ok", detail="já feito — " + det)
+            ctx.log("✓ %s: já feito (%s)" % (title, det))
+            continue
+        if ctx.dry:
+            try:
+                entry.update(status="planned", detail=impl.plan())
+            except RecipeError as e:
+                entry.update(status="blocked", detail=str(e))
+            ctx.log("→ %s: %s" % (title, entry["detail"]))
+            continue
+        ctx.log("→ %s: %s" % (title, impl.plan()))
+        save_rec(iid, {"journal": ctx.journal}, "journal.json")
+        mark = len(ctx.journal)
+        try:
+            impl.apply()
+        finally:
+            for e in ctx.journal[mark:]:   # o diário sabe de que receita é cada alteração (para desfazer com as regras dela)
+                e.setdefault("recipe", dep or ctx.recipe_id)
+            save_rec(iid, {"journal": ctx.journal}, "journal.json")
+        res["changed"] = True
+        changed_ids.add(s["id"])
+        if s["op"] != "service_restart":
+            done, det = impl.check()
+            if not done:
+                raise RecipeError("%s: depois de aplicar, a verificação continua a falhar (%s)" % (title, det))
+        entry.update(status="done", detail=det or "feito")
+        ctx.log("✓ %s: feito" % title)
 
 
 def run_check(ctx, c):
@@ -1258,10 +1309,12 @@ def verify_all(ctx, checks, p0, p1):
     return out
 
 
-def undo_journal(ctx, r, journal):
-    allowed = set((r.get("recover") or {}).get("undo") or [])
+def undo_journal(ctx, r, journal, deps=None):
+    """Desfaz o diário (do fim para o início); uma entrada de uma dependência segue o recover.undo dessa receita."""
     out = []
     for e in reversed(journal):
+        owner = (deps or {}).get(e.get("recipe")) if e.get("recipe") and e.get("recipe") != r.get("id") else r
+        allowed = set(((owner or {}).get("recover") or {}).get("undo") or [])
         if e.get("op") not in allowed:
             out.append({"op": e.get("op"), "ok": True, "detail": "não desfeito (a receita não o autoriza)"})
             continue
@@ -1282,7 +1335,7 @@ def recover(ctx, r, req, res, save):
     if not j:
         raise RecipeError("sem diário da instalação %s neste servidor (nada a desfazer)" % of)
     ctx.progress(10, "desfazer a instalação %s" % of)
-    res["recovered"] = undo_journal(ctx, r, j.get("journal") or [])
+    res["recovered"] = undo_journal(ctx, r, j.get("journal") or [], by_deps(req))
     res["ok"] = all(x["ok"] for x in res["recovered"])
     res["changed"] = any("não desfeito" not in x["detail"] for x in res["recovered"])
     if res["ok"]:

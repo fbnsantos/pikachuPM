@@ -38,6 +38,7 @@ import sys
 import time
 
 import pk_aiimage_agent as boot
+import pkagent_objstore
 import pkagent_packages
 import pkagent_storage
 import pkagent_tasks
@@ -328,6 +329,19 @@ def submit(plugin_id, plugin, params=None, name=None, reserve=None, jid=None, ti
     os.makedirs(workdir, mode=0o700, exist_ok=True)
     os.makedirs(boot.JOBS_DIR, mode=0o700, exist_ok=True)
     dj = (meta or {}).get("djob") or {}
+    # entradas/resultados nos buckets ai-* do MinIO: o monitor transfere-os (antes/depois) para inputs/<n> e de outputs/<n>
+    s_in, s_out = pkagent_objstore.stage_refs(dj.get("inputs"), "inputs"), pkagent_objstore.stage_refs(dj.get("outputs"), "outputs")
+    stage = None
+    if s_in or s_out:
+        if not pkagent_objstore.settings().get("enabled"):
+            raise RuntimeUnavailable("a tarefa usa o armazenamento MinIO (ai-*) mas o PK ainda não o configurou")
+        stage = {"in": s_in, "out": s_out, "run_id": dj.get("run_id"), "uuid": dj.get("uuid")}
+        for r in s_out:
+            os.makedirs(os.path.join(workdir, r["path"]), exist_ok=True)
+
+    def with_paths(refs, staged):
+        p = {r["index"]: r["path"] for r in staged}
+        return [dict(r, path=p[i]) if i in p else r for i, r in enumerate(refs or [])]
     agent_dir = os.path.dirname(os.path.abspath(__file__))
     runner = os.path.join(agent_dir, "pkagent_runner.py")
     rspec = {"job_id": jid, "plugin": plugin_id, "package": plugin["package"], "package_version": plugin["version"],
@@ -335,8 +349,8 @@ def submit(plugin_id, plugin, params=None, name=None, reserve=None, jid=None, ti
              "package_dir": plugin["dir"], "params": clean, "workdir": workdir,
              "result_path": pkagent_tasks.jpath(jid, "result.json"), "data_dir": boot.DATA_DIR,
              "models_dir": pkagent_storage.area("models"), "agent_dir": agent_dir,
-             "uuid": dj.get("uuid"), "run_id": dj.get("run_id"), "inputs": dj.get("inputs") or [],
-             "outputs": dj.get("outputs") or [], "resume": dj.get("resume")}
+             "uuid": dj.get("uuid"), "run_id": dj.get("run_id"), "inputs": with_paths(dj.get("inputs"), s_in),
+             "outputs": with_paths(dj.get("outputs"), s_out), "resume": dj.get("resume")}
     with open(pkagent_tasks.jpath(jid, "params.json"), "w") as f:
         json.dump(clean, f)
     env = _base_env({"HOME": workdir, "TMPDIR": workdir})
@@ -356,7 +370,7 @@ def submit(plugin_id, plugin, params=None, name=None, reserve=None, jid=None, ti
                                 clean_env=True, admit_check=True, foreground=foreground,
                                 meta=dict(meta or {}, plugin=plugin_id, package=plugin["package"],
                                           package_version=plugin["version"], package_dir=plugin["dir"],
-                                          workdir=workdir))
+                                          workdir=workdir, stage=stage))
 
 
 def _docker_cmd(jid, plugin, spec, res, rspec, workdir, runner):

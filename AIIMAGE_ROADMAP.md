@@ -11,6 +11,7 @@ Arquitectura e contratos: [AIIMAGE_ARCHITECTURE.md](AIIMAGE_ARCHITECTURE.md). Es
 - [x] **Servers** — emparelhamento (instalador de uso único), monitorização (CPU, load, memória, disco, GPUs NVIDIA, ocupação), editar, re-emparelhar, revogar, remover
 - [x] **Installations** — Installation Manager (receitas, estado por servidor, dry-run, pedidos, aprovação, progresso, logs, recuperação) + versão do agente, release, serviço e pacotes por servidor
 - [x] **Jobs** — Job Manager distribuído: lançar, prioridade, requisitos, cancelar, repetir, recuperar, execuções, progresso, logs, resultados; processos reportados pelos servidores
+- [x] **Storage** — uma instância MinIO partilhada: ligação (credenciais só no PK), teste de conectividade, criação dos 5 buckets (`ai-raw`, `ai-datasets`, `ai-derived`, `ai-models`, `ai-experiments`), capacidade, ligação de cada agente, explorador com SHA-256 e procura, permissões por utilizador × bucket
 - [x] **Agent Updates** — releases assinadas, teste num servidor, aprovação (normal/urgente), retirar, pausa global e por servidor, "Tentar de novo", histórico por servidor
 - [x] Placeholders "Em desenvolvimento" para os outros módulos
 
@@ -57,11 +58,10 @@ Arquitectura e contratos: [AIIMAGE_ARCHITECTURE.md](AIIMAGE_ARCHITECTURE.md). Es
 | Pipelines | Pipeline Builder (barra lateral recolhida) | Training |
 | Training | lançar treinos a partir do PK nos servidores | ver abaixo |
 | Experiments | comparar execuções, hiperparâmetros, métricas | Training |
-| Storage | datasets/modelos no Object Storage S3 do PK | `api/s3_lib.php` |
 | Settings | preferências da aplicação | — |
 
 ### Próximos passos técnicos
-1. **Job Manager**: copiar entradas/resultados de e para o Storage S3 do PK (hoje são só referências), log completo por blocos (hoje: o fim), dependências entre tarefas (`job:` como entrada → esperar), quotas por utilizador, VRAM livre real (processos alheios) na escolha das GPUs; base para Training e Pipelines.
+1. **Job Manager**: log completo por blocos (hoje: o fim), dependências entre tarefas (`job:` como entrada → esperar), quotas por utilizador, VRAM livre real (processos alheios) na escolha das GPUs; base para Training e Pipelines.
 2. **Installation Manager**: fixar versões exactas por receita (lockfile), receitas para outros sistemas (RHEL/dnf), escolher a receita a partir do inventário (sugerir o que falta), aplicar a vários servidores de uma vez.
 3. **Pacotes**: teste num servidor (canário) antes de aprovar, como nas releases; dependências entre pacotes; mostrar o resultado dos plugins no PK.
 4. **Modelos**: sincronizar o registo local com o Storage (S3) do PK.
@@ -74,6 +74,8 @@ Arquitectura e contratos: [AIIMAGE_ARCHITECTURE.md](AIIMAGE_ARCHITECTURE.md). Es
 ## Precisa de validação num servidor real
 
 Nada disto foi testado fora de WSL com PK simulado:
+
+- [ ] **Armazenamento MinIO real** (testado só com um MinIO simulado e sem MySQL): `Testar` e `Criar buckets` num MinIO actual; confirmar que um PUT pré-assinado (simples e parte) com outro conteúdo é recusado pelo `x-amz-checksum-sha256`, que `If-None-Match: *` dá 412, `admin/v3/info`/`datausageinfo` com a access key de administração e sem ela, ciclo de vida aplicado; ingest de um dataset grande (milhares de ficheiros, um de vários GB em multipart) a partir de dois servidores, retoma depois de matar o worker, tarefa com entradas `s3:` (manifesto) e resultados em `ai-derived`; acções `store_*` e índice com MySQL; permissões de um utilizador não admin.
 
 - [ ] Supervisão com MySQL real: crescimento de `aiimg_metrics` ao fim de dias, rollup/limpeza, alertas offline/disco/temperatura a abrir e fechar, registos incrementais de uma tarefa longa com o browser aberto, reinício do agente e do docker (com `sudo -n`) num servidor real.
 - [ ] Escalonador com MySQL real e vários agentes: duas tarefas de 1 GPU em dois servidores (reserva), interactiva a suspender um lote interrompível e o lote a retomar do checkpoint, heartbeat de 5 s, limites por categoria, afinidade com `ctx.mark_cached()`.

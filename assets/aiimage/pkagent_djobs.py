@@ -121,6 +121,8 @@ def refresh(r):
                 st, err = "failed", "limite de memória excedido (%s MB)" % (j.get("limits") or {}).get("mem_mb")
             elif j.get("stop_reason") == "output":
                 st, err = "failed", "saída demasiado grande"
+            elif j.get("stop_reason") == "stage":
+                st, err = "failed", j.get("stage_error") or "transferência de/para o MinIO falhou"
             elif j.get("exit_code") == 125 and (j.get("runtime") or {}).get("type") == "docker":
                 st, err = "failed", "o contentor não arrancou (ver o log)"
             else:

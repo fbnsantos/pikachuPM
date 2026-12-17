@@ -73,6 +73,30 @@ function s3_presign(array $c, string $method, string $bucket, string $key, int $
     return $url . '?' . s3_query($q);
 }
 
+// URL pré-assinado com cabeçalhos assinados (ex.: x-amz-checksum-sha256, if-none-match, x-amz-meta-*): quem usa o URL
+// tem de enviar exactamente esses cabeçalhos, senão o S3 recusa a assinatura. Devolve [url, cabeçalhos a enviar].
+function s3_presign_h(array $c, string $method, string $bucket, string $key, int $expires, array $extraQuery = [], array $headers = [], ?int $now = null): array {
+    $now = $now ?? time();
+    [$url, $host, $path] = s3_target($c, $bucket, $key);
+    $amzDate = gmdate('Ymd\THis\Z', $now);
+    $date = substr($amzDate, 0, 8);
+    $region = $c['region'] ?: 'us-east-1';
+    $scope = "$date/$region/s3/aws4_request";
+    $h = ['host' => $host];
+    foreach ($headers as $k => $v) $h[strtolower($k)] = trim(preg_replace('/\s+/', ' ', (string)$v));
+    ksort($h, SORT_STRING);
+    $signed = implode(';', array_keys($h));
+    $q = $extraQuery + ['X-Amz-Algorithm' => 'AWS4-HMAC-SHA256', 'X-Amz-Credential' => "{$c['access_key']}/$scope",
+                        'X-Amz-Date' => $amzDate, 'X-Amz-Expires' => (string)max(1, min(604800, $expires)), 'X-Amz-SignedHeaders' => $signed];
+    $canon = '';
+    foreach ($h as $k => $v) $canon .= "$k:$v\n";
+    $creq = "$method\n$path\n" . s3_query($q) . "\n$canon\n$signed\nUNSIGNED-PAYLOAD";
+    $sts = "AWS4-HMAC-SHA256\n$amzDate\n$scope\n" . hash('sha256', $creq);
+    $q['X-Amz-Signature'] = s3_hmac(s3_signing_key($c['secret'], $date, $region), $sts, false);
+    unset($h['host']);
+    return [$url . '?' . s3_query($q), $h];
+}
+
 /**
  * Pedido S3. $opt:
  *   body (string) | upload (caminho de ficheiro, enviado em stream)
@@ -84,7 +108,6 @@ function s3_presign(array $c, string $method, string $bucket, string $key, int $
 function s3_request(array $c, string $method, string $bucket, string $key = '', array $query = [], array $opt = []): array {
     // política do PK: nunca apagar objectos (também bloqueia multi-delete POST ?delete)
     if ($method === 'DELETE' || array_key_exists('delete', $query)) return ['status' => 0, 'headers' => [], 'body' => '', 'error' => 'apagar ficheiros está desactivado no PK'];
-    if (!function_exists('curl_init')) return ['status' => 0, 'headers' => [], 'body' => '', 'error' => 'A extensão curl do PHP não está disponível'];
     [$url, $host, $path] = s3_target($c, $bucket, $key);
     $hdr = $opt['headers'] ?? [];
     if (isset($opt['upload'])) { $hash = hash_file('sha256', $opt['upload']); $size = filesize($opt['upload']); }
@@ -92,6 +115,7 @@ function s3_request(array $c, string $method, string $bucket, string $key = '', 
     if ($method === 'PUT' || $method === 'POST') $hdr['content-length'] = (string)$size;
     $signed = s3_sign($c, $method, $host, $path, $query, $hdr, $hash);
     $qs = s3_query($query);
+    if (!function_exists('curl_init')) return s3_request_streams($c, $method, $url . ($qs !== '' ? '?' . $qs : ''), $signed, $opt);
     $ch = curl_init($url . ($qs !== '' ? '?' . $qs : ''));
     $res = ['status' => 0, 'headers' => [], 'body' => '', 'error' => null];
     curl_setopt_array($ch, [
@@ -129,6 +153,33 @@ function s3_request(array $c, string $method, string $bucket, string $key = '', 
     if ($out === false && !$res['status']) $res['error'] = curl_error($ch) ?: 'falha de ligação';
     curl_close($ch);
     if (isset($fh)) fclose($fh);
+    return $res;
+}
+
+// Sem a extensão curl: o mesmo pedido com os streams do PHP (corpo em memória no envio de ficheiros).
+function s3_request_streams(array $c, string $method, string $url, array $signed, array $opt): array {
+    $res = ['status' => 0, 'headers' => [], 'body' => '', 'error' => null];
+    $content = isset($opt['upload']) ? (string)file_get_contents($opt['upload']) : (string)($opt['body'] ?? '');
+    $ctx = stream_context_create([
+        'http' => ['method' => $method, 'header' => implode("\r\n", $signed), 'content' => $content, 'ignore_errors' => true,
+                   'timeout' => $opt['timeout'] ?? 60, 'follow_location' => 0, 'protocol_version' => 1.1],
+        'ssl' => ['verify_peer' => !empty($c['verify_tls']), 'verify_peer_name' => !empty($c['verify_tls'])],
+    ]);
+    $fh = @fopen($url, 'rb', false, $ctx);
+    if (!$fh) { $e = error_get_last(); $res['error'] = $e ? preg_replace('/^fopen\([^)]*\): /', '', $e['message']) : 'falha de ligação'; return $res; }
+    foreach ((array)(stream_get_meta_data($fh)['wrapper_data'] ?? []) as $line) {
+        if (preg_match('~^HTTP/\S+\s+(\d+)~', $line, $m)) { $res['status'] = (int)$m[1]; $res['headers'] = []; }
+        elseif (str_contains($line, ':')) { [$k, $v] = explode(':', $line, 2); $res['headers'][strtolower(trim($k))] = trim($v); }
+    }
+    if ($method !== 'HEAD') {
+        while (!feof($fh)) {
+            $chunk = fread($fh, 1 << 16);
+            if ($chunk === false || $chunk === '') { if (feof($fh)) break; continue; }
+            if (isset($opt['sink']) && $res['status'] < 300) { if (($opt['sink'])($chunk, $res['status'], $res['headers']) === false) break; }
+            else $res['body'] .= $chunk;
+        }
+    }
+    fclose($fh);
     return $res;
 }
 

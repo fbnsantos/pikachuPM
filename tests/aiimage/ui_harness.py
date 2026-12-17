@@ -178,6 +178,26 @@ JOBS = {j["uuid"]: dict(j, log="09:00:06 plugin %s (pacote imgtools 1.0.0)\n09:0
                         runs=[{"run_id": j["run_id"] or R("c"), "server_id": 1, "attempt": 1, "status": "running" if j["status"] == "running" else j["status"], "recover_of": None,
                                "local_id": "dj-20261217-090005-aaaaaaaa", "assigned_at": "2026-12-17 09:00:05", "started_at": "2026-12-17 09:00:06", "ended_at": j["ended_at"],
                                "last_report": ts, "detail": j["error"], "current": bool(j["run_id"])}] if j["attempts"] else []) for j in MOCK["jobs"]}
+SHA = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
+STORE = {"config": {"endpoint": "https://minio.lab:9000", "agent_endpoint": "", "region": "us-east-1", "access_key": "pk-aiimage", "path_style": 1, "verify_tls": 1,
+                    "part_mb": 64, "url_ttl": 3600, "cache_gb": 50, "cond_put": 1, "has_secret": True, "enabled": True},
+         "buckets": {"ai-raw": "dados originais (imutáveis, endereçados pelo SHA-256)", "ai-datasets": "manifestos e anotações", "ai-derived": "thumbnails, embeddings e resultados derivados",
+                     "ai-models": "pesos dos modelos", "ai-experiments": "resultados de experiências e treino"},
+         "defaults": {"ai-raw": "read", "ai-datasets": "read", "ai-derived": "write", "ai-models": "read", "ai-experiments": "write"},
+         "mine": {"ai-raw": "write", "ai-datasets": "write", "ai-derived": "write", "ai-models": "write", "ai-experiments": "write"},
+         "rules": [{"user_id": 0, "bucket": "ai-models", "level": "write"}, {"user_id": 3, "bucket": "*", "level": "none"}, {"user_id": 3, "bucket": "ai-datasets", "level": "read"}],
+         "users": {"1": "admin", "2": "ana", "3": "rui"}, "is_admin": True, "objects": 48213,
+         "agents": [{"id": 1, "name": "gpu-01", "online": True, "supported": True, "objstore": {"ok": True, "error": "", "at": now - 120, "cache": {"bytes": 31.5e9, "files": 9120, "max": 50 * 2 ** 30}}},
+                    {"id": 2, "name": "cpu-02", "online": True, "supported": True, "objstore": {"ok": False, "error": "minio.lab:9000: ligação recusada", "at": now - 300, "cache": {"bytes": 0, "files": 0, "max": 50 * 2 ** 30}}},
+                    {"id": 3, "name": "velho", "online": False, "supported": False, "objstore": None}],
+         "usage": {"disks": {"count": 4, "offline": 0, "total": 64e12, "free": 41e12, "used": 23e12, "note": "espaço bruto dos discos (com erasure coding a capacidade útil é menor)"},
+                   "buckets": {"ai-raw": {"bytes": 18.2e12, "objects": 41200}, "ai-datasets": {"bytes": 52e6, "objects": 31}, "ai-derived": {"bytes": 610e9, "objects": 6800},
+                               "ai-models": {"bytes": 420e9, "objects": 130}, "ai-experiments": {"bytes": 1.1e12, "objects": 52}}, "source": "admin", "partial": False, "at": now - 900}}
+LS = {"": {"folders": ["sha256/"], "files": [], "truncated": False, "next": None},
+      "ai-datasets": {"folders": ["vinhas/"], "files": [{"key": "README.md", "size": 1200, "etag": "x", "sha256": SHA, "name": "README.md", "by": "ana", "indexed_at": ts}], "truncated": False, "next": None},
+      "ai-datasets/vinhas/": {"folders": ["vinhas/1/", "vinhas/2/"], "files": [], "truncated": False, "next": None},
+      "ai-datasets/vinhas/1/": {"folders": [], "files": [{"key": "vinhas/1/manifest.jsonl", "size": 2.1e6, "sha256": SHA, "name": "manifest.jsonl", "by": "ana", "indexed_at": ts},
+                                                       {"key": "vinhas/1/pesos-grandes.bin", "size": 3e9, "sha256": None}], "truncated": True, "next": "t2"}}
 HIST = {"history": [{"at": ts, "type": "healthy", "version": "2.0.0", "from_version": "1.0", "detail": "heartbeat e selftest ok"},
                     {"at": ts, "type": "deferred", "version": "2.0.1", "from_version": "2.0.0", "detail": "1 trabalho(s) em curso"}]}
 html = """<!doctype html><html><head><meta charset="utf-8"><title>AI Image (simulado)</title>
@@ -185,7 +205,7 @@ html = """<!doctype html><html><head><meta charset="utf-8"><title>AI Image (simu
 <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/bootstrap-icons@1.11.3/font/bootstrap-icons.min.css">
 <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.0/dist/js/bootstrap.bundle.min.js"></script>
 <script>
-window.__calls = []; const MOCK = %s, HIST = %s, INST = %s, JOBS = %s, SERIES = %s;
+window.__calls = []; const MOCK = %s, HIST = %s, INST = %s, JOBS = %s, SERIES = %s, STORE = %s, LS = %s;
 window.fetch = async (url, opt) => { window.__calls.push([url, opt && opt.body]);
   const a = new URL(url, location.href).searchParams.get('action');
   const q = new URL(url, location.href).searchParams;
@@ -196,12 +216,19 @@ window.fetch = async (url, opt) => { window.__calls.push([url, opt && opt.body])
     : a === 'job_log' || a === 'install_log' ? (() => { const all = (q.get('stream') === 'err' ? 'aviso: memória\\n'.repeat(3) : 'linha de saída\\n'.repeat(40)); const from = +q.get('from');
         window.__logs = (window.__logs || 0) + 1; const chunk = from === 0 ? all : (window.__logs %% 2 ? 'linha nova ' + window.__logs + '\\n' : '');
         window.__tot = (from === 0 ? 0 : from) + new TextEncoder().encode(chunk).length; return {total: window.__tot, base: 0, text: chunk, live: true}; })()
+    : a === 'store_info' ? STORE : a === 'store_usage' ? STORE.usage
+    : a === 'store_ls' ? (LS[q.get('bucket') + (q.get('prefix') ? '/' + q.get('prefix') : '')] || (q.get('token') ? {folders: [], files: [{key: 'vinhas/1/z.json', size: 10}], truncated: false} : LS['']))
+    : a === 'store_find' ? {objects: [{bucket: 'ai-raw', key: 'sha256/9f/86/' + STORE.objects, name: 'fotos/a.jpg', size: 5000, sha256: '9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08'}]}
+    : a === 'store_test' ? {ok: true, cond_put: true, steps: [{id: 'auth', ok: true, msg: 'credenciais aceites (5 buckets visíveis)'}, {id: 'buckets', ok: true, msg: 'os 5 buckets existem'},
+        {id: 'write', ok: true, msg: 'escrita em ai-experiments ok'}, {id: 'versioning', ok: true, msg: 'versões activas no ai-raw'}, {id: 'admin', ok: false, msg: 'sem permissão admin:ServerInfo (capacidade só por bucket)'}]}
+    : a === 'store_buckets' ? {buckets: {'ai-raw': {ok: true, msg: 'já existia'}, 'ai-models': {ok: true, msg: 'criado; ciclo de vida'}}}
+    : a === 'store_perms' ? {ok: true, rules: JSON.parse(opt.body).rules}
     : a === 'monitor' ? {config: MOCK.mon_config, alerts: MOCK.alerts, is_admin: true}
     : a === 'job_get' ? {job: Object.assign({log_inc: true, log: null}, JOBS[q.get('uuid')])} : a === 'job_create' ? {ok: true, uuid: '3f1c2b9a-7d4e-4a1b-9c2d-1e2f3a4b5c6d', id: 8} : {ok: true};
   return {ok: true, status: 200, json: async () => body}; };
 window.onerror = (m, s, l) => { document.title = 'ERR ' + m + ' @' + l; };
 </script></head><body><header style="background:#ffcc00;padding:10px">Cabeçalho do PK (simulado)</header><main style="padding:20px">%s</main></body></html>
-""" % (json.dumps(MOCK), json.dumps(HIST), json.dumps(INST), json.dumps(JOBS), json.dumps(SERIES), tab)
+""" % (json.dumps(MOCK), json.dumps(HIST), json.dumps(INST), json.dumps(JOBS), json.dumps(SERIES), json.dumps(STORE), json.dumps(LS), tab)
 
 root = tempfile.mkdtemp(prefix="aiimg-ui-")
 shutil.copytree(os.path.join(REPO, "assets", "aiimage", "app"), os.path.join(root, "assets", "aiimage", "app"))

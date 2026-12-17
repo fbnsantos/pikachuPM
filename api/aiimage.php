@@ -43,6 +43,9 @@ const AI_PRODUCT     = 'pk-aiimage-agent';
 const AI_PKG_PRODUCT = 'pk-aiimage-package';
 const AI_PKG_NAME    = '/^[a-z][a-z0-9_]{1,39}$/';
 
+require_once __DIR__ . '/broker_lib.php';      // bk_encrypt / bk_decrypt (secret do MinIO cifrada)
+require_once __DIR__ . '/aiimage_store.php';   // armazenamento MinIO do AI Image (funções puras; inclui s3_lib.php)
+
 function ai_err(int $code, string $msg): void {
     http_response_code($code);
     header('Content-Type: application/json; charset=utf-8');
@@ -339,7 +342,7 @@ function ai_build_package_manifest(array $meta, array $files): string {
 }
 // ── Verificações obrigatórias (release/pacote só é criada, testada, aprovada ou instalada se todas passarem) ──
 const AI_STABLE_SECS = 10;   // ficheiros alterados há menos do que isto contam como "em edição"
-const AI_REQUIRED = ['pk_aiimage_agent.py', 'pk_aiimage_worker.py', 'pkagent_comm.py', 'pkagent_updates.py', 'pkagent_install.py', 'pkagent_tasks.py', 'pkagent_recipes.py', 'pkagent_djobs.py', 'pkagent_executor.py', 'pkagent_runner.py', 'pkagent_services.py'];
+const AI_REQUIRED = ['pk_aiimage_agent.py', 'pk_aiimage_worker.py', 'pkagent_comm.py', 'pkagent_updates.py', 'pkagent_install.py', 'pkagent_tasks.py', 'pkagent_recipes.py', 'pkagent_djobs.py', 'pkagent_executor.py', 'pkagent_runner.py', 'pkagent_services.py', 'pkagent_objstore.py'];
 function ai_check(array &$out, string $id, bool $ok, string $detail): bool {
     $out[] = ['check' => $id, 'ok' => $ok, 'detail' => mb_substr($detail, 0, 300)];
     return $ok;
@@ -597,7 +600,7 @@ try {
 
 // ── Schema ───────────────────────────────────────────────────────
 // Só corre quando AI_SCHEMA muda (sobe-o ao alterar tabelas/colunas abaixo); o normal é uma consulta por pedido.
-const AI_SCHEMA = '9';
+const AI_SCHEMA = '10';
 $aiSchemaOk = false;
 try { $aiSchemaOk = $pdo->query("SELECT v FROM aiimg_settings WHERE k='schema'")->fetchColumn() === AI_SCHEMA; } catch (PDOException $e) {}
 if (!$aiSchemaOk) {
@@ -875,6 +878,32 @@ foreach (['aiimg_releases', 'aiimg_packages'] as $tb) {   // resultado das verif
     $st->execute([$tb]);
     if (!$st->fetchColumn()) $pdo->exec("ALTER TABLE `$tb` ADD COLUMN checks_json TEXT NULL");
 }
+// Armazenamento MinIO (schema 10): índice dos objectos guardados pelo PK/agentes (SHA-256 → duplicados) e permissões por bucket
+$pdo->exec("CREATE TABLE IF NOT EXISTS aiimg_store_objects (
+    id BIGINT AUTO_INCREMENT PRIMARY KEY,
+    bucket VARCHAR(63) NOT NULL,
+    okey VARCHAR(1024) NOT NULL,
+    key_hash CHAR(64) NOT NULL,
+    sha256 CHAR(64) NOT NULL,
+    size BIGINT NOT NULL,
+    name VARCHAR(255) NULL,
+    content_type VARCHAR(100) NULL,
+    created_by INT NULL,
+    server_id INT NULL,
+    run_id CHAR(32) NULL,
+    created_at DATETIME NOT NULL,
+    UNIQUE KEY uk_key (bucket, key_hash),
+    INDEX idx_sha (sha256),
+    INDEX idx_created (created_at)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci");
+$pdo->exec("CREATE TABLE IF NOT EXISTS aiimg_store_perms (
+    user_id INT NOT NULL,
+    bucket VARCHAR(63) NOT NULL,
+    level ENUM('none','read','write') NOT NULL,
+    updated_by INT NULL,
+    updated_at DATETIME NOT NULL,
+    PRIMARY KEY (user_id, bucket)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci");
 $pdo->prepare("REPLACE INTO aiimg_settings (k, v) VALUES ('schema', ?)")->execute([AI_SCHEMA]);
 }
 
@@ -887,6 +916,46 @@ function ai_setting(PDO $pdo, string $k, ?string $def = null): ?string {
 function ai_set_setting(PDO $pdo, string $k, ?string $v): void {
     $pdo->prepare("REPLACE INTO aiimg_settings (k, v) VALUES (?, ?)")->execute([$k, $v]);
 }
+// ── armazenamento MinIO (lógica em aiimage_store.php) ──
+class AiStPdoRepo implements AiStRepo {
+    private PDO $pdo;
+    public function __construct(PDO $pdo) { $this->pdo = $pdo; }
+    public function obj(string $bucket, string $key): ?array {
+        $st = $this->pdo->prepare("SELECT bucket, okey AS `key`, sha256, size, name FROM aiimg_store_objects WHERE bucket=? AND key_hash=?");
+        $st->execute([$bucket, hash('sha256', $key)]);
+        return $st->fetch() ?: null;
+    }
+    public function by_sha(string $sha): ?array {
+        $st = $this->pdo->prepare("SELECT bucket, okey AS `key`, sha256, size, name FROM aiimg_store_objects WHERE sha256=? ORDER BY bucket='ai-raw' DESC, id LIMIT 1");
+        $st->execute([$sha]);
+        return $st->fetch() ?: null;
+    }
+    public function add(array $r): void {
+        $this->pdo->prepare("INSERT IGNORE INTO aiimg_store_objects (bucket, okey, key_hash, sha256, size, name, content_type, created_by, server_id, run_id, created_at)
+                             VALUES (?,?,?,?,?,?,?,?,?,?,NOW())")
+            ->execute([$r['bucket'], $r['key'], hash('sha256', $r['key']), $r['sha256'], $r['size'], ($r['name'] ?? '') !== '' ? mb_substr($r['name'], 0, 255) : null,
+                       ($r['ctype'] ?? '') !== '' ? substr($r['ctype'], 0, 100) : null, $r['user_id'] ?? null, $r['server_id'] ?? null, $r['run_id'] ?? null]);
+    }
+}
+// [configuração normalizada, secret em claro ou '']
+function ai_st_load(PDO $pdo): array {
+    $secret = (string)(bk_decrypt(ai_setting($pdo, 'store_secret')) ?? '');
+    return [ai_st_config(json_decode((string)ai_setting($pdo, 'store_config', '{}'), true), $secret !== ''), $secret];
+}
+function ai_st_rules(PDO $pdo): array {
+    return $pdo->query("SELECT user_id, bucket, level FROM aiimg_store_perms")->fetchAll();
+}
+function ai_st_is_admin(PDO $pdo, int $uid): bool {
+    $st = $pdo->prepare('SELECT 1 FROM admin_users WHERE user_id=? LIMIT 1');
+    $st->execute([$uid]);
+    return (bool)$st->fetchColumn();
+}
+function ai_st_levels(array $rules, int $uid, bool $admin): array {
+    $o = [];
+    foreach (array_keys(AI_ST_BUCKETS) as $b) $o[$b] = ai_st_level($rules, $uid, $admin, $b);
+    return $o;
+}
+
 // devolve true se o evento é novo (os agentes reenviam eventos cujo ack se perdeu)
 function ai_history(PDO $pdo, int $sid, string $type, ?string $ver, ?string $from, string $detail, ?string $eid = null, ?int $at = null): bool {
     $at = ($at && $at > 946684800 && $at < time() + 86400) ? $at : time();
@@ -1038,8 +1107,8 @@ function ai_norm_metrics($m): ?array {
                         array_slice(array_values($m['gpu_procs']), 0, 30)))) : null,
     ];
 }
-const AI_FEATURES = ['packages', 'plugins', 'delta', 'inventory', 'maintenance', 'reserve', 'recipes', 'jobs', 'executor', 'log_inc', 'services'];
-const AI_SLOW = ['packages', 'plugins', 'storage', 'models', 'install', 'services'];   // + inventory (coluna própria)
+const AI_FEATURES = ['packages', 'plugins', 'delta', 'inventory', 'maintenance', 'reserve', 'recipes', 'jobs', 'executor', 'log_inc', 'services', 'objstore'];
+const AI_SLOW = ['packages', 'plugins', 'storage', 'models', 'install', 'services', 'objstore'];   // + inventory (coluna própria)
 function ai_norm_reserve($r): ?array {
     if (!is_array($r) || !$r) return null;
     $g = is_array($r['gpus'] ?? null) ? array_values(array_unique(array_map('intval', array_filter(array_slice($r['gpus'], 0, 64), fn($x) => is_numeric($x) && $x >= 0 && $x < 64)))) : [];
@@ -1142,6 +1211,11 @@ function ai_norm_runtime(array $in): array {
         'services' => is_array($in['services'] ?? null) ? array_values(array_filter(array_map(fn($x) => is_array($x) && isset(AI_SERVICES[$x['id'] ?? ''])
                         ? ['id' => $x['id'], 'title' => AI_SERVICES[$x['id']], 'allowed' => !empty($x['allowed']), 'state' => ai_s($x['state'] ?? '', 20, '/[^a-z\-]/')] : null,
                         array_slice($in['services'], 0, 10)))) : null,
+        // ligação deste agente ao MinIO (verificada pelo agente; endereço /minio/health/live)
+        'objstore' => is_array($in['objstore'] ?? null) ? ['ok' => !empty($in['objstore']['ok']), 'error' => ai_str($in['objstore']['error'] ?? '', 200),
+                       'ms' => ai_n($in['objstore']['ms'] ?? null, 0, 600000), 'at' => ai_n($in['objstore']['at'] ?? null, 0),
+                       'cache' => is_array($in['objstore']['cache'] ?? null) ? ['bytes' => ai_n($in['objstore']['cache']['bytes'] ?? null, 0), 'files' => ai_n($in['objstore']['cache']['files'] ?? null, 0),
+                                                                                 'max' => ai_n($in['objstore']['cache']['max'] ?? null, 0)] : null] : null,
         'release' => ['current' => ai_ver($r['current'] ?? null), 'previous' => ai_ver($r['previous'] ?? null), 'pending' => ai_ver($r['pending'] ?? null),
                       'deferred' => ai_ver($r['deferred'] ?? null),
                       'failed' => array_values(array_filter(array_map('ai_ver', array_slice(is_array($r['failed'] ?? null) ? $r['failed'] : [], 0, 20))))],
@@ -2089,6 +2163,29 @@ if (str_starts_with($action, 'agent_')) {
     [$target, $why] = ai_target($pdo, $s);
 
     // agente 1.0: descarrega o script que lhe foi oferecido (a release alvo, com placeholders preenchidos)
+    // armazenamento MinIO: o agente (ou o monitor de uma tarefa) pede URLs pré-assinados e o PK verifica/indexa.
+    // Permissões: as de quem criou a tarefa (run_id activo neste servidor) ou, sem tarefa, as do dono do servidor.
+    if ($action === 'agent_store') {
+        [$scfg, $secret] = ai_st_load($pdo);
+        $runId = (string)($in['run_id'] ?? '');
+        if ($runId !== '') {
+            $st = $pdo->prepare("SELECT r.server_id, r.status, j.created_by, j.creator_admin FROM aiimg_job_runs r JOIN aiimg_jobs j ON j.id=r.job_id WHERE r.run_id=?");
+            $st->execute([$runId]);
+            $run = $st->fetch();
+            if (!$run || (int)$run['server_id'] !== $sid || !in_array($run['status'], ['assigned', 'running'], true)) ai_err(403, 'Execução desconhecida, de outro servidor ou já terminada');
+            [$actUid, $actAdmin] = [(int)$run['created_by'], (bool)(int)$run['creator_admin']];
+        } else {
+            [$actUid, $actAdmin] = [(int)$s['owner_id'], ai_st_is_admin($pdo, (int)$s['owner_id'])];
+        }
+        $rules = ai_st_rules($pdo);
+        $r = ai_st_op(['repo' => new AiStPdoRepo($pdo), 'cfg' => $scfg, 'secret' => $secret,
+                       'level' => fn($b) => ai_st_level($rules, $actUid, $actAdmin, $b),
+                       'actor' => ['user_id' => $actUid, 'server_id' => $sid, 'run_id' => $runId !== '' ? $runId : null]],
+                      (string)($in['op'] ?? ''), $in);
+        if (isset($r['error'])) ai_err($r['code'], $r['error']);
+        ai_json($r);
+    }
+
     if ($action === 'agent_update') {
         if (!$target) ai_err(409, 'Sem actualização disponível');
         $script = ai_fill(ai_release_files($pdo, (int)$target['id']), $s, '');
@@ -2319,6 +2416,12 @@ if (str_starts_with($action, 'agent_')) {
         ai_mon_sweep($pdo, $now);
     }
     if (in_array('log_inc', $feat, true)) $res['log_inc'] = 1;
+    if (in_array('objstore', $feat, true) && empty($in['status_only'])) {   // MinIO: só o endereço de saúde e parâmetros (nunca credenciais)
+        [$scfg] = ai_st_load($pdo);
+        $res['objstore'] = $scfg['enabled'] ? ['enabled' => true, 'health' => ($scfg['agent_endpoint'] ?: $scfg['endpoint']) . '/minio/health/live',
+                                               'part_mb' => $scfg['part_mb'], 'cache_gb' => $scfg['cache_gb'], 'verify_tls' => $scfg['verify_tls']]
+                                            : ['enabled' => false];
+    }
     ai_pk_tick();
     ai_json($res);
 }
@@ -3026,6 +3129,149 @@ switch ($action) {
     // ── servidores ──
     // ── Job Manager distribuído ──
     // ── Supervisão ──
+    // ── Storage (MinIO partilhado). A secret nunca sai do PK: o browser só vê se está definida. ──
+    case 'store_info': {
+        [$scfg] = ai_st_load($pdo);
+        $rules = ai_st_rules($pdo);
+        $agents = [];
+        foreach ($pdo->query("SELECT id, name, runtime_json, UNIX_TIMESTAMP(last_seen) AS seen FROM aiimg_servers WHERE token_hash IS NOT NULL ORDER BY name") as $r) {
+            $rt = $r['runtime_json'] ? (json_decode($r['runtime_json'], true) ?: []) : [];
+            $agents[] = ['id' => (int)$r['id'], 'name' => $r['name'], 'online' => $r['seen'] && time() - (int)$r['seen'] < AI_ONLINE_SECS,
+                         'supported' => in_array('objstore', (array)($rt['features'] ?? []), true), 'objstore' => $rt['objstore'] ?? null];
+        }
+        $cfgOut = $scfg;
+        if (!$isAdmin) $cfgOut = array_intersect_key($scfg, array_flip(['enabled', 'part_mb', 'cache_gb']));   // endpoint/access key só para admins
+        $u = json_decode((string)ai_setting($pdo, 'store_usage', 'null'), true);
+        ai_json(['config' => $cfgOut, 'buckets' => AI_ST_BUCKETS, 'defaults' => AI_ST_DEFAULT_PERMS, 'mine' => ai_st_levels($rules, $uid, $isAdmin),
+                 'rules' => $isAdmin ? $rules : [], 'users' => $isAdmin ? ai_names($pdo) : (object)[], 'agents' => $agents,
+                 'usage' => $u, 'is_admin' => $isAdmin, 'objects' => (int)$pdo->query("SELECT COUNT(*) FROM aiimg_store_objects")->fetchColumn()]);
+    }
+    case 'store_config': {   // admin: ligação. secret vazia = mantém a guardada; clear_secret = remove
+        if ($method !== 'POST') ai_err(405, 'POST');
+        ai_need_admin($isAdmin);
+        $in = ai_body();
+        $c = ai_st_config((array)($in['config'] ?? []));
+        $raw = (array)($in['config'] ?? []);
+        foreach (['endpoint', 'agent_endpoint'] as $k) if (trim((string)($raw[$k] ?? '')) !== '' && $c[$k] === '') ai_err(422, "$k inválido (http(s)://servidor:porta)");
+        if (trim((string)($raw['access_key'] ?? '')) !== '' && $c['access_key'] === '') ai_err(422, 'access key inválida');
+        unset($c['has_secret'], $c['enabled']);
+        ai_set_setting($pdo, 'store_config', json_encode($c, JSON_UNESCAPED_SLASHES));
+        $sec = (string)($in['secret'] ?? '');
+        if ($sec !== '') {
+            if (strlen($sec) > 256 || preg_match('/[\x00-\x1f]/', $sec)) ai_err(422, 'secret key inválida');
+            $enc = bk_encrypt($sec);
+            if ($enc === null) ai_err(500, 'Não foi possível cifrar a secret (extensão openssl em falta)');
+            ai_set_setting($pdo, 'store_secret', $enc);
+        } elseif (!empty($in['clear_secret'])) ai_set_setting($pdo, 'store_secret', null);
+        [$scfg] = ai_st_load($pdo);
+        ai_json(['ok' => true, 'config' => $scfg]);
+    }
+    case 'store_test': {
+        if ($method !== 'POST') ai_err(405, 'POST');
+        ai_need_admin($isAdmin);
+        [$scfg, $secret] = ai_st_load($pdo);
+        if ($scfg['endpoint'] === '' || $scfg['access_key'] === '' || $secret === '') ai_err(409, 'Configura o endpoint, a access key e a secret key primeiro.');
+        $r = ai_st_test($scfg, $secret);
+        if (isset($r['cond_put']) && (bool)$r['cond_put'] !== (bool)$scfg['cond_put']) {   // usa If-None-Match só se o MinIO o respeitar
+            $raw = json_decode((string)ai_setting($pdo, 'store_config', '{}'), true) ?: [];
+            $raw['cond_put'] = $r['cond_put'] ? 1 : 0;
+            ai_set_setting($pdo, 'store_config', json_encode($raw, JSON_UNESCAPED_SLASHES));
+        }
+        ai_json($r);
+    }
+    case 'store_buckets': {   // admin: cria os buckets em falta (nunca apaga nem esvazia)
+        if ($method !== 'POST') ai_err(405, 'POST');
+        ai_need_admin($isAdmin);
+        [$scfg, $secret] = ai_st_load($pdo);
+        if (!$scfg['enabled']) ai_err(409, 'Configura a ligação primeiro.');
+        ai_json(['buckets' => ai_st_create_buckets($scfg, $secret)]);
+    }
+    case 'store_usage': {   // capacidade e uso por bucket (cache 1 h; refresh=1 recalcula — só administradores)
+        [$scfg, $secret] = ai_st_load($pdo);
+        if (!$scfg['enabled']) ai_err(409, 'Armazenamento não configurado.');
+        $u = json_decode((string)ai_setting($pdo, 'store_usage', 'null'), true);
+        if (is_array($u) && empty($_GET['refresh']) && time() - (int)($u['at'] ?? 0) < 3600) ai_json($u);
+        if (!empty($_GET['refresh']) && !$isAdmin) ai_err(403, 'Só administradores recalculam');
+        if (is_array($u) && empty($_GET['refresh']) && !$isAdmin) ai_json($u + ['stale' => true]);
+        $u = ai_st_usage($scfg, $secret, microtime(true) + 8) + ['at' => time()];
+        ai_set_setting($pdo, 'store_usage', json_encode($u, JSON_UNESCAPED_SLASHES));
+        ai_json($u);
+    }
+    case 'store_perms': {   // admin: substitui as regras. [{user_id (0 = todos), bucket (nome ou *), level}]
+        if ($method !== 'POST') ai_err(405, 'POST');
+        ai_need_admin($isAdmin);
+        $rows = (array)(ai_body()['rules'] ?? []);
+        if (count($rows) > 2000) ai_err(422, 'Regras a mais');
+        $names = ai_names($pdo);
+        $ok = [];
+        foreach ($rows as $r) {
+            $u = (int)($r['user_id'] ?? -1);
+            $b = (string)($r['bucket'] ?? '');
+            $l = (string)($r['level'] ?? '');
+            if (($u !== 0 && !isset($names[$u])) || ($b !== '*' && !ai_st_bucket_ok($b)) || !isset(AI_ST_LEVELS[$l])) ai_err(422, 'Regra inválida: ' . json_encode($r));
+            $ok["$u|$b"] = [$u, $b, $l];
+        }
+        $pdo->beginTransaction();
+        $pdo->exec("DELETE FROM aiimg_store_perms");
+        $ins = $pdo->prepare("INSERT INTO aiimg_store_perms (user_id, bucket, level, updated_by, updated_at) VALUES (?,?,?,?,NOW())");
+        foreach ($ok as [$u, $b, $l]) $ins->execute([$u, $b, $l, $uid]);
+        $pdo->commit();
+        ai_json(['ok' => true, 'rules' => ai_st_rules($pdo)]);
+    }
+    case 'store_ls': {   // listagem com pastas (para navegar), com o SHA-256 do índice quando conhecido
+        [$scfg, $secret] = ai_st_load($pdo);
+        if (!$scfg['enabled']) ai_err(409, 'Armazenamento não configurado.');
+        $b = (string)($_GET['bucket'] ?? '');
+        $pre = (string)($_GET['prefix'] ?? '');
+        if (!ai_st_bucket_ok($b) || strlen($pre) > 900 || preg_match('/[\x00-\x1f]/', $pre)) ai_err(400, 'bucket/prefixo inválidos');
+        if (!ai_st_can(ai_st_level(ai_st_rules($pdo), $uid, $isAdmin, $b), 'read')) ai_err(403, "Sem permissão de leitura em $b");
+        $q = ['list-type' => '2', 'delimiter' => '/', 'max-keys' => '500'] + ($pre !== '' ? ['prefix' => $pre] : []) + (!empty($_GET['token']) ? ['continuation-token' => (string)$_GET['token']] : []);
+        $r = s3_request(ai_st_client($scfg, $secret), 'GET', $b, '', $q, ['timeout' => 30]);
+        if ($r['status'] !== 200) ai_err(502, s3_error_msg($r));
+        $l = s3_parse_list($r['body']);
+        $l['files'] = array_values(array_filter($l['files'], fn($f) => !str_starts_with($f['key'], '_pk/')));
+        $l['folders'] = array_values(array_filter($l['folders'], fn($f) => $f !== '_pk/'));
+        if ($l['files']) {
+            $hs = array_map(fn($f) => hash('sha256', $f['key']), $l['files']);
+            $st = $pdo->prepare("SELECT key_hash, sha256, name, created_by, created_at FROM aiimg_store_objects WHERE bucket=? AND key_hash IN (" . implode(',', array_fill(0, count($hs), '?')) . ")");
+            $st->execute(array_merge([$b], $hs));
+            $idx = array_column($st->fetchAll(), null, 'key_hash');
+            $names = ai_names($pdo);
+            foreach ($l['files'] as $i => $f) if ($x = $idx[$hs[$i]] ?? null)
+                $l['files'][$i] += ['sha256' => $x['sha256'], 'name' => $x['name'], 'by' => $x['created_by'] ? ($names[(int)$x['created_by']] ?? null) : null, 'indexed_at' => $x['created_at']];
+        }
+        ai_json($l + ['bucket' => $b, 'prefix' => $pre]);
+    }
+    case 'store_find': {   // pelo SHA-256 (ou parte do nome original) no índice
+        $q = trim((string)($_GET['q'] ?? ''));
+        $levels = ai_st_levels(ai_st_rules($pdo), $uid, $isAdmin);
+        $ok = array_keys(array_filter($levels, fn($l) => $l !== 'none'));
+        if (!$ok || strlen($q) < 3) ai_json(['objects' => []]);
+        $in = implode(',', array_fill(0, count($ok), '?'));
+        if (preg_match('/^[0-9a-f]{6,64}$/', $q)) { $st = $pdo->prepare("SELECT bucket, okey AS `key`, sha256, size, name, created_at FROM aiimg_store_objects WHERE sha256 LIKE ? AND bucket IN ($in) ORDER BY id DESC LIMIT 100"); $st->execute(array_merge([$q . '%'], $ok)); }
+        else { $st = $pdo->prepare("SELECT bucket, okey AS `key`, sha256, size, name, created_at FROM aiimg_store_objects WHERE name LIKE ? AND bucket IN ($in) ORDER BY id DESC LIMIT 100"); $st->execute(array_merge(['%' . addcslashes($q, '%_\\') . '%'], $ok)); }
+        ai_json(['objects' => $st->fetchAll()]);
+    }
+    case 'store_download': {   // ficheiros pequenos pelo PK (os grandes transferem-se pelos agentes: pk_aiimage_worker.py store get)
+        [$scfg, $secret] = ai_st_load($pdo);
+        if (!$scfg['enabled']) ai_err(409, 'Armazenamento não configurado.');
+        $b = (string)($_GET['bucket'] ?? '');
+        $k = (string)($_GET['key'] ?? '');
+        if ($p = ai_st_key_problem($b, $k)) ai_err(400, $p);
+        if (!ai_st_can(ai_st_level(ai_st_rules($pdo), $uid, $isAdmin, $b), 'read')) ai_err(403, "Sem permissão de leitura em $b");
+        $c = ai_st_client($scfg, $secret);
+        $h = ai_st_head($c, $b, $k);
+        if (!$h) ai_err(404, 'Não existe');
+        if (isset($h['error'])) ai_err(502, $h['error']);
+        if ($h['size'] > 256 << 20) ai_err(413, 'Ficheiro grande (> 256 MB): transfere-o num servidor com o agente — pk_aiimage_worker.py store get ' . "$b/$k <destino>");
+        $fname = $h['name'] !== '' ? $h['name'] : basename($k);
+        header('Content-Type: application/octet-stream');
+        header('Content-Length: ' . $h['size']);
+        header("Content-Disposition: attachment; filename*=UTF-8''" . rawurlencode($fname));
+        header("Content-Security-Policy: sandbox");
+        $r = s3_request($c, 'GET', $b, $k, [], ['timeout' => 600, 'sink' => function ($chunk) { echo $chunk; flush(); return true; }]);
+        exit;
+    }
     case 'monitor': {   // alertas (abertos + resolvidos nas últimas 48 h) e configuração
         ai_mon_sweep($pdo, time());
         $names = ai_names($pdo);
@@ -3125,6 +3371,8 @@ switch ($action) {
             $p = $rj ? (array_column((json_decode($rj, true) ?: [])['plugins'] ?? [], null, 'id')[$spec['type']] ?? null) : null;
             if ($p) { $have = true; $pinfo = $pinfo ?? $p; if (isset($p['params']) && !$plugin) $plugin = $p; }
         }
+        $stRules = ai_st_rules($pdo);   // entradas/resultados nos buckets do AI Image: permissões de quem cria
+        if ($e = ai_st_refs_problem($spec['inputs'], $spec['outputs'], fn($b) => ai_st_level($stRules, $uid, $isAdmin, $b))) ai_err(422, $e);
         $cat = ai_sched_category($spec['category'], $pinfo ?? null);   // sem categoria: plugin de treino → training; resto → batch
         if ($plugin) {
             [$clean, $e] = ai_param_check($plugin['params'], json_decode($spec['params'], true) ?: [], !empty($plugin['additional_params']));

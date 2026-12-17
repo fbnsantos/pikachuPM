@@ -10,7 +10,8 @@ workdir, result_path, data_dir, models_dir, uuid, run_id, inputs, outputs, resum
 O plugin é  fn(params, ctx) -> dict. ctx dá: job_id, uuid, run_id, params, inputs, outputs, resume, workdir,
 data_dir, log(msg), progress(pct=None, msg="", step=None, total=None, eta=None, metrics=None), save_state(dict),
 load_state() (checkpoint em workdir/state.json; numa recuperação lê o da execução anterior), model_path(nome, versão),
-stopping (True depois de SIGTERM). O SIGTERM (cancelamento, timeout, limite) levanta SystemExit(143) no plugin: use
+stopping (True depois de SIGTERM). Entradas/resultados no MinIO (kind "s3", buckets ai-*) trazem "path": a pasta
+local onde o agente já pôs as entradas, e onde o plugin escreve os resultados (enviados no fim, se terminar bem). O SIGTERM (cancelamento, timeout, limite) levanta SystemExit(143) no plugin: use
 try/finally para gravar um checkpoint — o SIGKILL chega ao fim do período de graça.
 O progresso vai para o stdout em linhas "##pk-progress {json}" (o monitor do trabalho lê-as); o resultado (dict JSON)
 fica em result_path.
@@ -32,11 +33,13 @@ class Context:
         self.uuid = spec.get("uuid")
         self.run_id = spec.get("run_id")
         self.params = spec.get("params") or {}
-        self.inputs = spec.get("inputs") or []
-        self.outputs = spec.get("outputs") or []
         self.resume = spec.get("resume")
         self.data_dir = spec.get("data_dir")
         self.workdir = spec.get("workdir")
+        # entradas/resultados do MinIO (ai-*): "path" é a pasta local (já preenchida / a preencher pelo plugin)
+        absp = lambda refs: [dict(r, path=os.path.join(self.workdir, r["path"])) if isinstance(r, dict) and r.get("path") else r for r in refs or []]
+        self.inputs = absp(spec.get("inputs"))
+        self.outputs = absp(spec.get("outputs"))
         self.stopping = False
         self._last = 0.0
         os.makedirs(self.workdir, exist_ok=True)

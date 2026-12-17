@@ -29,7 +29,7 @@ $AIIMG_NAV = [
         'servers'       => ['Servers', 'hdd-rack', ['file' => true]],
         'installations' => ['Installations', 'box-seam', ['file' => true]],
         'jobs'          => ['Jobs', 'list-task', ['file' => true]],
-        'storage'       => ['Storage', 'database', ['desc' => 'Armazenamento de datasets e modelos (o Object Storage S3 do PK está em Infraestrutura → Object Storage).']],
+        'storage'       => ['Storage', 'database', ['file' => true]],
         'updates'       => ['Agent Updates', 'cloud-arrow-down', ['file' => true]],
         'settings'      => ['Settings', 'gear', ['desc' => 'Preferências da aplicação AI Image.']],
     ],

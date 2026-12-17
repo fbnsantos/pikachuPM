@@ -641,6 +641,8 @@ def _monitor(job, env, adopt=False):
         e = dict(env or {})
     e["PK_AIIMAGE_JOB_ID"] = jid
     e["PK_AIIMAGE_EXIT_FILE"] = jpath(jid, "exit")
+    if (job.get("stage") or {}).get("in") and not adopt and not _stage(job, "in", note):
+        return
     if rt == "docker":
         name = job["runtime"]["container"]
         if adopt:
@@ -761,7 +763,61 @@ def _monitor(job, env, adopt=False):
         note("o processo foi terminado pelo sinal %d" % -rc)
     else:
         final["status"] = "done" if rc == 0 and not reason else "failed"
+    if final["status"] == "done" and (job.get("stage") or {}).get("out") and not _stage(job, "out", note):
+        final["status"], final["stop_reason"] = "failed", "stage"
     update(jid, **final)
+
+
+def _stage(job, way, note):
+    """Entradas (antes de arrancar) ou resultados (no fim) no MinIO, pelo monitor — fora do plugin e do contentor.
+    Devolve False (e regista a falha) se não correu bem."""
+    import pkagent_objstore
+    jid = job["id"]
+    t0 = [0.0]
+
+    def progress(pct, msg):
+        if time.time() - t0[0] >= 2:
+            t0[0] = time.time()
+            update(jid, progress={"pct": pct, "msg": msg[:200]})
+
+    def cancel():
+        if _SIG["cancel"]:
+            return True
+        try:
+            return bool(load(jid).get("cancel_requested"))
+        except (OSError, ValueError):
+            return False
+    try:
+        if way == "in":
+            update(jid, status="running", staging="in", progress={"pct": None, "msg": "a transferir entradas do MinIO"})
+            pkagent_objstore.stage_in(job, note, progress, cancel)
+            update(jid, staging=None)
+        else:
+            update(jid, staging="out", progress={"pct": None, "msg": "a enviar resultados para o MinIO"})
+            outs = pkagent_objstore.stage_out(job, note, progress, cancel)
+            p = jpath(jid, "result.json")
+            try:
+                with open(p) as f:
+                    res = json.load(f)
+            except (OSError, ValueError):
+                res = {}
+            if not isinstance(res, dict):
+                res = {"value": res}
+            res["outputs"] = (res.get("outputs") if isinstance(res.get("outputs"), list) else []) + outs
+            with open(p + ".tmp", "w") as f:
+                json.dump(res, f)
+            os.replace(p + ".tmp", p)
+            update(jid, staging=None)
+        return True
+    except Exception as ex:   # noqa: BLE001 — qualquer falha de transferência fecha o trabalho com o motivo
+        cancelled = isinstance(ex, pkagent_objstore.Cancelled)
+        msg = ("cancelado durante a transferência" if cancelled else "transferência %s falhou: %s" % ("das entradas" if way == "in" else "dos resultados", ex))[:900]
+        note(msg)
+        update(jid, stage_error=msg[:300], staging=None)
+        if way == "in":
+            update(jid, status="failed", ended=int(time.time()), exit_code=125, staging=None, cancelled=cancelled,
+                   stop_reason="cancelled" if cancelled else "stage")
+        return False
 
 
 def _cancel_req(jid):

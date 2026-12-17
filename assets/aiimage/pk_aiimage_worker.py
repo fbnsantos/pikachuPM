@@ -18,6 +18,9 @@ Uso (caminho estável: ~/.local/share/pk-aiimage/current/pk_aiimage_worker.py):
       os parâmetros são validados pelo esquema do plugin; os recursos declarados pelo plugin são reservados e
       o trabalho só arranca se couberem nos livres
   pk_aiimage_worker.py models [list] | models add NOME VERSÃO FICHEIRO… [--framework X]
+  pk_aiimage_worker.py store ingest PASTA|FICHEIRO… [--dataset NOME --version V]   (originais → ai-raw + manifesto)
+  pk_aiimage_worker.py store put FICHEIRO bucket/chave | get bucket/chave DESTINO | ls bucket/prefixo | cache [--prune]
+      transferências directas com o MinIO (o PK só assina URLs temporários; permissões do dono deste servidor)
   pk_aiimage_worker.py services [--allow docker] [--deny docker]
       serviços que o PK pode pedir para reiniciar (o agente pode sempre; os do sistema só se autorizados AQUI)
 """
@@ -155,6 +158,49 @@ def cmd_plugin(a):
         print(jid)
 
 
+def cmd_store(a):
+    import pkagent_objstore as st
+
+    def bar(done, total, *rest):
+        sys.stderr.write("\r  %5.1f%%  %s" % (100.0 * done / total if total else 100, " ".join(str(x) for x in rest)[:70].ljust(70)))
+        sys.stderr.flush()
+    try:
+        if a.sop == "cache":
+            if a.prune:
+                print(json.dumps(st.cache_prune()))
+            print(json.dumps(dict(st.cache_stats(), root=st.cache_root(), max_gb=st.settings().get("cache_gb"))))
+            return
+        cl = st.Client()
+        if a.sop == "ingest":
+            r = st.ingest(cl, a.paths, a.dataset, a.version, progress=lambda i, n, rel, s: bar(i, n, s, rel))
+            sys.stderr.write("\n")
+            print(json.dumps(r, indent=1))
+        elif a.sop == "put":
+            b, k = st.split_ref(a.ref)
+            if not b:
+                raise SystemExit("bucket desconhecido (%s)" % ", ".join(st.BUCKETS))
+            r = st.upload(cl, a.file, b, None if b == "ai-raw" else (k or os.path.basename(a.file)), progress=bar, cache=False)
+            sys.stderr.write("\n")
+            print(json.dumps(r))
+        elif a.sop == "get":
+            b, k = st.split_ref(a.ref)
+            if not b or not k:
+                raise SystemExit("usa bucket/chave")
+            dest = os.path.join(a.dest, os.path.basename(k)) if os.path.isdir(a.dest) else a.dest
+            r = st.download(cl, dest, b, k, progress=bar)
+            sys.stderr.write("\n")
+            print(json.dumps(dict(r, dest=dest)))
+        elif a.sop == "ls":
+            b, k = st.split_ref(a.ref)
+            if not b:
+                raise SystemExit("bucket desconhecido (%s)" % ", ".join(st.BUCKETS))
+            for o in st.list_objects(cl, b, k):
+                print("%12d  %s" % (o["size"], o["key"]))
+    except st.StoreError as e:
+        sys.stderr.write("\n")
+        raise SystemExit("erro: %s" % e)
+
+
 def cmd_services(a):
     import pkagent_services
     cfg = boot.load_config() or {}
@@ -229,11 +275,25 @@ def main():
     ma.add_argument("files", nargs="+")
     ma.add_argument("--framework")
     ma.add_argument("--notes")
+    so = sub.add_parser("store")
+    ss = so.add_subparsers(dest="sop")
+    si = ss.add_parser("ingest")
+    si.add_argument("paths", nargs="+")
+    si.add_argument("--dataset")
+    si.add_argument("--version")
+    sp = ss.add_parser("put")
+    sp.add_argument("file")
+    sp.add_argument("ref")
+    sg = ss.add_parser("get")
+    sg.add_argument("ref")
+    sg.add_argument("dest")
+    ss.add_parser("ls").add_argument("ref")
+    ss.add_parser("cache").add_argument("--prune", action="store_true")
     sv = sub.add_parser("services")
     sv.add_argument("--allow", action="append", default=[])
     sv.add_argument("--deny", action="append", default=[])
     a = ap.parse_args()
-    fn = {"services": cmd_services, "run": cmd_run, "list": cmd_list, "logs": cmd_logs, "stop": cmd_stop, "result": cmd_result, "recover": cmd_recover,
+    fn = {"services": cmd_services, "store": cmd_store, "run": cmd_run, "list": cmd_list, "logs": cmd_logs, "stop": cmd_stop, "result": cmd_result, "recover": cmd_recover,
           "plugins": cmd_plugins, "plugin": cmd_plugin, "models": cmd_models}.get(a.op)
     if not fn:
         return ap.print_help()

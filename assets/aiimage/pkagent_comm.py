@@ -5,7 +5,7 @@ Corre no processo filho do supervisor (--agent). Não executa trabalho pesado: i
 em processos próprios. Uma excepção aqui nunca derruba o agente (contaria como crash → rollback).
 
 Heartbeat pequeno: métricas, ocupação, trabalhos, release e eventos vão sempre; as partes que mudam pouco
-(SLOW: pacotes, plugins, armazenamento, modelos, instalação, inventário, serviços) vão só como digest
+(SLOW: pacotes, plugins, armazenamento, modelos, instalação, inventário, serviços, MinIO) vão só como digest
 ("digests": {parte: sha256}) e completas apenas quando o digest muda ou o PK as pede ("resend"). Um PK
 que não responda "delta" recebe tudo em todos os heartbeats (compatível com PKs antigos).
 """
@@ -21,6 +21,7 @@ import pkagent_install
 import pkagent_inventory
 import pkagent_models
 import pkagent_monitor
+import pkagent_objstore
 import pkagent_packages
 import pkagent_plugins
 import pkagent_recipes
@@ -29,9 +30,9 @@ import pkagent_storage
 import pkagent_tasks
 import pkagent_updates
 
-MODULE_VERSION = "6"
-FEATURES = ["delta", "inventory", "maintenance", "reserve", "recipes", "jobs", "executor", "log_inc", "services"]
-SLOW = ("packages", "plugins", "storage", "models", "install", "inventory", "services")
+MODULE_VERSION = "7"
+FEATURES = ["delta", "inventory", "maintenance", "reserve", "recipes", "jobs", "executor", "log_inc", "services", "objstore"]
+SLOW = ("packages", "plugins", "storage", "models", "install", "inventory", "services", "objstore")
 
 
 class Api:
@@ -46,6 +47,7 @@ class Api:
 class Agent:
     def __init__(self, cfg):
         self.cfg = cfg
+        self.objstore = pkagent_objstore.Health()
         self.api = Api(cfg["api_url"], cfg["token"])
         self.metrics = pkagent_monitor.Metrics()
         self.inventory = pkagent_inventory.Inventory(self.metrics.gpu)
@@ -59,7 +61,7 @@ class Agent:
         inv, isha = self.inventory.get()
         parts = {"packages": pkagent_packages.report(), "plugins": pkagent_plugins.report(), "storage": pkagent_storage.report(),
                  "models": pkagent_models.report(), "install": pkagent_install.report(), "inventory": inv,
-                 "services": pkagent_services.report(self.cfg)}
+                 "services": pkagent_services.report(self.cfg), "objstore": self.objstore.report()}
         dig = {k: (isha if k == "inventory" else pkagent_inventory.digest(v)) for k, v in parts.items()}
         return parts, dig
 
@@ -116,6 +118,11 @@ class Agent:
             pkagent_tasks.log_ack(r["log_ack"])
         if r.get("service_ack"):
             pkagent_services.ack(r["service_ack"])
+        if isinstance(r.get("objstore"), dict):   # MinIO: endereço de saúde e parâmetros (nunca credenciais)
+            o = r["objstore"]
+            pkagent_objstore.save_settings({"enabled": bool(o.get("enabled")), "health": str(o.get("health") or "")[:300],
+                                            "part_mb": int(o.get("part_mb") or 64), "cache_gb": int(o.get("cache_gb") if o.get("cache_gb") is not None else 50),
+                                            "verify_tls": 1 if o.get("verify_tls", 1) else 0})
         if r.get("service_actions") and pkagent_services.handle(r["service_actions"], self.cfg):
             boot.log("Reinício do agente pedido pelo PK (os trabalhos continuam a correr).")
             raise SystemExit(boot.EXIT_RESTART)   # o supervisor arranca o agente de novo
@@ -211,6 +218,6 @@ def selftest():
     """Chamado por pk_aiimage_agent.py --selftest: cada módulo verifica-se a si próprio."""
     for m in (pkagent_updates, pkagent_monitor, pkagent_tasks, pkagent_storage, pkagent_models,
               pkagent_packages, pkagent_plugins, pkagent_install, pkagent_inventory, pkagent_gpu, pkagent_recipes, pkagent_djobs,
-              pkagent_executor, pkagent_services):
+              pkagent_executor, pkagent_services, pkagent_objstore):
         if hasattr(m, "selftest"):
             m.selftest()

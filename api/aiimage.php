@@ -1493,6 +1493,7 @@ function ai_job_spec(array $in): array {
     if (!preg_match(AI_JOB_TYPE, $type)) return [null, 'Tipo inválido: tem de ser um plugin instalado (pacote.plugin).'];
     if (isset($in['uuid']) && $in['uuid'] !== '' && !preg_match(AI_JOB_UUID, (string)$in['uuid'])) return [null, 'UUID inválido (tem de ser UUID v4 em minúsculas).'];
     $p = $in['params'] ?? [];
+    if (is_object($p)) $p = (array)$p;   // chamadas internas (Explorer, Preparar imagens, embeddings) passam (object)[] para serializar como {}
     if (is_string($p)) { $p = trim($p) === '' ? [] : json_decode($p, true); if (!is_array($p)) return [null, 'Parâmetros: JSON inválido.']; }
     if (!is_array($p) || ($p && array_keys($p) === range(0, count($p) - 1))) return [null, 'Parâmetros: tem de ser um objecto JSON.'];
     $pj = json_encode((object)$p, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES, 16);

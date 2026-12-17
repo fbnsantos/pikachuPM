@@ -23,6 +23,7 @@ const AI_EX_SUBSET_MAX = 200000;
 const AI_EX_COMPARE_ANN_MAX = 5000;   // acima disto a comparação de anotações fica por fazer (só membros e splits)
 const AI_EX_TAG = '/^[\p{L}\p{N}][\p{L}\p{N} _.:\/-]{0,39}$/u';
 const AI_EX_COV = ['unlabeled', 'partial', 'complete', 'empty'];
+const AI_EX_WF_STATES = ['unlabelled', 'in_progress', 'proposed', 'review', 'approved', 'rejected'];   // = AI_WF_STATES (aiimage_workflow.php)
 const AI_EX_REVIEW = ['pending', 'validated', 'rejected'];
 const AI_EX_ORIGINS = ['human', 'model', 'import'];
 const AI_EX_PURPOSES = ['annotate' => 'annotate', 'review' => 'review', 'batch' => 'run'];
@@ -134,6 +135,23 @@ function ai_ex_from(PDO $pdo, array $S, array $f, int $uid, bool $isAdmin): arra
             if (in_array('partial', $cov, true)) { $or[] = "(i.sha256 NOT IN ($rec) AND i.sha256 IN ($live))"; $oa = array_merge($oa, [$did, $did]); }
             $w[] = '(' . implode(' OR ', $or) . ')'; $a = array_merge($a, $oa);
         }
+    }
+    // fluxo de anotação/revisão (aiimage_workflow.php): tarefa, estado e quem tem a imagem — só tarefas abertas do dataset
+    $wfS = ai_ex_list($f['wf_state'] ?? null, AI_EX_WF_STATES);
+    if (isset($f['wf_task']) || $wfS || isset($f['wf_assignee'])) {
+        if ($S['kind'] !== 'version') ai_pj_fail(422, 'As colecções não têm tarefas: os filtros do fluxo são para versões de dataset');
+        $sub = "SELECT w.sha256 FROM aiimg_wf_items w JOIN aiimg_wf_tasks wt ON wt.id=w.task_id WHERE w.dataset_id=? AND wt.status='open'"; $sa = [(int)$S['dataset_id']];
+        if (isset($f['wf_task'])) { $sub .= ' AND w.task_id=?'; $sa[] = (int)$f['wf_task']; }
+        if ($wfS) { $sub .= ' AND w.state IN (' . ai_ex_in($wfS) . ')'; $sa = array_merge($sa, $wfS); }
+        if (isset($f['wf_assignee'])) {
+            if ($f['wf_assignee'] === 'none') $sub .= ' AND w.assignee_id IS NULL';
+            else { $sub .= ' AND w.assignee_id=?'; $sa[] = $f['wf_assignee'] === 'me' ? $uid : (int)$f['wf_assignee']; }
+        }
+        $w[] = "i.sha256 IN ($sub)"; $a = array_merge($a, $sa);
+    }
+    if (isset($f['wf_none'])) {   // imagens que não estão em nenhuma tarefa aberta
+        if ($S['kind'] !== 'version') ai_pj_fail(422, 'As colecções não têm tarefas');
+        $w[] = "i.sha256 NOT IN (SELECT w.sha256 FROM aiimg_wf_items w JOIN aiimg_wf_tasks wt ON wt.id=w.task_id WHERE w.dataset_id=? AND wt.status='open')"; $a[] = (int)$S['dataset_id'];
     }
     // presença noutra versão (comparação): a outra versão também tem de ser visível
     foreach (['in_version' => 'IN', 'not_in_version' => 'NOT IN'] as $k => $op) {
@@ -329,14 +347,16 @@ function ai_ex_api(PDO $pdo, string $action, string $method, int $uid, bool $isA
         $pub = ai_md_items_public($pdo, $S, $items, $deps, ['thumb', 'preview', 'meta']);   // a máscara (ler anotações) só no visualizador
         $tags = ai_ex_tags_of($pdo, $S, $shas);
         $ann = ai_ex_ann_summary($pdo, $S, $shas);
+        $wf = $S['kind'] === 'version' && !ai_ex_is_agg($pdo, $S) && function_exists('ai_wf_item_map') ? ai_wf_item_map($pdo, (int)$S['dataset_id'], $shas, $uname) : [];
         foreach ($pub as $k => $it) {
             $src = $items[$k];
             $pub[$k] += ['collection_id' => (int)$src['collection_id'], 'campaign' => $src['campaign'], 'site' => $src['site'], 'acq_date' => $src['acq_date'],
-                         'tags' => $tags[$it['sha256']] ?? [], 'ann' => $ann[$it['sha256']] ?? ($S['kind'] === 'version' && !ai_ex_is_agg($pdo, $S) ? ['n' => 0, 'classes' => (object)[], 'review' => (object)[], 'types' => [], 'cov' => 'unlabeled', 'cov_explicit' => false] : null)];
+                         'tags' => $tags[$it['sha256']] ?? [], 'wf' => $wf[$it['sha256']] ?? null, 'ann' => $ann[$it['sha256']] ?? ($S['kind'] === 'version' && !ai_ex_is_agg($pdo, $S) ? ['n' => 0, 'classes' => (object)[], 'review' => (object)[], 'types' => [], 'cov' => 'unlabeled', 'cov_explicit' => false] : null)];
         }
         $out = ['items' => $pub, 'next' => $next, 'limit' => $limit];
         if ($after === 0 || !empty($P['facets'])) {
             $out['facets'] = ai_ex_facets($pdo, $S, ai_ex_fw_coll($fw), $a);
+            if ($S['kind'] === 'version' && !ai_ex_is_agg($pdo, $S) && function_exists('ai_wf_facet')) $out['facets']['wf'] = ai_wf_facet($pdo, $fw, $a, (int)$S['dataset_id']);
             $out['total'] = $out['facets']['total'];
             $classes = $S['kind'] === 'version' ? (ai_an_classes($S['c']['d']) ?? []) : [];
             $ont = json_decode((string)($S['kind'] === 'version' ? $S['c']['d']['ontology_json'] : ''), true);

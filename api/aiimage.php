@@ -54,6 +54,7 @@ require_once __DIR__ . '/aiimage_media.php';         // derivados de imagens (pk
 require_once __DIR__ . '/aiimage_context.php';       // contexto de trabalho (projecto, dataset, versão, servidor) por utilizador
 require_once __DIR__ . '/aiimage_explorer.php';      // Data Explorer: pesquisa, facetas, tags, selecções, comparação, subconjuntos, semelhança
 require_once __DIR__ . '/aiimage_studio.php';        // Annotation Studio: edição por imagem, concorrência, histórico
+require_once __DIR__ . '/aiimage_workflow.php';      // Workflow colaborativo: tarefas, estados, revisão, propostas, indicadores, publicação
 
 function ai_err(int $code, string $msg): void {
     http_response_code($code);
@@ -622,7 +623,7 @@ try {
 
 // ── Schema ───────────────────────────────────────────────────────
 // Só corre quando AI_SCHEMA muda (sobe-o ao alterar tabelas/colunas abaixo); o normal é uma consulta por pedido.
-const AI_SCHEMA = '19';
+const AI_SCHEMA = '20';
 $aiSchemaOk = false;
 try { $aiSchemaOk = $pdo->query("SELECT v FROM aiimg_settings WHERE k='schema'")->fetchColumn() === AI_SCHEMA; } catch (PDOException $e) {}
 if (!$aiSchemaOk) {
@@ -935,6 +936,7 @@ ai_md_schema($pdo);   // derivados de imagens (schema 16)
 ai_cx_schema($pdo);   // preferências por utilizador: contexto de trabalho (schema 17)
 ai_ex_schema($pdo);   // Data Explorer: tags, selecções, índices de semelhança (schema 18)
 ai_as_schema($pdo);   // Annotation Studio: quem está a editar, gravações (schema 19)
+ai_wf_schema($pdo);   // Workflow de anotação e revisão: tarefas, itens, eventos, comentários (schema 20)
 $pdo->prepare("REPLACE INTO aiimg_settings (k, v) VALUES ('schema', ?)")->execute([AI_SCHEMA]);
 }
 
@@ -2949,9 +2951,9 @@ if (in_array($action, AI_PJ_ACTIONS, true)) {
 }
 // Dataset Manager (api/aiimage_datasets.php): permissões do projecto verificadas lá. O manifesto publicado é gravado
 // pelo PK (credenciais só no servidor) com If-None-Match e checksum; nunca substitui um objecto existente.
-if (in_array($action, AI_DS_ACTIONS, true) || in_array($action, AI_AN_ACTIONS, true)) {
+if (in_array($action, AI_DS_ACTIONS, true) || in_array($action, AI_AN_ACTIONS, true) || $action === 'wf_publish') {   // wf_publish = ds_publish depois de verificar a revisão (mesmo armazenamento)
     $store = [];
-    if (in_array($action, ['ds_publish', 'ds_verify', 'an_put'], true)) {
+    if (in_array($action, ['ds_publish', 'ds_verify', 'an_put', 'wf_publish'], true)) {
         [$scfg, $secret] = ai_st_load($pdo);
         if ($scfg['enabled']) {
             $cpk = ai_st_client($scfg, $secret);
@@ -2975,9 +2977,11 @@ if (in_array($action, AI_DS_ACTIONS, true) || in_array($action, AI_AN_ACTIONS, t
         }
     }
     try {
-        $r = in_array($action, AI_AN_ACTIONS, true)
+        $r = $action === 'wf_publish'
+            ? ai_wf_api($pdo, $action, $method, $uid, $isAdmin, ai_names($pdo), $method === 'POST' ? ai_body() : [], $_GET, ['store' => $store])
+            : (in_array($action, AI_AN_ACTIONS, true)
             ? ai_an_api($pdo, $action, $method, $uid, $isAdmin, ai_names($pdo), $method === 'POST' ? ai_body() : [], $_GET, $store)
-            : ai_ds_api($pdo, $action, $method, $uid, $isAdmin, ai_names($pdo), $method === 'POST' ? ai_body() : [], $_GET, $store);
+            : ai_ds_api($pdo, $action, $method, $uid, $isAdmin, ai_names($pdo), $method === 'POST' ? ai_body() : [], $_GET, $store));
     }
     catch (AiAnInvalid $e) { http_response_code(422); header('Content-Type: application/json; charset=utf-8'); echo json_encode(['error' => $e->getMessage(), 'errors' => $e->errors], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES); exit; }
     catch (AiPjError $e) { ai_err($e->getCode(), $e->getMessage()); }
@@ -3129,13 +3133,15 @@ if ($action === 'md_get') {   // GET ?s=<sha256>&v=orig|thumb|preview|webp|tiles
     ai_md_deliver($pdo, $plan, $scfg, $secret, $mcfg);
     exit;
 }
-if (in_array($action, AI_MD_ACTIONS, true) || in_array($action, AI_EX_ACTIONS, true) || in_array($action, AI_AS_ACTIONS, true)) {
+if (in_array($action, AI_MD_ACTIONS, true) || in_array($action, AI_EX_ACTIONS, true) || in_array($action, AI_AS_ACTIONS, true) || in_array($action, AI_WF_ACTIONS, true)) {
     try {
-        $res = in_array($action, AI_AS_ACTIONS, true)
+        $res = in_array($action, AI_WF_ACTIONS, true)
+             ? ai_wf_api($pdo, $action, $method, $uid, $isAdmin, ai_names($pdo), $method === 'POST' ? ai_body() : [], $_GET, ai_md_deps($pdo, $uid, $isAdmin))
+             : (in_array($action, AI_AS_ACTIONS, true)
              ? ai_as_api($pdo, $action, $method, $uid, $isAdmin, ai_names($pdo), $method === 'POST' ? ai_body() : [], $_GET, ai_md_deps($pdo, $uid, $isAdmin))
              : (in_array($action, AI_EX_ACTIONS, true)
              ? ai_ex_api($pdo, $action, $method, $uid, $isAdmin, ai_names($pdo), $method === 'POST' ? ai_body() : [], $_GET, ai_md_deps($pdo, $uid, $isAdmin))
-             : ai_md_api($pdo, $action, $method, $uid, $isAdmin, $method === 'POST' ? ai_body() : [], $_GET, ai_md_deps($pdo, $uid, $isAdmin)));
+             : ai_md_api($pdo, $action, $method, $uid, $isAdmin, $method === 'POST' ? ai_body() : [], $_GET, ai_md_deps($pdo, $uid, $isAdmin))));
     } catch (AiPjError $e) { ai_err($e->getCode(), $e->getMessage()); }
     if ($method === 'GET') {   // listagens: ETag do conteúdo; o browser revalida (304 sem corpo)
         $body = json_encode($res, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_INVALID_UTF8_SUBSTITUTE);

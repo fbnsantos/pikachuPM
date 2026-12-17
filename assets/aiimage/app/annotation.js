@@ -10,6 +10,8 @@
 // Desempenho: anotações imutáveis (copy-on-write) → undo/redo e comparação com o servidor por referência; só se recriam os nós que mudaram.
 // Concorrência: cada gravação leva o estado da imagem; se alguém gravou entretanto o servidor devolve o conflito (api/aiimage_studio.php).
 // Rotas: #/annotation · #/annotation?selection=3 · #/annotation?version=7[&f=<filtro>][&sha=<sha256>]
+// Fluxo colaborativo (Tasks & Review): o filtro {wf_task, wf_state[], wf_assignee} abre a fila de uma tarefa; a barra #asWf (tasks_lib.js) mostra o estado
+// da imagem na tarefa e permite submeter, aprovar/devolver, decidir propostas automáticas, comentar e ver quem criou/corrigiu/validou.
 (function () {
   'use strict';
   const A = window.AIIMG, esc = A.esc;
@@ -127,6 +129,7 @@
     el.innerHTML = `<div class="d-flex flex-wrap align-items-center gap-2 mb-1"><a href="#/annotation?list=1" class="small"><i class="bi bi-arrow-left"></i> selecções</a>
         <h5 class="m-0"><i class="bi bi-bounding-box"></i> <span id="asTitle">Annotation Studio</span></h5><span class="ai-meta small" id="asSub"></span>
         <span class="ms-auto ai-as-save" id="asSave"></span></div>
+      <div id="asWf"></div>
       <div class="ai-as"><aside class="ai-as-q" id="asQ"><div class="ai-meta">A carregar…</div></aside>
         <section class="ai-as-c"><div class="ai-as-tb" id="asTb"></div><div class="ai-as-st" id="asSt"><div class="ai-as-msg" id="asMsg"></div><div id="asCv" style="position:absolute;inset:0"></div><div class="ai-as-res" id="asRes"></div></div></section>
         <aside class="ai-as-r" id="asR"></aside></div>`;
@@ -151,7 +154,7 @@
     el.innerHTML = `<h4><i class="bi bi-bounding-box"></i> Annotation Studio</h4>
       <div class="ai-meta mb-3">Anota imagens de uma versão de dataset: caixas (também orientadas), polígonos com buracos, máscaras de instância e segmentação semântica (pincel e borracha),
         pontos-chave, classificação, atributos e imagens sem objectos — sem modelos de IA. As coordenadas ficam em píxeis da imagem original; grava sozinho e guarda uma cópia local até o servidor confirmar.
-        Escolhe uma selecção enviada do <a href="#/explorer">Data Explorer</a> ou a versão do contexto.</div>
+        Escolhe uma selecção enviada do <a href="#/explorer">Data Explorer</a>, a versão do contexto ou uma tarefa em <a href="#/tasks">Tasks &amp; Review</a>.</div>
       ${A.ctxInfo?.version ? `<a class="btn btn-primary btn-sm mb-3" href="#/annotation?version=${A.ctxInfo.version.id}"><i class="bi bi-play"></i> Anotar ${esc(A.ctxInfo.dataset.name)} ${A.ctxInfo.version.number ? 'v' + A.ctxInfo.version.number : '(em trabalho)'}</a>` : '<div class="ai-meta mb-3">Escolhe um dataset e uma versão no topo.</div>'}
       <h6>Selecções enviadas do Data Explorer</h6>
       ${sels.length ? `<div class="list-group small">${sels.map(s => `<a class="list-group-item list-group-item-action${s.id === hl ? ' active' : ''}" href="#/annotation?selection=${s.id}"><b>${esc(s.name)}</b>
@@ -170,6 +173,29 @@
       drawQueue();
     } catch (e) { el.querySelector('#asQ').innerHTML = `<div class="text-danger">${esc(e.message)}</div>`; }
   }
+  // ── fluxo de anotação e revisão (tasks_lib.js): estado da imagem na tarefa, submeter/aprovar/devolver, propostas, comentários, origem ──
+  function wfQueue() {   // o estado na tarefa também aparece na fila
+    const it = Q?.items[cur];
+    if (!it || !img || it.sha256 !== img.image.sha256) return;
+    it.wf = img.workflow?.task ? {state: img.workflow.state, task_id: img.workflow.task.id} : null;
+    drawQueue();
+  }
+  async function wfBar() {
+    const host = el?.querySelector('#asWf'), my = img;
+    if (!host || !my) return;
+    try {
+      const WF = await A.wf();
+      if (img !== my || !el) return;
+      WF.studioBar(host, {version_id: my.dataset.version_id, sha256: my.image.sha256, workflow: my.workflow, classes: Object.fromEntries(classes().map(c => [c.id, c.name])),
+        before: flush, reload: () => go(cur), next: wfNext, changed: w => { my.workflow = w; if (img === my) { wfQueue(); wfBar(); } }});
+    } catch (e) { host.innerHTML = ''; }
+  }
+  async function wfNext() {   // depois de submeter/aprovar/devolver passa à imagem seguinte da fila (se houver)
+    if (cur + 1 < Q.items.length || Q.next !== null) return go(cur + 1);
+    try { img.workflow = (await A.api('wf_image', null, {version_id: img.dataset.version_id, sha256: img.image.sha256})).workflow; } catch (e) {}
+    wfQueue(); wfBar();
+  }
+  const WF_DOT = {unlabelled: '#adb5bd', in_progress: '#0d6efd', proposed: '#ffc107', review: '#0dcaf0', approved: '#198754', rejected: '#dc3545'};
   const covDot = c => ({unlabeled: '#adb5bd', partial: '#fd7e14', complete: '#198754', empty: '#0dcaf0'})[c] || '#adb5bd';
   function drawQueue() {
     const box = el?.querySelector('#asQ');
@@ -177,6 +203,7 @@
     box.innerHTML = Q.items.map((it, i) => `<div class="it${i === cur ? ' on' : ''}" data-qi="${i}" title="${esc(it.name)}">
         ${it.v.thumb?.status === 'ready' ? `<img src="${esc(it.v.thumb.url)}" loading="lazy" alt="">` : '<img alt="">'}
         <span class="text-truncate flex-grow-1">${i + 1}. ${esc((it.name || it.sha256).split('/').pop())}</span>
+        ${it.wf ? `<span class="dot" style="background:${WF_DOT[it.wf.state] || '#adb5bd'};border-radius:2px" title="tarefa: ${esc(it.wf.state)}"></span>` : ''}
         <span class="dot" style="background:${covDot(it.ann?.cov)}" title="${esc(COV[it.ann?.cov] || '')}"></span></div>`).join('')
       + (Q.next !== null ? '<button class="btn btn-sm btn-link" data-more="1">mais…</button>' : '');
     box.querySelector('.on')?.scrollIntoView({block: 'nearest'});
@@ -208,6 +235,7 @@
     if (!(await dims(my))) return;
     if (!can('annotate')) tool = 'pan';
     drawTb(); drawRight(); buildStage(); setSave();
+    wfQueue(); wfBar();
     loadRasters(my, server.anns);
     recover();
     lock();
@@ -854,7 +882,8 @@
         if (mine?._r && (mine.mask?.pending !== undefined || JSON.stringify(mine.mask) === JSON.stringify(s.mask))) { s._r = mine._r; s._r.base = true; }
         else if (old?._r && JSON.stringify(old.mask) === JSON.stringify(s.mask)) s._r = old._r;
       }
-      Object.assign(img, {state: r.state, coverage: r.coverage, editors: r.editors, annotations: r.annotations});
+      Object.assign(img, {state: r.state, coverage: r.coverage, editors: r.editors, annotations: r.annotations, workflow: r.workflow});
+      wfQueue(); wfBar();   // gravar pode mudar o estado na tarefa (começar, reclamar a imagem, reabrir uma devolvida/aprovada)
       const byId = new Map(r.annotations.map(a => [a.id, a])), docIds = new Set(doc.anns.map(a => a.id));
       server = {anns: r.annotations, cov: r.coverage?.status || null};
       // o que não mudou durante a gravação passa a ser o objecto do servidor; o que mudou fica, com a revisão nova

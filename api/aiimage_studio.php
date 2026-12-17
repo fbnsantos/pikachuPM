@@ -89,7 +89,8 @@ function ai_as_view(PDO $pdo, array $S, array $it, int $uid, callable $uname, ar
             'dataset' => ['id' => $did, 'name' => $S['c']['d']['name'], 'version_id' => $S['id'], 'version_status' => $S['c']['v']['status'],
                           'classes' => array_map(fn($c) => ['id' => (int)$c['id'], 'name' => $c['name'], 'color' => $c['color'] ?? null, 'parent' => $c['parent'] ?? null, 'attributes' => $c['attributes'] ?? []],
                                                  is_array($ont['classes'] ?? null) ? $ont['classes'] : [])],
-            'caps' => array_values(array_intersect(['annotate', 'review'], $S['caps'])), 'me' => ['id' => $uid, 'name' => $uname($uid)]];
+            'caps' => array_values(array_intersect(['annotate', 'review'], $S['caps'])), 'me' => ['id' => $uid, 'name' => $uname($uid)],
+            'workflow' => function_exists('ai_wf_image_info') ? ai_wf_image_info($pdo, $S, $sha, $uid, $uname) : null];   // tarefa, estado, quem, comentários (aiimage_workflow.php)
 }
 
 function ai_as_api(PDO $pdo, string $action, string $method, int $uid, bool $isAdmin, array $names, array $in, array $get, array $deps): array {
@@ -231,6 +232,7 @@ function ai_as_api(PDO $pdo, string $action, string $method, int $uid, bool $isA
                 $sum['coverage'] = $cov['status'] ?? null;
             }
         }
+        if (function_exists('ai_wf_touch') && $sum['created'] + $sum['revised'] + $sum['removed'] + (int)($sum['coverage'] !== null) > 0) ai_wf_touch($pdo, $did, $sha, $uid);   // estado da imagem na tarefa
         $view = ai_as_view($pdo, $S, $it, $uid, $uname, $deps);
         if ($sum['created'] + $sum['revised'] + $sum['removed'] === 0 && $sum['coverage'] === null) return ['ok' => true, 'summary' => $sum] + $view;   // nada mudou: não entra no histórico
         $pdo->prepare("INSERT INTO aiimg_as_saves (dataset_id, sha256, user_id, base, state, forced, summary_json, created_at) VALUES (?,?,?,?,?,?,?,?)")

@@ -167,6 +167,18 @@
     },
   };
 
+  // bibliotecas partilhadas entre módulos (ex.: tasks_lib.js = fluxo de anotação/revisão, usado por Datasets, Data Explorer e Annotation Studio);
+  // a versão (?v=) é a do módulo indicado (o PK inclui os ficheiros <módulo>_*.js no v)
+  const libs = {};
+  A.lib = (file, mod) => libs[file] || (libs[file] = new Promise((ok, ko) => {
+    const s = document.createElement('script');
+    s.src = CFG.base + file + '.js?v=' + (MODS[mod]?.v || 1);
+    s.onload = ok;
+    s.onerror = () => { delete libs[file]; ko(new Error('Não foi possível carregar ' + file)); };
+    document.head.appendChild(s);
+  }));
+  A.wf = async () => { await A.lib('tasks_lib', 'tasks'); return window.AIIMG_WF; };
+
   // ── barra lateral ──
   let userCollapsed = localStorage.getItem(LS) === 'collapsed';
   const setCollapsed = c => root.classList.toggle('collapsed', c);

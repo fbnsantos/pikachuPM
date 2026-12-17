@@ -418,16 +418,19 @@
             ${v.leakage?.blocking ? ' · <span class="badge bg-danger">publicada com fugas aceites</span>' : ''}</div></div>`;
     const covBtn = `<button class="btn btn-sm btn-outline-secondary" data-act="covSum" title="Por classe: completa, parcial, verificada ausente, não anotada, em conflito"><i class="bi bi-ui-checks-grid"></i> Cobertura</button>
         ${!ds.dataset.aggregate && dcan('annotate') && !ds.dataset.via && data.total ? `<button class="btn btn-sm btn-outline-secondary" data-act="covSet"><i class="bi bi-check2-square"></i> Marcar cobertura</button>` : ''}`;
+    // fluxo de anotação e revisão (Tasks & Review): progresso e qualidade do dataset; as tarefas criam-se no Data Explorer
+    const wfBtn = ds.dataset.aggregate ? '' : `<button class="btn btn-sm btn-outline-secondary" data-act="wfMetrics" title="Progresso da anotação e da revisão, qualidade, propostas automáticas"><i class="bi bi-speedometer2"></i> Progresso e qualidade</button>
+        <a class="btn btn-sm btn-outline-secondary" href="#/tasks" title="Tarefas de anotação e revisão deste dataset"><i class="bi bi-kanban"></i> Tarefas</a>`;
     const acts = draft ? (ed ? `${ds.dataset.aggregate ? '' : '<button class="btn btn-sm btn-outline-primary" data-act="addFrom"><i class="bi bi-plus"></i> Acrescentar imagens</button>'}
         <button class="btn btn-sm btn-outline-primary" data-act="autoSplit"><i class="bi bi-diagram-3"></i> Divisão automática</button>
         ${data.total ? `<button class="btn btn-sm btn-outline-secondary" data-act="setSplit"><i class="bi bi-arrow-left-right"></i> Mudar split</button>
         <button class="btn btn-sm btn-outline-danger" data-act="rmMembers"><i class="bi bi-x-lg"></i> Retirar</button>` : ''}
         ${dcan('publish') ? `<button class="btn btn-sm btn-success" data-act="publish"${data.counts.total ? '' : ' disabled'}><i class="bi bi-lock"></i> Publicar</button>` : '<span class="ai-meta">publicar: pede a um gestor do projecto</span>'}
-        <button class="btn btn-sm btn-outline-secondary" data-act="discard" title="Descartar a versão de trabalho"><i class="bi bi-trash"></i></button>` : '') + covBtn
+        <button class="btn btn-sm btn-outline-secondary" data-act="discard" title="Descartar a versão de trabalho"><i class="bi bi-trash"></i></button>` : '') + covBtn + wfBtn
       : `<button class="btn btn-sm btn-outline-primary" data-act="ioExport"><i class="bi bi-box-arrow-up"></i> Exportar</button>
         <a class="btn btn-sm btn-outline-secondary" href="api/aiimage.php?action=ds_manifest&version_id=${v.id}"><i class="bi bi-download"></i> Manifesto</a>
         <button class="btn btn-sm btn-outline-secondary" data-act="verify"><i class="bi bi-patch-check"></i> Verificar</button>
-        ${!ds.versions.some(x => x.status === 'draft') && dcan('edit_refs') ? `<button class="btn btn-sm btn-outline-primary" data-act="draftFrom"><i class="bi bi-pencil-square"></i> Nova versão de trabalho a partir desta</button>` : ''}${covBtn}`;
+        ${!ds.versions.some(x => x.status === 'draft') && dcan('edit_refs') ? `<button class="btn btn-sm btn-outline-primary" data-act="draftFrom"><i class="bi bi-pencil-square"></i> Nova versão de trabalho a partir desta</button>` : ''}${covBtn}${wfBtn}`;
     return `${head}${countsBar(data.counts)}<div class="mt-2">${leakBox(data.leakage, v)}</div>
       <div class="d-flex flex-wrap gap-2 align-items-center mb-2">${acts}<span id="dsMsg" class="small"></span></div>
       ${filterBar(data.facets, true, data.collections)}
@@ -547,13 +550,28 @@
       ${ds.dataset.aggregate ? `<div class="alert alert-info small py-2">Agregado: o manifesto regista as origens, as versões e as correspondências usadas; a versão publicada lê as anotações como estão agora.
         Se houver conflitos de correspondência por resolver a publicação é recusada.
         <div class="form-check mt-1"><input class="form-check-input" type="checkbox" id="dsAcceptC"><label class="form-check-label" for="dsAcceptC">publicar mesmo com conflitos (as classes em conflito ficam como desconhecidas; fica registado)</label></div></div>` : ''}
+      ${ds.dataset.aggregate ? '' : '<div class="border rounded p-2 mb-2" id="dsWfR"><span class="ai-meta">A verificar a revisão…</span></div>'}
       <label class="form-label small mb-0">Notas da versão</label><textarea class="form-control form-control-sm mb-2" id="dsNotes" rows="3" maxlength="2000"></textarea>
       <button class="btn btn-success btn-sm" data-a="go"${c.none ? ' disabled' : ''}><i class="bi bi-lock"></i> Publicar</button> <span class="small text-danger" id="dsPMsg"></span>`, 'sm');
+    // revisão antes de publicar (Tasks & Review): tarefas abertas aprovadas e nenhuma proposta automática por decidir; sem isso só com confirmação explícita
+    let wfOn = false;
+    if (!ds.dataset.aggregate) A.wf().then(WF => WF.readiness(body.querySelector('#dsWfR'), v.id)).then(r => {
+      const box = body.querySelector('#dsWfR');
+      if (!box || !r) return;
+      wfOn = true;
+      if (!r.ready) {
+        box.insertAdjacentHTML('beforeend', `<div class="form-check mt-1"><input class="form-check-input" type="checkbox" id="dsOverride"><label class="form-check-label small" for="dsOverride">publicar mesmo sem a revisão completa (fica registado no manifesto e na auditoria)</label></div>`);
+        const go = body.querySelector('[data-a="go"]');
+        if (go) go.disabled = true;
+        body.querySelector('#dsOverride').onchange = e => { go.disabled = !e.target.checked || !!c.none; };
+      }
+    }).catch(() => { const box = body.querySelector('#dsWfR'); if (box) box.innerHTML = '<span class="ai-meta">Revisão indisponível.</span>'; });
     body.onclick = async ev => {
       if (!ev.target.closest('[data-a="go"]')) return;
       const b = ev.target.closest('button'); b.disabled = true;
       try {
-        const r = await A.api('ds_publish', {version_id: v.id, notes: body.querySelector('#dsNotes').value, accept_leakage: !!body.querySelector('#dsAccept')?.checked, accept_conflicts: !!body.querySelector('#dsAcceptC')?.checked});
+        const r = await A.api(wfOn ? 'wf_publish' : 'ds_publish', {version_id: v.id, notes: body.querySelector('#dsNotes').value, accept_leakage: !!body.querySelector('#dsAccept')?.checked, accept_conflicts: !!body.querySelector('#dsAcceptC')?.checked,
+                                                                    override: !!body.querySelector('#dsOverride')?.checked});
         A.closeModal(); ov = await A.api('ds_overview'); filt = {}; page = 0;
         view.v = v.id;   // a versão de trabalho passa a ser a publicada (mesmo id: o endereço não muda)
         await loadDs(); msg(`v${r.number} publicada · ${r.ref}`, 'ok');
@@ -976,6 +994,7 @@
       case 'autoSplit': return autoSplitForm();
       case 'setSplit': return setSplitForm();
       case 'publish': return publishForm();
+      case 'wfMetrics': { const WF = await A.wf(); const mb = A.modal('Progresso e qualidade — ' + ds.dataset.name, '<div id="dsWfM"></div>', 'xl'); return WF.metrics(mb.querySelector('#dsWfM'), {version_id: data.version.id}); }
       case 'rmMembers':
         if (!confirm(`Retirar ${filterDesc()} (${data.total}) desta versão de trabalho? As imagens continuam nas colecções.`)) return;
         try { await post('ds_members_remove', {version_id: v.id, filter: filt}); filt = {}; page = 0; await loadDs(); } catch (e) {}

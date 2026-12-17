@@ -15,6 +15,7 @@
   const ST = {ready: ['success', 'pronto'], queued: ['info text-dark', 'em preparação'], failed: ['danger', 'falhou'], skipped: ['secondary', 'não aplicável'], missing: ['light text-dark border', 'por preparar']};
   const COV = {unlabeled: ['não anotada', '#adb5bd'], partial: ['parcial', '#fd7e14'], complete: ['completa', '#198754'], empty: ['verificada sem objectos', '#0dcaf0']};
   const REV = {pending: 'por rever', validated: 'validada', rejected: 'rejeitada'};
+  const WFS = {unlabelled: ['por anotar', '#adb5bd'], in_progress: ['em curso', '#0d6efd'], proposed: ['propostas por decidir', '#ffc107'], review: ['em revisão', '#0dcaf0'], approved: ['aprovada', '#198754'], rejected: ['devolvida', '#dc3545']};   // fluxo de tarefas (tasks_lib.js)
   const ORIG = {human: 'humana', model: 'modelo', import: 'importada'};
   const SPL = {train: 'treino', val: 'validação', test: 'teste', none: 'sem split'};
   const TYPES = {classification: 'classificação', bbox: 'caixa', obbox: 'caixa orientada', polygon: 'polígono', mask: 'máscara', semantic: 'semântica', keypoints: 'pontos-chave', attributes: 'atributos', relation: 'relação', count: 'contagem'};
@@ -154,6 +155,9 @@
       ${annOk ? grp('Estado da anotação', Object.keys(COV).map(k => fv('cov', k, COV[k][0], f.cov?.[k] || 0, `<span class="dot" style="background:${COV[k][1]}"></span>`)).join('')
                 + `<label class="ai-ex-fv"><input type="checkbox" data-fb="annotated" data-val="0" ${F.annotated === false ? 'checked' : ''}><span>sem anotações</span></label>`) : ''}
       ${annOk ? grp('Revisão', Object.keys(REV).map(k => fv('review', k, REV[k], f.review?.[k] || 0)).join('')) : ''}
+      ${annOk ? grp('Fluxo de revisão (tarefas abertas)', Object.keys(WFS).map(k => fv('wf_state', k, WFS[k][0], f.wf?.[k] || 0, `<span class="dot" style="background:${WFS[k][1]}"></span>`)).join('')
+                + `<label class="ai-ex-fv"><input type="checkbox" data-fb="wf_none" ${F.wf_none ? 'checked' : ''}><span class="ai-meta">fora de tarefas</span></label>`
+                + `<label class="ai-ex-fv"><input type="checkbox" data-fb="wf_me" ${F.wf_assignee === 'me' ? 'checked' : ''}><span class="ai-meta">atribuídas a mim</span></label>`) : ''}
       ${annOk ? grp('Origem das anotações', Object.keys(ORIG).map(k => fv('origin', k, ORIG[k], f.origin?.[k] || 0)).join('')) : ''}
       ${annOk && f.types && Object.keys(f.types).length ? grp('Tipos', sortN(f.types).map(([k, n]) => fv('types', k, TYPES[k] || k, n)).join('')) : ''}
       ${S.aggregate ? '<div class="ai-meta mt-2">Agregado: as anotações estão nas versões de origem (filtros por anotação: abre a origem).</div>' : ''}
@@ -177,6 +181,8 @@
     if (F.in_version) c.push(['in_version', 'também noutra versão']);
     if (F.not_in_version) c.push(['not_in_version', 'ausentes noutra versão']);
     if (F.similar) c.push(['similar', 'semelhantes a ' + (F.similar.name || F.similar.sha256.slice(0, 10))]);
+    if (F.wf_task) c.push(['wf_task', 'tarefa #' + F.wf_task]);
+    if (F.wf_assignee && F.wf_assignee !== 'me') c.push(['wf_assignee', 'atribuídas a #' + F.wf_assignee]);
     if (F.q) c.push(['q', '«' + F.q + '»']);
     return c.map(([k, t]) => `<span class="ai-ex-chip">${esc(t)} <button data-unf="${k}" title="retirar"><i class="bi bi-x"></i></button></span>`).join(' ');
   }
@@ -195,6 +201,7 @@
       ${can('annotate') ? '<button class="btn btn-sm btn-light border" data-act="tags"><i class="bi bi-tags"></i> Tags</button>' : ''}
       ${v && can('annotate') && !S.aggregate ? '<button class="btn btn-sm btn-light border" data-act="send" data-p="annotate"><i class="bi bi-bounding-box"></i> Annotation Studio</button>' : ''}
       ${v && can('review') && !S.aggregate ? '<button class="btn btn-sm btn-light border" data-act="send" data-p="review"><i class="bi bi-check2-square"></i> Revisão</button>' : ''}
+      ${v && can('review') && !S.aggregate ? '<button class="btn btn-sm btn-primary" data-act="mktask" title="Cria uma tarefa de anotação/revisão: distribui as imagens por anotadores, com prioridade, prazo e revisor"><i class="bi bi-kanban"></i> Criar tarefa</button>' : ''}
       ${can('run') ? '<button class="btn btn-sm btn-light border" data-act="batch"><i class="bi bi-cpu"></i> Processamento em lote</button>' : ''}
       ${can('edit_refs') ? '<button class="btn btn-sm btn-light border" data-act="subset"><i class="bi bi-diagram-2"></i> Criar subconjunto</button>' : ''}
       <button class="btn btn-sm btn-light border" data-act="onlysel" title="mostrar só as seleccionadas"><i class="bi bi-funnel"></i> só estas</button>
@@ -211,7 +218,7 @@
     const img = t?.status === 'ready' ? `<img src="${esc(t.url)}" loading="lazy" decoding="async" alt="">`
       : `<div class="ph">${t?.status === 'queued' ? '<i class="bi bi-hourglass-split"></i><br>em preparação' : t?.status === 'failed' ? '<i class="bi bi-exclamation-triangle text-danger"></i><br>falhou' : '<i class="bi bi-image"></i><br>miniatura por preparar'}</div>`;
     const cls = a ? Object.keys(a.classes || {}).slice(0, 6).map(c => `<i style="background:${esc(clsColor(+c))}" title="${esc(clsName(+c))}: ${a.classes[c]}"></i>`).join('') : '';
-    const tl = [it.split && it.split !== 'none' ? SPL[it.split] : '', a ? (a.n ? a.n + ' anot.' : '') : '', a && (a.review?.pending) ? 'por rever' : ''].filter(Boolean).map(x => `<span>${esc(x)}</span>`).join('')
+    const tl = [it.split && it.split !== 'none' ? SPL[it.split] : '', a ? (a.n ? a.n + ' anot.' : '') : '', a && (a.review?.pending) ? 'por rever' : '', it.wf ? (WFS[it.wf.state]?.[0] || it.wf.state) : ''].filter(Boolean).map(x => `<span>${esc(x)}</span>`).join('')
       + (it.tags || []).slice(0, 3).map(x => `<span style="background:#0d6efdcc">${esc(x)}</span>`).join('');
     const cov = a ? `<i style="background:${COV[a.cov]?.[1] || '#adb5bd'};border-radius:2px" title="${esc(COV[a.cov]?.[0] || a.cov)}${a.cov_explicit ? '' : ' (implícita)'}"></i>` : '';
     return `<div class="ai-ex-card${sel.has(it.sha256) ? ' sel' : ''}" data-i="${i}" title="${esc(it.name || it.sha256)}" style="left:${(i % g.cols) * (g.cw + g.gap) + 4}px;top:${Math.floor(i / g.cols) * g.rh + 4}px;width:${g.cw}px;height:${g.cw + 20}px">
@@ -615,6 +622,7 @@
             : S.kind === 'version' && !S.aggregate ? '<div class="ai-meta">Sem anotações nesta imagem (o que <b>não</b> quer dizer que não tenha objectos, salvo cobertura «verificada sem objectos»).</div>' : S.aggregate ? '<div class="ai-meta">Agregado: as anotações vêem-se na versão de origem.</div>' : '<div class="ai-meta">Colecção: as anotações pertencem aos datasets.</div>'}
           <h6 class="mt-3 mb-1 small text-uppercase ai-meta">Tags</h6><div id="exVT">${(it.tags || []).map(t => `<span class="ai-ex-chip me-1">${esc(t)}${can('annotate') ? ` <button data-vtrm="${esc(t)}"><i class="bi bi-x"></i></button>` : ''}</span>`).join('') || '<span class="ai-meta">—</span>'}</div>
           ${can('annotate') ? '<div class="input-group input-group-sm mt-1"><input class="form-control" id="exVTA" placeholder="nova tag"><button class="btn btn-outline-secondary" data-act="vtadd">+</button></div>' : ''}
+          ${S.kind === 'version' && !S.aggregate ? '<h6 class="mt-3 mb-1 small text-uppercase ai-meta">Fluxo de revisão</h6><div id="exWf"><span class="ai-meta">…</span></div>' : ''}
           <h6 class="mt-3 mb-1 small text-uppercase ai-meta">Imagem</h6>
           <div><span class="ai-meta">sha256</span> <code style="word-break:break-all">${esc(it.sha256)}</code></div>
           <div><span class="ai-meta">dimensões</span> ${W ? `${W} × ${H}` : '?'} · ${kb(it.size)} · ${esc(it.ctype)}</div>
@@ -641,6 +649,12 @@
       hi.src = pv.url;
     }
     overlays();
+    if (S.kind === 'version' && !S.aggregate) {   // estado na tarefa, propostas, comentários e origem das anotações (tasks_lib.js)
+      const wfBox = mb.querySelector('#exWf'), cm = Object.fromEntries((S.classes || []).map(c => [c.id, c.name]));
+      Promise.all([A.wf(), A.api('wf_image', null, {version_id: S.id, sha256: it.sha256})]).then(([WF, r]) => {
+        if (wfBox?.isConnected) WF.studioBar(wfBox, {version_id: S.id, sha256: it.sha256, workflow: r.workflow, classes: cm, reload: () => { viewer(i); reload(true); }});
+      }).catch(() => { if (wfBox) wfBox.textContent = '—'; });
+    }
     const tagReq = async (add, remove) => {
       try { await A.api('ex_tag', Object.assign(qs(), {shas: [it.sha256], add, remove})); viewer(i); reload(true); }
       catch (e) { A.toast ? A.toast(e.message) : alert(e.message); }
@@ -775,6 +789,11 @@
     if (a === 'onlysel') { if (sel.size > 300) { msgErr(el.querySelector('#mdMsg'), 'Mais de 300 seleccionadas: usa tags («Tags») e filtra por elas.'); return; } return setF('shas', [...sel]); }
     if (a === 'tags') return tagsForm();
     if (a === 'send') return sendForm(b.dataset.p);
+    if (a === 'mktask') {   // tarefa de anotação e revisão (Tasks & Review): distribui as imagens e acompanha o estado de cada uma
+      const WF = await A.wf();
+      return WF.createTask({version_id: S.id, body: pickBody(), count: selAll ? total : sel.size, done: r => msgOk(el.querySelector('#mdMsg'),
+        `Tarefa «${esc(r.task.name)}» criada com ${r.task.total} imagens${r.skipped ? ` (${r.skipped} já estavam noutra tarefa aberta)` : ''}: <a href="#/tasks?task=${r.task.id}">abrir em Tasks &amp; Review</a>.`)});
+    }
     if (a === 'batch') return batchForm();
     if (a === 'subset') return subsetForm();
     if (a === 'compare') return compareForm();
@@ -796,6 +815,8 @@
     if (d.fk) { const cur = new Set((F[d.fk] || []).map(String)); if (t.checked) cur.add(d.fv); else cur.delete(d.fv); return setF(d.fk, [...cur].map(x => d.fk === 'classes' || d.fk === 'collections' ? +x : x)); }
     if (d.fb === 'untagged') return setF('untagged', t.checked || null);
     if (d.fb === 'annotated') return setF('annotated', t.checked ? false : null);
+    if (d.fb === 'wf_none') return setF('wf_none', t.checked || null);
+    if (d.fb === 'wf_me') return setF('wf_assignee', t.checked ? 'me' : null);
     if (d.fs) return setF(d.fs, F[d.fs] === t.value ? null : t.value);
     if (d.fn) return setF(d.fn, t.value === '' ? null : +t.value);
     if (d.fd) return setF(d.fd, t.value || null);

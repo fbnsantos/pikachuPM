@@ -896,6 +896,7 @@ function ai_ds_api(PDO $pdo, string $action, string $method, int $uid, bool $isA
                            . (($leak['combo']['groups'] ?? 0) ? "{$leak['combo']['groups']} grupo(s) de " . implode('+', array_map(fn($k) => AI_DS_GROUPS[$k], $gb)) . ' em mais de um split' : '')
                            . '. Corrige (divisão automática) ou publica aceitando explicitamente.');
         $aggHdr = function_exists('ai_agg_publish_header') ? ai_agg_publish_header($pdo, $c, $in, $now) : null;
+        $wfHdr = function_exists('ai_wf_publish_header') ? ai_wf_publish_header($pdo, $c, $in, $uname) : null;   // resumo da revisão (só datasets com tarefas)
         if (empty($store['put'])) ai_pj_fail(409, 'O armazenamento MinIO não está configurado (página Storage): o manifesto tem de ficar no MinIO');
         $n0 = 1 + (int)(ai_pj_row($pdo, "SELECT MAX(number) AS n FROM aiimg_ds_versions WHERE dataset_id=?", [$c['id']])['n'] ?? 0);
         $proj = ai_pj_row($pdo, "SELECT id, name FROM aiimg_projects WHERE id=?", [(int)$d['project_id']]);
@@ -916,6 +917,7 @@ function ai_ds_api(PDO $pdo, string $action, string $method, int $uid, bool $isA
                        'group_by' => $gb, 'split' => json_decode((string)$v['split_json'], true), 'leakage_accepted' => $leak['blocking'] && $accept,
                        'raw_bucket' => 'ai-raw', 'raw_key' => 'sha256/<aa>/<bb>/<sha256>', 'published_by' => $uname($uid), 'published_at' => $now];
             if ($aggHdr) $header['aggregate'] = $aggHdr;
+            if ($wfHdr) $header['review'] = $wfHdr;
             $hj = ai_ds_json($header);
             $body = $hj . "\n" . $lines;
             $sha = hash('sha256', $body);

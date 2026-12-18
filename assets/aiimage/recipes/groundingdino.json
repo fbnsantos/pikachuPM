@@ -1,0 +1,84 @@
+{
+  "id": "groundingdino",
+  "version": "1.0.0",
+  "title": "Grounding DINO (detecção open-vocabulary)",
+  "description": "Ambiente do pacote pkgrounding (backend transformers): Pillow, transformers (AutoModelForZeroShotObjectDetection) e numpy. Para a GPU instala antes a receita PyTorch com CUDA no mesmo ambiente. O backend «official» (repositório IDEA-Research/GroundingDINO, compilação com CUDA_HOME) instala-se à parte: o PK não executa comandos livres.",
+  "requires": {
+    "python": "3.9",
+    "min_free_mb": 2500
+  },
+  "depends": [
+    {
+      "recipe": "python-venv",
+      "params": {
+        "venv": "{venv}"
+      }
+    },
+    {
+      "recipe": "pillow",
+      "params": {
+        "venv": "{venv}"
+      }
+    },
+    {
+      "recipe": "hf-transformers",
+      "params": {
+        "venv": "{venv}"
+      }
+    }
+  ],
+  "params": {
+    "venv": {
+      "type": "name",
+      "default": "pk-ai"
+    }
+  },
+  "privileged": false,
+  "operations": [
+    "pip_install"
+  ],
+  "steps": [
+    {
+      "id": "tf",
+      "title": "transformers (Grounding DINO)",
+      "op": "pip_install",
+      "args": {
+        "venv": "{venv}",
+        "packages": [
+          "transformers>=4.40,<6"
+        ]
+      }
+    },
+    {
+      "id": "np",
+      "title": "numpy",
+      "op": "pip_install",
+      "args": {
+        "venv": "{venv}",
+        "packages": [
+          "numpy>=1.22"
+        ]
+      }
+    }
+  ],
+  "verify": [
+    {
+      "title": "pacotes",
+      "check": "pip_installed",
+      "args": {
+        "venv": "{venv}",
+        "packages": [
+          "transformers>=4.40",
+          "numpy>=1.22",
+          "Pillow>=9.1"
+        ]
+      }
+    }
+  ],
+  "recover": {
+    "undo": [
+      "pip_install"
+    ],
+    "auto": false
+  }
+}

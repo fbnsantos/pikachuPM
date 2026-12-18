@@ -122,6 +122,9 @@
         <div class="btn-group btn-group-sm ms-1"><button class="btn btn-outline-primary dropdown-toggle" data-bs-toggle="dropdown"><i class="bi bi-scissors"></i> SAM 3</button>
           <ul class="dropdown-menu"><li><a class="dropdown-item" href="#" data-sam="new">Novo modelo SAM 3</a></li><li><a class="dropdown-item" href="#" data-sam="up">Enviar pesos do computador</a></li><li><a class="dropdown-item" href="#" data-sam="lic">Licença e requisitos</a></li></ul></div>
         <button class="btn btn-sm btn-outline-secondary ms-1" data-sam="perf"><i class="bi bi-speedometer2"></i> Desempenho SAM 3</button>
+        <div class="btn-group btn-group-sm ms-1"><button class="btn btn-outline-primary dropdown-toggle" data-bs-toggle="dropdown"><i class="bi bi-binoculars"></i> Grounding DINO</button>
+          <ul class="dropdown-menu"><li><a class="dropdown-item" href="#" data-gd="new">Novo modelo Grounding DINO</a></li><li><a class="dropdown-item" href="#" data-gd="up">Enviar pesos do computador</a></li><li><a class="dropdown-item" href="#" data-gd="lic">Licença e requisitos</a></li></ul></div>
+        <button class="btn btn-sm btn-outline-secondary ms-1" data-gd="perf"><i class="bi bi-speedometer2"></i> Desempenho Grounding DINO</button>
         <button class="btn btn-sm btn-outline-secondary ms-1" id="mrGuide"><i class="bi bi-signpost-split"></i> Guia passo a passo DINOv3</button>
         <span class="ai-meta ms-2">Aprovar assina o manifesto (imutável); mudanças = versão nova.</span></div>` : '<div class="ai-meta mb-3">Só os administradores definem e aprovam modelos.</div>'}
       ${rows || '<div class="ai-stat ai-meta">Ainda não há modelos registados.</div>'}`;
@@ -366,8 +369,30 @@
     } catch (e) { msg = {ok: false, t: e.message}; draw(); }
   }
 
+  // Grounding DINO (pacote pkgrounding): manifesto de exemplo, envio de pesos, licença e desempenho (models_grounding.js)
+  const GD_HINT = 'Pesos do Grounding DINO (<code>IDEA-Research/grounding-dino-tiny</code>, Apache-2.0 no cartão do modelo; o README do GitHub não indica licença separada para os checkpoints: <code>commercial: null</code>). A lista de <code>weights</code> tem de reflectir a pasta descarregada (modelo, config, tokenizer); os <code>sha256</code> são marcadores: usa «Enviar pesos do computador» para os preencher. <b>Aprovar o manifesto = aceitar a licença.</b>';
+  async function gdAction(k) {
+    try { await A.lib('models_grounding', 'models'); } catch (e) { msg = {ok: false, t: e.message}; return draw(); }
+    const S = window.AIIMG_GD;
+    try {
+      if (k === 'perf') return S.metrics();
+      const m = await S.manifest();
+      if (k === 'new') return editor(m, 'Novo modelo Grounding DINO', GD_HINT);
+      if (k === 'lic') return A.modal('Grounding DINO — licença e requisitos', `<div class="small">${GD_HINT}<ul class="mt-2"><li>Código: Apache-2.0 (© IDEA Research). Pesos: <code>grounding-dino-tiny</code> declara apache-2.0; <code>groundingdino_swint_ogc.pth</code> / <code>groundingdino_swinb_cogcoor.pth</code> (repositório oficial) sem licença separada indicada.</li>
+        <li>Backend «transformers» (por omissão): <code>AutoModelForZeroShotObjectDetection</code>; backend «official»: repositório <code>IDEA-Research/GroundingDINO</code> (compilação com CUDA_HOME; <code>params.config</code> e <code>params.checkpoint</code> dentro da pasta do modelo).</li>
+        <li>O prompt tem no máximo 256 tokens (o PK limita a 32 frases / 800 caracteres). VRAM e versões mínimas não vêm indicadas: mede-se em Desempenho (~0,2 B de parâmetros no tiny).</li>
+        <li>Instala a receita <b>groundingdino</b> (Installations) e o pacote <b>pkgrounding</b> (Agent Updates → Criar pacote → Aprovar). As detecções são sempre propostas por validar.</li></ul></div>`);
+      if (k === 'up') {
+        await A.lib('models_upload', 'models');
+        window.AIIMG_MU.dialog({model_id: m.id, version: m.version, onDone: (weights, mid, ver) => { const x = JSON.parse(JSON.stringify(m)); x.id = mid; x.version = ver; x.weights = weights; editor(x, 'Novo modelo Grounding DINO', 'Pesos enviados para o MinIO. Confirma o manifesto, valida e guarda o rascunho; depois aprova (= aceitar a licença) e instala no servidor GPU.'); }});
+      }
+    } catch (e) { msg = {ok: false, t: e.message}; draw(); }
+  }
+
   // ── eventos ──
   async function onClick(ev) {
+    const gm = ev.target.closest('[data-gd]');
+    if (gm) { ev.preventDefault(); return gdAction(gm.dataset.gd); }
     const uw = ev.target.closest('[data-upw]');
     if (uw) { ev.preventDefault(); return uploadWeights(uw.dataset.upw === 'x' ? null : +uw.dataset.upw); }
     const sm = ev.target.closest('[data-sam]');

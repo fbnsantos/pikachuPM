@@ -126,12 +126,15 @@
     try {
       r = await A.api('sam_segment', {version_id: img.dataset.version_id, sha256: img.image.sha256, server_id: S.server, prompts: [p], session: S.sess, threshold: S.thr, mask_threshold: 0.5, multimask: false});
     } catch (e) { if (my === S.seq) { S.busy = false; S.info = `<span class="text-danger">${esc(e.message)}</span>`; draw(); } return; }
-    S.run = r.run_id; S.last = r.run_id;
+    return poll(my, r.run_id);
+  }
+  async function poll(my, rid) {
+    S.run = rid; S.last = rid;
     const t0 = Date.now();
     for (let i = 0; i < 600 && my === S.seq; i++) {
       await sleep(i < 4 ? 500 : 900);
       let q;
-      try { q = await A.api('sam_poll', null, {run_id: r.run_id}); } catch (e) { if (my === S.seq) { S.busy = false; S.info = `<span class="text-danger">${esc(e.message)}</span>`; draw(); } return; }
+      try { q = await A.api('sam_poll', null, {run_id: rid}); } catch (e) { if (my === S.seq) { S.busy = false; S.info = `<span class="text-danger">${esc(e.message)}</span>`; draw(); } return; }
       if (my !== S.seq) return;
       if (q.status === 'queued') { S.info = `${q.cmd?.status === 'running' ? 'a segmentar…' : 'na fila do agente…'} ${Math.round((Date.now() - t0) / 1000)} s (o 1.º pedido carrega o modelo)`; const st = S.panel?.querySelector('#samStat'); if (st) st.innerHTML = '<span class="spinner-border spinner-border-sm"></span> ' + esc(S.info); continue; }
       S.busy = false; S.run = null;
@@ -247,6 +250,12 @@
     S.panel?.remove(); S.panel = null;
     if (S.last) { A.api('sam_session_close', {run_id: S.last}).catch(() => {}); S.last = null; }
   }
+  async function adopt(rid) {   // pedido SAM 3 criado noutra ferramenta (Grounding DINO → caixas como prompts): segue-o aqui como pré-visualização
+    S.open = true; panel();
+    await ensureModels();
+    const my = ++S.seq; S.busy = true; S.info = 'SAM 3 a segmentar as caixas detectadas…'; draw();
+    return poll(my, rid);
+  }
   function rebuilt() {   // outra imagem / palco novo: o estado das propostas e a sessão não se transportam
     if (!S) return;
     S.ghosts = []; S.pts = []; S.box = null; S.boxes = []; S.run = null; S.busy = false; S.info = ''; S.sess = Math.random().toString(36).slice(2, 10); S.last = null; S.seq++;
@@ -254,7 +263,7 @@
   }
   function install(hooks) {
     H = hooks; S = fresh();
-    return {start, stop, down, move, up, key, rebuilt, redraw: () => S.open && draw(), destroy: () => { stop(); S = null; }};
+    return {start, stop, down, move, up, key, rebuilt, adopt, redraw: () => S.open && draw(), destroy: () => { stop(); S = null; }};
   }
   window.AIIMG_ASSIST = {install};
 })();

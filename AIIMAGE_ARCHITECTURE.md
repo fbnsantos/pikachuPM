@@ -585,6 +585,17 @@ sequência (`bench`) a latência de cada servidor GPU escolhido, e Models → «
 
 **Licença.** Ver `assets/aiimage/packages/pksam3/LICENSE_NOTICE.md` (SAM License; uso comercial não referido; acesso com aprovação; pesos nunca redistribuídos; aprovar o manifesto = aceitar a licença).
 
+### 4.27 Grounding DINO: detecção open-vocabulary e propostas por validar (PK schema 26)
+
+Pacote assinado `assets/aiimage/packages/pkgrounding` (`gd_core.py`, `adapters.py`, `gd_batch.py`, manifesto `models/grounding-dino-tiny.json`, receita `recipes/groundingdino.json`) e API `api/aiimage_grounding.php` (`gd_*`, tabelas `aiimg_gd_runs|batches`). **Licença** verificada nas páginas oficiais: código Apache-2.0 (IDEA Research); pesos HF `grounding-dino-tiny` com `apache-2.0`; o README não indica licença separada para os `.pth` → `commercial: null` e aprovar o manifesto = aceitar a licença (`LICENSE_NOTICE.md`). VRAM e versões mínimas não vêm indicadas: mede-se (Models → Desempenho Grounding DINO).
+
+- **Fluxo**: frases em linguagem natural (`prompts: [{text, class_id}]`, minúsculas, sem pontos; o modelo recebe «a. b.», máx. 32 frases / 800 caracteres por causa dos 256 tokens) → `gd_detect` (Model Runtime, tarefa `detect`) → `gd_poll` (pré-visualização, nada gravado) → `gd_commit` grava como proposta (`an_put`). Cada previsão regista modelo+versão (`model`), frase pedida e detectada (`attributes.gd_prompt|gd_phrase`), limiares/NMS/backend (`ext.grounding`), confiança e execução (`model.run_id`). Frases que o modelo devolve e que não se associam a nenhum prompt (`unmatched`) são descartadas e contadas.
+- **Separação das anotações humanas**: tudo o que sai daqui é `origin: model`, `status: pending` (o PK decide, `ai_gd_sanitize`; revalida cada caixa com o validador do formato). **Não há política de validação automática** para o Grounding DINO (ao contrário do SAM 3): só uma pessoa com «rever» valida (`an_review`). O Studio tem o filtro «origem» (todas / humanas e validadas / propostas automáticas) no painel de camadas e as propostas continuam a distinguir-se na lista.
+- **Detecções como prompts de segmentação**: `gd_to_sam` converte as caixas escolhidas (≤ 16) em prompts `box` do SAM 3 (`ai_gd_boxes_to_sam`) e cria um pedido normal `sam_segment` (mesmas permissões e limites); o Studio muda para a ferramenta SAM 3, que segue o pedido (`adopt`) e grava com `sam_commit` (também propostas).
+- **Lote**: `gd_batch_create` → trabalho `pkgrounding.batch` do Job Manager (`pkgrounding-batch/1`, fragmentos `proposals-NNNNN.jsonl`, retoma por fragmento) → `gd_batches` → `gd_batch_import` fragmento a fragmento, sempre `pending`.
+- **Backends** (`params.backend`): `transformers` (por omissão; `AutoProcessor` + `AutoModelForZeroShotObjectDetection`; o nome do limiar na pós-processamento — `threshold` vs `box_threshold` — detecta-se pela assinatura) e `official` (`groundingdino.util.inference`; conversão de cx,cy,w,h normalizados **a confirmar na 1.ª execução**); `fake` só com `PK_GD_ALLOW_FAKE=1`. **Não validado em GPU real.**
+- **UI**: ferramenta «Grounding DINO» (tecla G) em `assets/aiimage/app/annotation_ground.js`; diálogos de lote/desempenho/medição em `models_grounding.js`; botões em Models.
+
 ## 6. Ficheiros no servidor de IA
 
 | Caminho | Conteúdo |
@@ -731,4 +742,6 @@ Custo: leitura de 3–4 ficheiros pequenos de `/proc` + um JSON de ≤ ~7 KB (< 
 | `tests/aiimage/test_embeddings.php` | regras puras de `aiimage_embeddings.php` (configuração, espaço vectorial, parâmetros, filtro por acesso) | — |
 | `tests/aiimage/test_sam3.py` | pacote `pksam3` com o backend de teste (sem torch): prompts, RLE, conversão validada pelo `pk_annotation.py`, cache LRU, sessões, cancelamento, estatísticas, adaptador, lote com retoma, manifesto |
 | `tests/aiimage/test_sam3.php` | regras puras de `aiimage_sam3.php` (prompts, sanitização das propostas, política explícita, percentis) |
+| `tests/aiimage/test_grounding.py` | pacote `pkgrounding` com o backend de teste (sem torch): frases, limiares, NMS, conversão validada pelo `pk_annotation.py`, cancelamento, adaptador, lote com retoma, manifesto |
+| `tests/aiimage/test_grounding.php` | regras puras de `aiimage_grounding.php` (frases, sanitização das caixas, caixas → prompts do SAM 3) |
 | `tests/aiimage/run_all.sh` | lint + todos os anteriores excepto o harness (o da API é saltado, código 77, sem BD) | — |

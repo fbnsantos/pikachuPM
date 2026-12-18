@@ -27,7 +27,7 @@
   let el = null, params = {}, Q = null, cur = null, K = null, timer = null, lockT = null, gen = 0, lsT = null, RA = null;
   // estado da imagem aberta
   let img = null, server = null, doc = null, undo = [], redo = [], selId = null, sel = new Set(), tool = 'select', activeClass = null, saving = null, status = 'saved', conflict = null;
-  let draft = null, live = null, kpNext = null;
+  let draft = null, live = null, kpNext = null, AS = null;   // AS = segmentação assistida SAM 3 (annotation_assist.js, carregado ao escolher a ferramenta)
   const VIEW_KEY = 'aiAS:view';
   let view = {layers: {box: true, poly: true, mask: true, sem: true, kp: true}, opacity: {mask: 0.5, sem: 0.45}, labels: 'auto', brush: 16, target: 'mask'};
   try { const v = JSON.parse(localStorage.getItem(VIEW_KEY) || 'null'); if (v) view = Object.assign(view, v, {layers: Object.assign({}, view.layers, v.layers), opacity: Object.assign({}, view.opacity, v.opacity)}); } catch (e) {}
@@ -108,6 +108,7 @@
     clearTimeout(timer); clearInterval(lockT); clearTimeout(lsT);
     if (K?.ro) K.ro.disconnect();
     if (K?.stage) K.stage.destroy();
+    AS?.destroy(); AS = null;
     K = null; el = null; img = null; gen++;
   }
   function onUnload(ev) { writeLocal(); if (status === 'dirty' || status === 'saving') { ev.preventDefault(); ev.returnValue = ''; } }
@@ -327,6 +328,7 @@
       if (tool === 'pan' || K.space || btn === 1) { pan = {x: e.evt.clientX, y: e.evt.clientY, sx: stage.x(), sy: stage.y()}; host.style.cursor = 'grabbing'; return; }
       if (btn !== 0) return;
       const p = K.ui.getRelativePointerPosition();
+      if (tool === 'sam') return AS?.down(p, e);
       if ((tool === 'box' || tool === 'obox') && can('annotate')) { start = {x: clampX(p.x), y: clampY(p.y)}; rdraft.setAttrs({x: start.x, y: start.y, width: 0, height: 0, visible: true}); return; }
       if ((tool === 'poly' || tool === 'hole') && can('annotate')) return polyClick(p);
       if (tool === 'kp' && can('annotate')) return kpClick(p);
@@ -339,12 +341,14 @@
     stage.on('pointermove', e => {
       const p = K.ui.getRelativePointerPosition();
       if (pan) { stage.position({x: pan.sx + e.evt.clientX - pan.x, y: pan.sy + e.evt.clientY - pan.y}); stage.batchDraw(); viewChanged(); return; }
+      if (tool === 'sam') { AS?.move(p); return; }
       if (tool === 'brush' || tool === 'erase') { cursor.setAttrs({x: p.x, y: p.y, radius: view.brush / stage.scaleX(), visible: true}); if (live) strokeMove(p); else ui.batchDraw(); return; }
       if (start) { const x = clampX(p.x), y = clampY(p.y); rdraft.setAttrs({x: Math.min(x, start.x), y: Math.min(y, start.y), width: Math.abs(x - start.x), height: Math.abs(y - start.y)}); ui.batchDraw(); return; }
       if (draft) { pdraft.points(draft.pts.flat().concat([clampX(p.x), clampY(p.y)])); ui.batchDraw(); }
     });
     const up = () => {
       if (pan) { pan = null; host.style.cursor = ''; return; }
+      if (tool === 'sam') return AS?.up(K.ui.getRelativePointerPosition());
       if (live) return strokeEnd();
       if (!start) return;
       const b = {x: rdraft.x(), y: rdraft.y(), w: rdraft.width(), h: rdraft.height()};
@@ -364,6 +368,7 @@
     });
     K.ro = new ResizeObserver(() => requestAnimationFrame(() => { if (!K || K.stage !== stage) return; stage.size({width: host.clientWidth, height: host.clientHeight}); stage.batchDraw(); viewChanged(); }));
     K.ro.observe(host);
+    AS?.rebuilt();
   }
   function noClass() { msg('<div class="alert alert-warning py-1 small">A ontologia do dataset não tem classes.</div>'); }
   function zoomAt(ns, p) {
@@ -619,11 +624,19 @@
     host.classList.toggle('t-pan', tool === 'pan');
     host.classList.toggle('t-brush', tool === 'brush' || tool === 'erase');
   }
+  async function startAssist() {
+    try { await A.lib('annotation_assist', 'annotation'); } catch (e) { flash(e.message); return setTool('select'); }
+    if (!AS) AS = window.AIIMG_ASSIST.install({K: () => K, img: () => img, el: () => el, activeClass: () => activeClass, setActiveClass: c => { activeClass = c; drawRight(); }, classes,
+      color: clsColor, className: clsName, flush, reload: () => go(cur), select, setTool, setTarget: t => { view.target = t; saveView(); }});
+    if (tool === 'sam') AS.start();
+  }
   function setTool(t) {
     if (t !== 'pan' && !can('annotate')) return;
+    if (tool === 'sam' && t !== 'sam') AS?.stop();
     if (t === 'hole' && !(sel.size === 1 && doc.anns.find(a => a.id === selId)?.type === 'polygon')) { msg('<div class="alert alert-warning py-1 small">Selecciona primeiro o polígono onde abrir o buraco.</div>'); setTimeout(() => msg(''), 2500); return; }
     cancelDraft();
     tool = t;
+    if (t === 'sam') startAssist();
     const L = TOOL_LAYER[t] || (t === 'brush' || t === 'erase' ? (view.target === 'sem' ? 'sem' : 'mask') : null);
     if (L && !view.layers[L]) setLayer(L, true);   // desenhar numa camada escondida mostra-a
     setHostCursor();
@@ -986,7 +999,7 @@
       <div class="btn-group btn-group-sm ms-1">
         ${tb1('select', 'bi-cursor', 'seleccionar e editar: mover, redimensionar, rodar, vértices (V)')}${tb1('box', 'bi-bounding-box-circles', 'caixa (B)')}${tb1('obox', 'bi-aspect-ratio', 'caixa orientada (O): desenha e roda com a pega')}
         ${tb1('poly', 'bi-pentagon', 'polígono (P): clica os vértices; Enter, duplo clique ou o 1.º ponto fecham')}${tb1('hole', 'bi-circle-square', 'buraco no polígono seleccionado (Shift+P)')}
-        ${tb1('kp', 'bi-record-circle', 'pontos-chave (K): clica cada ponto; Enter termina')}${tb1('brush', 'bi-brush', 'pincel (R; Shift = apagar)')}${tb1('erase', 'bi-eraser', 'borracha (X)')}${tb1('pan', 'bi-hand-index', 'mão (H; ou espaço + arrastar)')}</div>
+        ${tb1('kp', 'bi-record-circle', 'pontos-chave (K): clica cada ponto; Enter termina')}${tb1('sam', 'bi-stars', 'SAM 3: segmentação assistida (S): cliques, caixa, texto ou exemplos; o resultado é uma proposta por validar')}${tb1('brush', 'bi-brush', 'pincel (R; Shift = apagar)')}${tb1('erase', 'bi-eraser', 'borracha (X)')}${tb1('pan', 'bi-hand-index', 'mão (H; ou espaço + arrastar)')}</div>
       ${tool === 'brush' || tool === 'erase' ? `<div class="btn-group btn-group-sm ms-1"><button class="btn btn-outline-secondary ${view.target === 'mask' ? 'active' : ''}" data-target="mask" title="pintar máscaras de instância (M alterna)">instância</button>
         <button class="btn btn-outline-secondary ${view.target === 'sem' ? 'active' : ''}" data-target="sem" title="pintar o mapa semântico (M alterna)">semântica</button></div>
         <span class="small ms-1" title="tamanho do pincel no ecrã ([ e ])"><i class="bi bi-circle"></i> <span id="asBrush">${view.brush}</span> px</span>` : ''}
@@ -1203,6 +1216,8 @@
     if (ctrl && (k === 'y' || k === 'Y')) { stop(); return doRedo(); }
     if (ctrl && (k === 's' || k === 'S')) { stop(); return save(); }
     if (ctrl || ev.altKey) return;
+    if (tool === 'sam' && AS?.key(ev)) { stop(); return; }
+    if (k === 's' || k === 'S') { stop(); return setTool('sam'); }
     if (k === ' ') { stop(); if (K && !K.space) { K.space = true; el.querySelector('#asSt').classList.add('t-pan'); } return; }
     if (k === 'Enter') { if (draft) { stop(); return closePoly(); } if (tool === 'kp') { stop(); finishKp(); } return; }
     if (k === 'Backspace' && draft) { stop(); draft.pts.pop(); if (!draft.pts.length) return cancelDraft(); K.pdraft.points(draft.pts.flat()); K.ui.batchDraw(); return; }
@@ -1258,7 +1273,7 @@
          ['U · Shift+U', 'unir as seleccionadas · separar regiões/partes'], ['H, espaço + arrastar, botão do meio', 'mover a imagem'], ['roda', 'zoom à volta do cursor'], ['F · 0 · + · −', 'ajustar · 100% · aproximar · afastar'],
          ['1 … 9', 'classe activa (e das seleccionadas)'], ['Del / Backspace', 'retirar as seleccionadas'], ['setas (Shift = 10 px)', 'mover as seleccionadas; sem selecção: imagem anterior/seguinte'],
          ['A / D · PageUp / PageDown', 'imagem anterior / seguinte (grava antes)'], ['Ctrl+Z · Ctrl+Y / Ctrl+Shift+Z', 'desfazer · refazer'], ['Ctrl+S', 'gravar já'],
-         ['E · C', 'sem objectos · completa'], ['Esc', 'cancelar / tirar a selecção']].map(([a, b]) => `<tr><td><kbd>${esc(a)}</kbd></td><td>${esc(b)}</td></tr>`).join('')}</tbody></table>`);
+         ['S', 'SAM 3: segmentação assistida (cliques, caixa, texto, exemplos); Enter aceita como proposta por validar'], ['E · C', 'sem objectos · completa'], ['Esc', 'cancelar / tirar a selecção']].map(([a, b]) => `<tr><td><kbd>${esc(a)}</kbd></td><td>${esc(b)}</td></tr>`).join('')}</tbody></table>`);
   }
   async function hist() {
     const mb = A.modal('Histórico — ' + (img.image.name || img.image.sha256.slice(0, 12)), '<div class="ai-meta">A carregar…</div>');

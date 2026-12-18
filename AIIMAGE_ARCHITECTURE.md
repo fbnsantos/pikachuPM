@@ -557,6 +557,34 @@ Gerado por `ai_build_manifest()`. `requires` vem das constantes `REQUIRES_PYTHON
 ### Códigos de saída do agente
 `0` normal · `3` revogado (sem reinício) · `75` (filho → supervisor) release nova instalada, arrancá-la · outros = falha (conta para rollback se for a release pendente ou se repetir).
 
+
+### 4.26 SAM 3: segmentação assistida, propostas e política (PK schema 25)
+
+**Fluxo interactivo.** Annotation Studio (ferramenta «SAM 3», tecla S) → `sam_segment` (PK: valida prompts contra a ontologia e a imagem, cria um pedido `infer` do Model Runtime com a tarefa `segment`) → agente
+→ servidor do modelo (adaptador `pksam3.adapters.Sam3`) → `sam_poll` (PK revalida e devolve a **pré-visualização**; ainda nada gravado) → «Aceitar» = `sam_commit` → `an_put` como **propostas** (`origin: model`, `status: pending`, `model{name: sam3, version, ref, run_id}`,
+`confidence`, `attributes.sam3_prompt`) → correcção com as ferramentas do Studio → validação humana (`an_review`).
+
+**Prompts** (`kind`): `text` (conceito → todas as instâncias), `exemplar` (caixas +/− de exemplo, texto opcional → todas as parecidas), `points` (cliques +/−, um objecto), `box` (caixa + pontos de refinamento, um objecto).
+Texto/exemplo usam `Sam3Model`; pontos/caixa usam `Sam3TrackerModel` (estilo SAM 2). O backend `official` (repositório `facebookresearch/sam3`) só garante texto; o que cada backend suporta vem em `session info`.
+
+**Sessões e cache.** Cada sessão do estúdio (`u<uid>-<id>`) mantém a imagem activa; o embedding visual da imagem fica numa LRU (`cache_entries`, `cache_mb`): os cliques seguintes na mesma imagem não repetem o encoder
+(`timing.cache_hit`). Pressão de VRAM (`vram_limit_mb`): despeja o que nenhuma sessão aberta usa. Sessões expiram (`session_ttl_s`) ou fecham-se com `sam_session_close`. O descarregamento do modelo liberta tudo. A política de
+Model Runtime (despejo LRU entre modelos por falta de VRAM, orçamento por servidor, reinício com disjuntor) aplica-se ao processo do modelo como aos outros.
+
+**Cancelamento.** Pedido ainda na fila do PK → cancelado; em curso → tarefa `session`/`cancel` (o modelo tem `max_concurrency` 2) marca o `request_id` e o processamento pára entre prompts/itens; o resultado parcial é descartado.
+
+**Lotes.** `segment_batch` (≤ 16 imagens) pelo Model Runtime; lotes grandes: trabalho do Job Manager `pksam3.batch` sobre o manifesto do dataset, com retoma por fragmentos; `sam_batch_import` importa **um fragmento por pedido** como propostas.
+
+**Política explícita.** Por omissão nada se valida. `sam_policy_set` (capacidade «rever») activa a validação automática de propostas com confiança ≥ mínimo (e classes opcionais): o PK aplica-a ao gravar, em nome de quem definiu a política e só enquanto essa pessoa puder rever
+(`review.by` + nota «Política SAM 3»); a definição fica auditada. Propostas sem confiança nunca se validam por política.
+
+**Resultados e limites.** O resultado de um pedido tem de caber nos 200 kB do canal do Model Runtime: o adaptador guarda no máximo ~150 kB de anotações (as de menor confiança saem; `dropped`). Máscaras em RLE inline.
+
+**Medição.** `sam_metrics` agrega `aiimg_sam_runs` por servidor/modelo/tipo (p50/p95 de total, embedding, prompt, ponta-a-ponta; taxa de cache; arranques a frio; VRAM de pico) e junta o estado actual do modelo (VRAM, carga) e as GPUs do servidor. O Studio mede em
+sequência (`bench`) a latência de cada servidor GPU escolhido, e Models → «Desempenho SAM 3» mostra o resumo. VRAM e tempos reais só se conhecem depois de correr num servidor: o manifesto traz uma estimativa (12 GB) a acertar.
+
+**Licença.** Ver `assets/aiimage/packages/pksam3/LICENSE_NOTICE.md` (SAM License; uso comercial não referido; acesso com aprovação; pesos nunca redistribuídos; aprovar o manifesto = aceitar a licença).
+
 ## 6. Ficheiros no servidor de IA
 
 | Caminho | Conteúdo |
@@ -701,4 +729,6 @@ Custo: leitura de 3–4 ficheiros pequenos de `/proc` + um JSON de ≤ ~7 KB (< 
 | `tests/aiimage/test_ontology.php` | ontologias (validador, biblioteca com revisões e conflitos de edição, adoptar), propostas (nome/alias/sinónimo/palavras/hierarquia, nunca por id), decisões e conflitos (hierarquia, exclusões, nomes mudados), classes com anotações não se retiram, cobertura (implícita vs explícita, recusas, revisões, contradições, filtro por split), agregados (referências sem cópias, uma imagem por SHA-256, colecções, estados por classe com conflitos entre origens, fotografia na publicação, retirar origens), exportação com `coverage.jsonl`, permissões e auditoria | sim |
 | `tests/aiimage/test_dino.py` | pacote `pkdino` com o backend de teste (sem torch/FAISS): configuração, embeddings de imagens/regiões/objectos, retoma, índices de várias execuções, pesquisa entre datasets, duplicados, clusters, outliers, controlo de acesso, adaptador | — |
 | `tests/aiimage/test_embeddings.php` | regras puras de `aiimage_embeddings.php` (configuração, espaço vectorial, parâmetros, filtro por acesso) | — |
+| `tests/aiimage/test_sam3.py` | pacote `pksam3` com o backend de teste (sem torch): prompts, RLE, conversão validada pelo `pk_annotation.py`, cache LRU, sessões, cancelamento, estatísticas, adaptador, lote com retoma, manifesto |
+| `tests/aiimage/test_sam3.php` | regras puras de `aiimage_sam3.php` (prompts, sanitização das propostas, política explícita, percentis) |
 | `tests/aiimage/run_all.sh` | lint + todos os anteriores excepto o harness (o da API é saltado, código 77, sem BD) | — |

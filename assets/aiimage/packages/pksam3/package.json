@@ -1,0 +1,19 @@
+{
+  "name": "pksam3",
+  "version": "1.0.0",
+  "description": "SAM 3 (Segment Anything Model 3, Meta) no Model Runtime: segmentação interactiva (texto, exemplos, cliques, caixas), sessões com cache de embeddings, cancelamento, gestão de VRAM e lotes grandes. Resultados em pk-aiimage-annotation como propostas por validar. Não inclui os pesos (licença SAM): ver LICENSE_NOTICE.md.",
+  "requires": {"python": "3.9", "agent": "2.8.0", "min_free_mb": 1000},
+  "models": {
+    "Sam3": {"module": "adapters", "class": "Sam3", "tasks": ["segment", "segment_batch", "session"],
+             "description": "Adaptador do Model Runtime: SAM 3 residente em VRAM (backends transformers/oficial), sessões e cache de embeddings"}
+  },
+  "plugins": {
+    "batch": {
+      "module": "sam3_batch", "function": "batch", "kind": "plugin", "runtime": "venv", "venv": {"name": "pk-ai", "create": false},
+      "description": "Segmentação em lote de um dataset/colecção com prompts por imagem; grava propostas (pending) em fragmentos JSONL no MinIO, com retoma",
+      "params": {"shard_rows": {"type": "int", "min": 10, "max": 5000, "default": 200, "description": "imagens por fragmento (granularidade da retoma)"}},
+      "resources": {"cpus": 2, "mem_mb": 12288, "gpus": 1, "vram_mb": 12288},
+      "timeout": 172800
+    }
+  }
+}

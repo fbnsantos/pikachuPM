@@ -1,0 +1,47 @@
+{
+  "id": "sam3",
+  "version": "1.0",
+  "name": "SAM 3 (Segment Anything Model 3, Meta)",
+  "description": "Segmentação por conceito (texto/exemplos → todas as instâncias) e interactiva (cliques/caixas → um objecto). Pesos: facebook/sam3 — acesso com aprovação; obter aceitando a SAM License e enviar para o MinIO. A lista de ficheiros abaixo tem de reflectir a pasta descarregada (acerta nomes/tamanhos/sha256).",
+  "license": {"spdx": "sam-license", "url": "https://github.com/facebookresearch/sam3/blob/main/LICENSE", "commercial": null},
+  "source": {"kind": "huggingface", "url": "https://huggingface.co/facebook/sam3", "ref": "facebook/sam3", "citation": "Meta, SAM 3: Segment Anything with Concepts (arXiv 2511.16719)"},
+  "weights": [
+    {"name": "config.json", "sha256": "<sha256>", "size": 0, "ref": "ai-models/models/sam3/1.0/config.json"},
+    {"name": "model.safetensors", "sha256": "<sha256>", "size": 0, "ref": "ai-models/models/sam3/1.0/model.safetensors"}
+  ],
+  "entry": {"package": "pksam3", "module": "adapters", "class": "Sam3"},
+  "runtime": {"type": "venv", "venv": {"name": "pk-ai"}},
+  "dependencies": {"python": ">=3.9", "packages": ["torch>=2.7", "transformers", "Pillow>=9.1", "numpy>=1.22"], "recipe": "sam3"},
+  "requirements": {"gpu": true, "gpu_count": 1, "vram_mb": 12288, "ram_mb": 16384},
+  "tasks": ["segment", "segment_batch", "session"],
+  "io": {
+    "segment": {
+      "input": {"type": "object", "required": ["image", "prompts"], "properties": {
+        "image": {"type": "image"}, "session": {"type": "string", "max_len": 64}, "request_id": {"type": "string", "max_len": 64}, "run_id": {"type": "string", "max_len": 64},
+        "prompts": {"type": "array", "max_items": 16, "items": {"type": "object", "required": ["kind", "class_id"], "properties": {
+          "kind": {"type": "enum", "values": ["text", "exemplar", "points", "box"]}, "class_id": {"type": "integer"}, "text": {"type": "string", "max_len": 200},
+          "points": {"type": "array", "max_items": 64, "items": {"type": "object", "required": ["x", "y"], "properties": {"x": {"type": "number"}, "y": {"type": "number"}, "label": {"type": "integer", "min": 0, "max": 1}}}},
+          "boxes": {"type": "array", "max_items": 64, "items": {"type": "object", "required": ["box"], "properties": {"box": {"type": "array", "max_items": 4, "items": {"type": "number"}}, "label": {"type": "integer", "min": 0, "max": 1}}}}}}},
+        "threshold": {"type": "number", "min": 0, "max": 1}, "mask_threshold": {"type": "number", "min": 0, "max": 1},
+        "max_results": {"type": "integer", "min": 1, "max": 500}, "multimask": {"type": "boolean"}}},
+      "output": {"type": "object", "additional": true, "properties": {"annotations": {"type": "array", "max_items": 500, "items": {"type": "any"}}, "cancelled": {"type": "boolean"}}}},
+    "segment_batch": {
+      "input": {"type": "object", "required": ["items"], "properties": {
+        "session": {"type": "string", "max_len": 64}, "request_id": {"type": "string", "max_len": 64}, "run_id": {"type": "string", "max_len": 64},
+        "items": {"type": "array", "max_items": 16, "items": {"type": "object", "required": ["image", "prompts"], "properties": {"image": {"type": "image"}, "prompts": {"type": "array", "max_items": 16, "items": {"type": "any"}}}}},
+        "threshold": {"type": "number", "min": 0, "max": 1}, "mask_threshold": {"type": "number", "min": 0, "max": 1}, "max_results": {"type": "integer", "min": 1, "max": 500}}},
+      "output": {"type": "object", "additional": true, "properties": {"results": {"type": "array", "max_items": 16, "items": {"type": "any"}}}}},
+    "session": {
+      "input": {"type": "object", "required": ["op"], "properties": {"op": {"type": "enum", "values": ["close", "cancel", "info", "clear_cache"]}, "session": {"type": "string", "max_len": 64}, "request_id": {"type": "string", "max_len": 64}}},
+      "output": {"type": "object", "additional": true, "properties": {"ok": {"type": "boolean"}}}}
+  },
+  "params": {"type": "object", "properties": {
+    "backend": {"type": "enum", "values": ["transformers", "official"], "default": "transformers"},
+    "dtype": {"type": "enum", "values": ["bf16", "fp16", "fp32"], "default": "bf16"},
+    "tracker": {"type": "boolean", "default": true},
+    "cache_entries": {"type": "integer", "min": 0, "max": 64, "default": 8}, "cache_mb": {"type": "integer", "min": 64, "max": 65536, "default": 2048},
+    "vram_limit_mb": {"type": "integer", "min": 1024, "max": 262144}, "session_ttl_s": {"type": "integer", "min": 30, "max": 86400, "default": 900},
+    "threshold": {"type": "number", "min": 0, "max": 1, "default": 0.5}, "mask_threshold": {"type": "number", "min": 0, "max": 1, "default": 0.5},
+    "checkpoint": {"type": "string", "max_len": 200}}},
+  "policy": {"idle_unload_s": 1800, "keep_loaded": false, "max_concurrency": 2}
+}

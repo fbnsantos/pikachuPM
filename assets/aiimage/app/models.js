@@ -119,6 +119,9 @@
           <ul class="dropdown-menu">${DINO.map((d, i) => `<li><a class="dropdown-item" href="#" data-dino="${i}">${esc(d.name)} <span class="ai-meta">${d.dims} dim.</span></a></li>`).join('')}</ul></div>
         <div class="btn-group btn-group-sm ms-1"><button class="btn btn-outline-success dropdown-toggle" data-bs-toggle="dropdown"><i class="bi bi-cloud-upload"></i> Enviar pesos do computador</button>
           <ul class="dropdown-menu">${DINO.map((d, i) => `<li><a class="dropdown-item" href="#" data-upw="${i}">${esc(d.name)}</a></li>`).join('')}<li><hr class="dropdown-divider"></li><li><a class="dropdown-item" href="#" data-upw="x">Outro modelo (manifesto genérico)</a></li></ul></div>
+        <div class="btn-group btn-group-sm ms-1"><button class="btn btn-outline-primary dropdown-toggle" data-bs-toggle="dropdown"><i class="bi bi-scissors"></i> SAM 3</button>
+          <ul class="dropdown-menu"><li><a class="dropdown-item" href="#" data-sam="new">Novo modelo SAM 3</a></li><li><a class="dropdown-item" href="#" data-sam="up">Enviar pesos do computador</a></li><li><a class="dropdown-item" href="#" data-sam="lic">Licença e requisitos</a></li></ul></div>
+        <button class="btn btn-sm btn-outline-secondary ms-1" data-sam="perf"><i class="bi bi-speedometer2"></i> Desempenho SAM 3</button>
         <button class="btn btn-sm btn-outline-secondary ms-1" id="mrGuide"><i class="bi bi-signpost-split"></i> Guia passo a passo DINOv3</button>
         <span class="ai-meta ms-2">Aprovar assina o manifesto (imutável); mudanças = versão nova.</span></div>` : '<div class="ai-meta mb-3">Só os administradores definem e aprovam modelos.</div>'}
       ${rows || '<div class="ai-stat ai-meta">Ainda não há modelos registados.</div>'}`;
@@ -344,10 +347,31 @@
   }
   function verifyHtml(r) { return `<ul class="small mb-0 list-unstyled">${(r.checks || []).map(c => `<li class="${c.ok ? 'text-success' : 'text-danger'}">${c.ok ? '✔' : '✖'} ${esc(c.name)}: ${esc(c.msg)}</li>`).join('')}</ul>`; }
 
+  // SAM 3 (pacote pksam3): manifesto de exemplo, envio de pesos, licença e desempenho (models_sam3.js)
+  const SAM_HINT = 'Pesos do SAM 3 (<code>facebook/sam3</code>): acesso com aprovação no Hugging Face e <b>SAM License</b> (uso comercial não referido: <code>commercial: null</code>). A lista de <code>weights</code> tem de reflectir a pasta descarregada; os <code>sha256</code> são marcadores: usa «Enviar pesos do computador» para os preencher. <b>Aprovar o manifesto = aceitar a licença.</b>';
+  async function samAction(k) {
+    try { await A.lib('models_sam3', 'models'); } catch (e) { msg = {ok: false, t: e.message}; return draw(); }
+    const S = window.AIIMG_SAM3;
+    try {
+      if (k === 'perf') return S.metrics();
+      const m = await S.manifest();
+      if (k === 'new') return editor(m, 'Novo modelo SAM 3', SAM_HINT);
+      if (k === 'lic') return A.modal('SAM 3 — licença e requisitos', `<div class="small">${SAM_HINT}<ul class="mt-2"><li>Licença: «SAM License» (Meta, actualizada em 19/11/2025): uso, cópia, distribuição e obras derivadas permitidos sob o acordo; sem engenharia inversa; usos proibidos (militar, nuclear, espionagem, armas, ITAR); citar em publicações; sem garantias.</li>
+        <li>Requisitos oficiais: Python ≥ 3.12, PyTorch ≥ 2.7, GPU CUDA ≥ 12.6 (backend «official»); o backend «transformers» (por omissão) usa <code>Sam3Model</code>/<code>Sam3TrackerModel</code>.</li><li>VRAM, versão mínima do transformers e ficheiros de pesos não vêm indicados nas páginas oficiais: mede-se em Desempenho e acerta-se o manifesto. Modelo com ~848 M de parâmetros.</li>
+        <li>Instala a receita <b>sam3</b> (Installations) e o pacote <b>pksam3</b> (Agent Updates → Criar pacote → Aprovar).</li></ul></div>`);
+      if (k === 'up') {
+        await A.lib('models_upload', 'models');
+        window.AIIMG_MU.dialog({model_id: m.id, version: m.version, onDone: (weights, mid, ver) => { const x = JSON.parse(JSON.stringify(m)); x.id = mid; x.version = ver; x.weights = weights; editor(x, 'Novo modelo SAM 3', 'Pesos enviados para o MinIO. Confirma o manifesto, valida e guarda o rascunho; depois aprova (= aceitar a licença) e instala no servidor GPU.'); }});
+      }
+    } catch (e) { msg = {ok: false, t: e.message}; draw(); }
+  }
+
   // ── eventos ──
   async function onClick(ev) {
     const uw = ev.target.closest('[data-upw]');
     if (uw) { ev.preventDefault(); return uploadWeights(uw.dataset.upw === 'x' ? null : +uw.dataset.upw); }
+    const sm = ev.target.closest('[data-sam]');
+    if (sm) { ev.preventDefault(); return samAction(sm.dataset.sam); }
     const dn = ev.target.closest('[data-dino]');
     if (dn) { ev.preventDefault(); return editor(dinoManifest(DINO[+dn.dataset.dino]), 'Novo modelo DINOv3', DINO_HINT); }
     const t = ev.target.closest('a[data-tab],button'); if (!t) return;

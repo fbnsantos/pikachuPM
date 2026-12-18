@@ -1,0 +1,84 @@
+{
+  "id": "sam3",
+  "version": "1.0.0",
+  "title": "SAM 3 (segmentação assistida)",
+  "description": "Ambiente do pacote pksam3 (backend transformers): Pillow, transformers (versão com Sam3Model; a versão mínima não vem indicada nas páginas oficiais — usa a mais recente) e numpy. Para a GPU instala antes a receita PyTorch com CUDA no mesmo ambiente (torch >= 2.7). O backend «official» (repositório facebookresearch/sam3, Python >= 3.12) instala-se à parte: o PK não executa comandos livres.",
+  "requires": {
+    "python": "3.9",
+    "min_free_mb": 2500
+  },
+  "depends": [
+    {
+      "recipe": "python-venv",
+      "params": {
+        "venv": "{venv}"
+      }
+    },
+    {
+      "recipe": "pillow",
+      "params": {
+        "venv": "{venv}"
+      }
+    },
+    {
+      "recipe": "hf-transformers",
+      "params": {
+        "venv": "{venv}"
+      }
+    }
+  ],
+  "params": {
+    "venv": {
+      "type": "name",
+      "default": "pk-ai"
+    }
+  },
+  "privileged": false,
+  "operations": [
+    "pip_install"
+  ],
+  "steps": [
+    {
+      "id": "tf",
+      "title": "transformers (com Sam3Model)",
+      "op": "pip_install",
+      "args": {
+        "venv": "{venv}",
+        "packages": [
+          "transformers>=4.56,<6"
+        ]
+      }
+    },
+    {
+      "id": "np",
+      "title": "numpy",
+      "op": "pip_install",
+      "args": {
+        "venv": "{venv}",
+        "packages": [
+          "numpy>=1.22"
+        ]
+      }
+    }
+  ],
+  "verify": [
+    {
+      "title": "pacotes",
+      "check": "pip_installed",
+      "args": {
+        "venv": "{venv}",
+        "packages": [
+          "transformers>=4.56",
+          "numpy>=1.22",
+          "Pillow>=9.1"
+        ]
+      }
+    }
+  ],
+  "recover": {
+    "undo": [
+      "pip_install"
+    ],
+    "auto": false
+  }
+}

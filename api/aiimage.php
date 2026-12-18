@@ -56,6 +56,7 @@ require_once __DIR__ . '/aiimage_explorer.php';      // Data Explorer: pesquisa,
 require_once __DIR__ . '/aiimage_studio.php';        // Annotation Studio: edição por imagem, concorrência, histórico
 require_once __DIR__ . '/aiimage_embeddings.php';    // Embeddings DINOv3, índices FAISS versionados e pesquisa por semelhança (os cálculos correm nos servidores)
 require_once __DIR__ . '/aiimage_models.php';        // Model Registry: modelos assinados, comandos para os agentes (Model Runtime)
+require_once __DIR__ . '/aiimage_sam3.php';          // SAM 3: segmentação assistida (propostas por validar), política explícita, lotes e métricas
 require_once __DIR__ . '/aiimage_workflow.php';      // Workflow colaborativo: tarefas, estados, revisão, propostas, indicadores, publicação
 
 function ai_err(int $code, string $msg): void {
@@ -625,7 +626,7 @@ try {
 
 // ── Schema ───────────────────────────────────────────────────────
 // Só corre quando AI_SCHEMA muda (sobe-o ao alterar tabelas/colunas abaixo); o normal é uma consulta por pedido.
-const AI_SCHEMA = '24';
+const AI_SCHEMA = '25';
 $aiSchemaOk = false;
 try { $aiSchemaOk = $pdo->query("SELECT v FROM aiimg_settings WHERE k='schema'")->fetchColumn() === AI_SCHEMA; } catch (PDOException $e) {}
 if (!$aiSchemaOk) {
@@ -940,6 +941,7 @@ ai_cx_schema($pdo);   // preferências por utilizador: contexto de trabalho (sch
 ai_ex_schema($pdo);   // Data Explorer: tags, selecções, índices de semelhança (schema 18)
 ai_as_schema($pdo);   // Annotation Studio: quem está a editar, gravações (schema 19)
 ai_emb_schema($pdo);  // Embeddings/índices/análises de semelhança (schema 23)
+ai_sam_schema($pdo);  // SAM 3: pedidos, política de validação, lotes (schema 25)
 ai_mr_schema($pdo);   // Model Registry: modelos, versões assinadas, pedidos aos agentes (schema 22)
 ai_wf_schema($pdo);   // Workflow de anotação e revisão: tarefas, itens, eventos, comentários (schema 20)
 $pdo->prepare("REPLACE INTO aiimg_settings (k, v) VALUES ('schema', ?)")->execute([AI_SCHEMA]);
@@ -3148,6 +3150,10 @@ if (in_array($action, AI_EMB_ACTIONS, true)) {
         if (isset($r['_raw'])) { header('Content-Type: application/json; charset=utf-8'); header('Cache-Control: private, no-store'); echo $r['_raw']; exit; }   // projecção: transmitida tal como está
         ai_json($r);
     }
+    catch (AiPjError $e) { ai_err($e->getCode(), $e->getMessage()); }
+}
+if (in_array($action, AI_SAM_ACTIONS, true)) {
+    try { ai_json(ai_sam_api($pdo, $action, $method, $uid, $isAdmin, ai_names($pdo), $method === 'POST' ? ai_body() : [], $_GET, ai_md_deps($pdo, $uid, $isAdmin))); }
     catch (AiPjError $e) { ai_err($e->getCode(), $e->getMessage()); }
 }
 if (in_array($action, AI_MR_ACTIONS, true)) {

@@ -213,6 +213,7 @@ window.__uid = +(new URLSearchParams(location.search).get('uid') || 2);
 window.fetch = async (url, opt) => { window.__calls.push([url, opt && opt.body]);
   const a = new URL(url, location.href).searchParams.get('action');
   const q = new URL(url, location.href).searchParams;
+  if (!a && /\\/packages\\/.*\\.json/.test(url)) return realFetch(url, opt);   // manifestos de exemplo dos modelos (ficheiros reais)
   if (PJ.includes(a)) return realFetch('/pj?' + q + '&uid=' + window.__uid, opt && opt.body ? {method: 'POST', body: opt.body} : {});
   // ligações S3 do PK (api/s3.php): lista, buckets e pastas simulados (o PK real lista com as credenciais da ligação)
   if (String(url).includes('api/s3.php')) {
@@ -342,6 +343,7 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             return self._pj(self.rfile.read(int(self.headers.get("Content-Length") or 0)).decode())
         self.send_error(404)
 shutil.copytree(os.path.join(REPO, "assets", "aiimage", "app"), os.path.join(root, "assets", "aiimage", "app"))
+shutil.copytree(os.path.join(REPO, "assets", "aiimage", "packages"), os.path.join(root, "assets", "aiimage", "packages"), ignore=shutil.ignore_patterns("*.py", "__pycache__"))
 if os.path.isdir(os.path.join(HERE, "ui")): shutil.copytree(os.path.join(HERE, "ui"), os.path.join(root, "uitest"))
 open(os.path.join(root, "index.html"), "w", encoding="utf-8").write(html)
 os.chdir(root)

@@ -108,3 +108,4 @@ Nada disto foi testado fora de WSL com PK simulado:
 - [ ] Carga: vários browsers abertos e dezenas de servidores (consultas por `list` e por heartbeat).
 - [ ] macOS (métricas parciais; sem `/proc`).
 - [ ] Monitorização do PK em produção: `sys_get_temp_dir()` gravável pelo PHP-FPM (com `PrivateTmp` cada serviço tem o seu tmp — não faz mal), nomes das interfaces de rede reais (filtro `AI_NET_SKIP`), PK dentro de um contentor (vê o `/proc` do anfitrião para CPU mas a rede do contentor).
+- [ ] «Enviar pesos e activar» com pesos, GPU e MySQL reais: DINOv3, SAM 3 e Grounding DINO, incluindo a primeira instalação do PyTorch.

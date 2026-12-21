@@ -427,6 +427,16 @@ Plugins Python assinados do pacote `assets/aiimage/packages/pkio/` (só stdlib, 
 
 Todos os pedidos do agente: `POST <api>?action=<acção>`, corpo JSON, `User-Agent: pk-aiimage-agent/<versão>`. Erros: HTTP ≥ 400 com `{"error": "…"}`.
 
+#### Enviar pesos e activar (PK schema 28)
+
+`api/aiimage_setup.php` (`ms_*`, tabela `aiimg_mr_setups`) e `app/models_setup.js` levam um modelo dos ficheiros no computador até ficar disponível, num só diálogo (DINOv3, SAM 3, Grounding DINO; «Activar…» nas versões já registadas).
+
+1. **Browser**: verifica a pasta (formato Hugging Face completo), calcula o SHA-256, pergunta a versão (`ms_version`) e envia só o que falta. Pesos iguais reutilizam a versão; pesos diferentes vão para a seguinte. Nunca se substitui um objecto.
+2. **`ms_start`** (administrador, licença aceite): confirma os objectos no MinIO, publica o pacote e as receitas em falta (`ai_package_create|approve`, `ai_recipe_publish`: as mesmas verificações e assinaturas de Agent Updates e Installations), aprova o manifesto e cria uma activação por servidor. Se uma verificação falhar, o modelo não chega a ser aprovado.
+3. **`ai_su_advance`** (heartbeat, e `ms_list` com a página aberta; `GET_LOCK` por servidor): agente compatível → pacote activo → cada receita por ordem de dependência (simulação e, se correr bem, instalação) → `install` → `load` opcional. Continua com o browser fechado. Receitas já instaladas com a mesma versão e o mesmo ambiente saltam-se.
+
+A confirmação no diálogo vale como aprovação das receitas dessa activação. Receitas **privilegiadas** são recusadas (instalam-se à parte), e a activação nunca actualiza o agente nem mexe em drivers: com um agente antigo fica à espera e diz qual a versão precisa (SAM 3 e Grounding DINO: 2.8.1). Um pacote ou uma receita retirados de propósito não são repostos. Publicar um pacote distribui-o a todos os servidores emparelhados, como em Agent Updates. O que falha mostra o erro e «Tentar de novo» recomeça nesse passo.
+
 ### 4.25 Embeddings DINOv3, índices e pesquisa visual (PK schema 23)
 
 **Fontes verificadas** (README, LICENSE.md e model card oficiais): licença própria «DINOv3 License» da Meta (uso, reprodução, distribuição e derivados não exclusivos e sem royalties; redistribuir exige o texto do acordo; proibido uso militar/armas/espionagem; sem texto explícito sobre uso comercial → registado como `null`); pesos por formulário da Meta ou repositórios HF com acesso condicionado; carregamento por `torch.hub` (repositório clonado) ou `transformers>=4.56` (`AutoModel`). Variantes ViT-S/S+/B/L/H+/7B (patch 16, 4 registos) e ConvNeXt; normalização LVD ou SAT.
@@ -761,6 +771,8 @@ Custo: leitura de 3–4 ficheiros pequenos de `/proc` + um JSON de ≤ ~7 KB (< 
 | `tests/aiimage/test_sam3.php` | regras puras de `aiimage_sam3.php` (prompts, sanitização das propostas, política explícita, percentis) |
 | `tests/aiimage/test_grounding.py` | pacote `pkgrounding` com o backend de teste (sem torch): frases, limiares, NMS, conversão validada pelo `pk_annotation.py`, cancelamento, adaptador, lote com retoma, manifesto |
 | `tests/aiimage/test_agentic.py` + `agentic_cli.php` | Agentic Labeling de ponta a ponta: motor real ↔ PK real (SQLite), trabalhos com os pacotes reais e backends de teste; permissões, planos hostis, aprovação, retoma, limites, cancelamento, proveniência, dois motores, manifestos aceites pelo Model Registry |
+| `tests/aiimage/test_setup.php` | activação de modelos: manifestos e receitas reais, agente simulado, retoma do envio, falhas, repetir, cancelar, permissões |
+| `tests/aiimage/ui/models.test.js` | página Models: «Enviar pesos e activar» (envio por partes, retoma, licença, andamento; `ms_*` simulado) |
 | `tests/aiimage/ui/assistant.test.js` | página AI Assistant sobre o backend real (o teste faz de motor) |
 | `tests/aiimage/test_grounding.php` | regras puras de `aiimage_grounding.php` (frases, sanitização das caixas, caixas → prompts do SAM 3) |
 | `tests/aiimage/run_all.sh` | lint + todos os anteriores excepto o harness (o da API é saltado, código 77, sem BD) | — |

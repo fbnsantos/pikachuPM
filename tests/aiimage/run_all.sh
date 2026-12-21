@@ -35,6 +35,8 @@ php -l api/aiimage_agentic.php >/dev/null && php -l tests/aiimage/agentic_cli.ph
 python3 -I tests/aiimage/test_agentic.py || rc=1
 echo "== Model Registry (manifesto, assinatura, permissões, fila e heartbeat; SQLite) =="
 php tests/aiimage/test_models.php || rc=1
+echo "== activação de modelos (versão, receitas por ordem, espera, falhas, repetir, cancelar; SQLite) =="
+php -l api/aiimage_setup.php >/dev/null && php tests/aiimage/test_setup.php || rc=1
 echo "== armazenamento MinIO (chaves, permissões, partes, tickets, URLs assinados) =="
 php tests/aiimage/test_store.php || rc=1
 echo "== armazenamento MinIO de ponta a ponta (MinIO simulado com SigV4, PK real, agente real) =="

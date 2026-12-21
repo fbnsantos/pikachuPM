@@ -113,6 +113,34 @@ ok(ai_compat_problem(['python' => '3.6'], ['python' => '3.12.3'], null) === null
 ok(ai_compat_problem(['python' => '3.6'], null, null) === null, 'Python desconhecido → não bloqueia no PK (o agente verifica)');
 ok(ai_compat_problem(['agent' => '2.1.0'], [], '2.0.0') === 'agente 2.0.0 < 2.1.0', 'pacote exige agente mais recente → não oferecido');
 
+// ── activação de modelos (ai_su_deps): o código real publica os pacotes e as receitas REAIS do disco, assinados, e só uma vez ──
+$pdo = new PDO('sqlite::memory:', null, null, [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION, PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC]);
+$pdo->sqliteCreateFunction('NOW', fn() => date('Y-m-d H:i:s'));
+$pdo->exec("CREATE TABLE aiimg_packages (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, version TEXT, manifest TEXT, manifest_sha TEXT, signature TEXT, notes TEXT, created_by INT, checks_json TEXT, status TEXT DEFAULT 'draft', approved_by INT, approved_at TEXT)");
+$pdo->exec("CREATE TABLE aiimg_package_files (package_id INT, name TEXT, sha256 TEXT, content BLOB)");
+$pdo->exec("CREATE TABLE aiimg_recipes (id INTEGER PRIMARY KEY AUTOINCREMENT, rid TEXT, version TEXT, title TEXT, manifest TEXT, manifest_sha TEXT, signature TEXT, created_by INT, checks_json TEXT, status TEXT DEFAULT 'active')");
+if (!function_exists('ai_json')) { function ai_json($o, int $c = 200) { throw new RuntimeException($o['error'] ?? 'resposta'); } }
+if (!function_exists('ai_str')) { function ai_str($v, int $n): string { return mb_substr((string)$v, 0, $n); } }
+function ai_md_deps($pdo, $uid, $adm) { return ['store' => []]; }
+function ai_setting($pdo, $k) { return null; }
+function ai_pj_row(PDO $pdo, string $sql, array $a): ?array { $s = $pdo->prepare($sql); $s->execute($a); return $s->fetch() ?: null; }
+foreach (['/\n(function ai_pkg_targets.*?\n\})/s', '/\n(function ai_recipe_latest.*?)\nfunction ai_recipes_public/s'] as $re) { if (!preg_match($re, $src, $m)) { fwrite(STDERR, "bloco da activação não encontrado\n"); exit(1); } eval($m[1]); }
+old("$T/a");
+$d = ai_su_deps($pdo, 1, true);
+$pub = '';
+try {
+    foreach (['pkdino', 'pksam3', 'pkgrounding'] as $p) { $d['publish_package']($p); $d['publish_package']($p); }
+    foreach (['python-venv', 'pillow', 'hf-transformers', 'pytorch-cuda', 'dinov3', 'sam3', 'groundingdino'] as $r) { $d['publish_recipe']($r); $x = $d['publish_recipe']($r); if ($x['id'] !== $r) $pub = "$r trocada"; }
+} catch (Throwable $e) { $pub = $e->getMessage(); }
+ok($pub === '', 'pacotes e receitas do DINOv3, SAM 3 e Grounding DINO passam em todas as verificações' . ($pub ? ": $pub" : ''));
+ok((int)$pdo->query("SELECT COUNT(*) FROM aiimg_packages WHERE status='approved' AND approved_by=1")->fetchColumn() === 3 && (int)$pdo->query("SELECT COUNT(*) FROM aiimg_recipes")->fetchColumn() === 7, 'publicados uma só vez, os pacotes já aprovados');
+$bad = array_filter($pdo->query("SELECT manifest, signature FROM aiimg_recipes UNION ALL SELECT manifest, signature FROM aiimg_packages")->fetchAll(), fn($r) => !sodium_crypto_sign_verify_detached(base64_decode($r['signature']), $r['manifest'], sodium_crypto_sign_publickey_from_secretkey(substr(ai_keypair(), 0, 64))));
+ok(!$bad, 'todos com assinatura válida');
+$t = $d['S']['pkg']('pksam3');
+ok($t && strlen($t['sha']) === 64 && ($d['S']['recipe']('sam3')['rid'] ?? '') === 'sam3' && $d['S']['recipe']('nao-ha') === null, 'contexto do heartbeat devolve o pacote e a receita publicados');
+$pdo->exec("UPDATE aiimg_packages SET status='retired' WHERE name='pksam3'"); $pdo->exec("UPDATE aiimg_recipes SET status='retired' WHERE rid='sam3'");
+foreach (['publish_package' => 'pksam3', 'publish_recipe' => 'sam3'] as $f => $n) { $e = ''; try { $d[$f]($n); } catch (Throwable $x) { $e = $x->getMessage(); } ok(str_contains($e, 'retirad'), "$n retirado de propósito não é reposto sozinho"); }
+
 // limpeza
 $it = new RecursiveIteratorIterator(new RecursiveDirectoryIterator($T, FilesystemIterator::SKIP_DOTS), RecursiveIteratorIterator::CHILD_FIRST);
 foreach ($it as $f) $f->isDir() ? rmdir($f->getPathname()) : unlink($f->getPathname());

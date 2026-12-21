@@ -56,6 +56,7 @@ require_once __DIR__ . '/aiimage_explorer.php';      // Data Explorer: pesquisa,
 require_once __DIR__ . '/aiimage_studio.php';        // Annotation Studio: edição por imagem, concorrência, histórico
 require_once __DIR__ . '/aiimage_embeddings.php';    // Embeddings DINOv3, índices FAISS versionados e pesquisa por semelhança (os cálculos correm nos servidores)
 require_once __DIR__ . '/aiimage_models.php';        // Model Registry: modelos assinados, comandos para os agentes (Model Runtime)
+require_once __DIR__ . '/aiimage_setup.php';         // Activação de modelos: pacote, receitas, aprovação e instalação encadeadas
 require_once __DIR__ . '/aiimage_sam3.php';          // SAM 3: segmentação assistida (propostas por validar), política explícita, lotes e métricas
 require_once __DIR__ . '/aiimage_grounding.php';     // Grounding DINO: detecção open-vocabulary (propostas por validar, sem política automática), lotes, caixas → SAM 3
 require_once __DIR__ . '/aiimage_workflow.php';      // Workflow colaborativo: tarefas, estados, revisão, propostas, indicadores, publicação
@@ -628,7 +629,7 @@ try {
 
 // ── Schema ───────────────────────────────────────────────────────
 // Só corre quando AI_SCHEMA muda (sobe-o ao alterar tabelas/colunas abaixo); o normal é uma consulta por pedido.
-const AI_SCHEMA = '27';
+const AI_SCHEMA = '28';
 $aiSchemaOk = false;
 try { $aiSchemaOk = $pdo->query("SELECT v FROM aiimg_settings WHERE k='schema'")->fetchColumn() === AI_SCHEMA; } catch (PDOException $e) {}
 if (!$aiSchemaOk) {
@@ -946,6 +947,7 @@ ai_emb_schema($pdo);  // Embeddings/índices/análises de semelhança (schema 23
 ai_sam_schema($pdo);  // SAM 3: pedidos, política de validação, lotes (schema 25)
 ai_gd_schema($pdo);   // Grounding DINO: pedidos e lotes (schema 26)
 ai_mr_schema($pdo);   // Model Registry: modelos, versões assinadas, pedidos aos agentes (schema 22)
+ai_su_schema($pdo);   // Activação de modelos: dos pesos no MinIO até disponível nos servidores (schema 28)
 ai_wf_schema($pdo);   // Workflow de anotação e revisão: tarefas, itens, eventos, comentários (schema 20)
 ai_ag_schema($pdo);   // Agentic Labeling: execuções, planos, chamadas de ferramentas, registo, proveniência (schema 27)
 $pdo->prepare("REPLACE INTO aiimg_settings (k, v) VALUES ('schema', ?)")->execute([AI_SCHEMA]);
@@ -2462,6 +2464,9 @@ if (str_starts_with($action, 'agent_')) {
             }
         }
         if (!$res['install_ack']) unset($res['install_ack']);
+        // activação de modelos: o passo seguinte (os pedidos criados aqui seguem já nesta resposta)
+        try { if (ai_su_advance($pdo, $sid, ai_su_ctx($pdo))) $res['interval'] = min($res['interval'], 10); }
+        catch (Throwable $e) { error_log('aiimage setup: ' . $e->getMessage()); }
         $busy = $pdo->prepare("SELECT COUNT(*) FROM aiimg_installs WHERE server_id=? AND (status='running' OR (status='sent' AND sent_at > NOW() - INTERVAL 2 MINUTE))");
         $busy->execute([$sid]);
         if (!(int)$busy->fetchColumn()) {
@@ -2654,6 +2659,87 @@ function ai_recipe_latest(PDO $pdo, string $rid): ?array {
     $rows = $st->fetchAll();
     usort($rows, fn($a, $b) => version_compare($b['version'], $a['version']));
     return $rows[0] ?? null;
+}
+// Criar/aprovar pacotes e publicar receitas (Agent Updates, Installations e activação de modelos). Só depois de ai_need_admin; param o pedido com ai_err.
+function ai_package_create(PDO $pdo, string $name, string $notes, int $uid): array {
+    [$meta, $files] = ai_disk_package($name);
+    $name = $meta['name'];
+    $ver = $meta['version'];
+    $st = $pdo->prepare("SELECT version FROM aiimg_packages WHERE name=?");
+    $st->execute([$name]);
+    foreach ($st->fetchAll(PDO::FETCH_COLUMN) as $v)
+        if (version_compare($ver, $v, '<=')) ai_err(409, "A versão no disco (v$ver) não é maior que a v$v do pacote $name. Sobe version em packages/$name/package.json.");
+    $checks = ai_package_checks($meta, $files, AI_ASSETS . "packages/$name/");
+    if ($bad = ai_checks_failed($checks)) ai_json(['error' => "O pacote $name v$ver não foi criado: falhou nas verificações.\n- " . implode("\n- ", $bad), 'checks' => $checks], 422);
+    if (ai_disk_package($name)[1] !== $files) ai_err(409, 'Os ficheiros do pacote mudaram durante as verificações. Tenta de novo.');
+    $manifest = ai_build_package_manifest($meta, $files);
+    $pdo->beginTransaction();
+    $pdo->prepare("INSERT INTO aiimg_packages (name, version, manifest, manifest_sha, signature, notes, created_by, checks_json) VALUES (?,?,?,?,?,?,?,?)")
+        ->execute([$name, $ver, $manifest, hash('sha256', $manifest), ai_sign($manifest), ai_str($notes, 5000), $uid, json_encode($checks, JSON_UNESCAPED_UNICODE)]);
+    $pid = (int)$pdo->lastInsertId();
+    $ins = $pdo->prepare("INSERT INTO aiimg_package_files (package_id, name, sha256, content) VALUES (?,?,?,?)");
+    foreach ($files as $n => $c) {
+        $ins->bindValue(1, $pid, PDO::PARAM_INT); $ins->bindValue(2, $n); $ins->bindValue(3, hash('sha256', $c)); $ins->bindValue(4, $c, PDO::PARAM_LOB);
+        $ins->execute();
+    }
+    $pdo->commit();
+    return ['ok' => true, 'id' => $pid, 'name' => $name, 'version' => $ver];
+}
+function ai_package_approve(PDO $pdo, array $p, int $uid): void {
+    if ($p['status'] !== 'draft') ai_err(409, 'Só pacotes em rascunho podem ser aprovados');
+    $ck = $p['checks_json'] ? json_decode($p['checks_json'], true) : null;
+    if (is_array($ck) && ($bad = ai_checks_failed($ck))) ai_err(409, 'O pacote falhou nas verificações: ' . implode('; ', $bad));
+    $pf = [];
+    $st = $pdo->prepare("SELECT name, content FROM aiimg_package_files WHERE package_id=?");
+    $st->execute([$p['id']]);
+    foreach ($st->fetchAll() as $f) $pf[$f['name']] = $f['content'];
+    if ($e = ai_stored_problem($p['manifest'], $p['signature'], $pf)) ai_err(409, "O pacote não pode ser aprovado: $e");
+    $pdo->prepare("UPDATE aiimg_packages SET status='approved', approved_by=?, approved_at=NOW() WHERE id=?")->execute([$uid, $p['id']]);
+}
+function ai_recipe_publish(PDO $pdo, string $rid, int $uid): array {
+    if (!preg_match(AI_RECIPE_ID, $rid) || !is_file($f = AI_ASSETS . "recipes/$rid.json")) ai_err(404, 'Receita não encontrada em assets/aiimage/recipes/');
+    $text = (string)file_get_contents($f);
+    $r = json_decode($text, true);
+    $ver = is_array($r) ? (string)($r['version'] ?? '') : '';
+    $st = $pdo->prepare("SELECT version FROM aiimg_recipes WHERE rid=?");
+    $st->execute([$rid]);
+    foreach ($st->fetchAll(PDO::FETCH_COLUMN) as $v)
+        if (version_compare($ver, $v, '<=')) ai_err(409, "A versão no disco (v$ver) não é maior que a v$v já publicada. Sobe version em recipes/$rid.json.");
+    $checks = ai_recipe_checks($text, $f);
+    if ($bad = ai_checks_failed($checks)) ai_json(['error' => "A receita $rid v$ver não foi publicada: falhou nas verificações.\n- " . implode("\n- ", $bad), 'checks' => $checks], 422);
+    if ((string)file_get_contents($f) !== $text) ai_err(409, 'A receita mudou durante as verificações. Tenta de novo.');
+    $manifest = ai_build_recipe_manifest($r);
+    $pdo->prepare("INSERT INTO aiimg_recipes (rid, version, title, manifest, manifest_sha, signature, created_by, checks_json) VALUES (?,?,?,?,?,?,?,?)")
+        ->execute([$rid, $ver, ai_str($r['title'], 120), $manifest, hash('sha256', $manifest), ai_sign($manifest), $uid, json_encode($checks, JSON_UNESCAPED_UNICODE)]);
+    return ['ok' => true, 'id' => (int)$pdo->lastInsertId(), 'rid' => $rid, 'version' => $ver];
+}
+// Activação de modelos (aiimage_setup.php): garante um pacote aprovado / uma receita publicada com a versão do disco
+function ai_su_deps(PDO $pdo, int $uid, bool $isAdmin): array {
+    return ['head' => ai_md_deps($pdo, $uid, $isAdmin)['store']['head'] ?? null, 'S' => ai_su_ctx($pdo),
+        'publish_package' => function (string $name) use ($pdo, $uid) {
+            [$meta] = ai_disk_package($name);
+            $row = fn() => ai_pj_row($pdo, "SELECT * FROM aiimg_packages WHERE name=? AND version=?", [$name, $meta['version']]);
+            $have = ai_pkg_targets($pdo)[$name] ?? null;
+            if ($have && version_compare($have['version'], $meta['version'], '>=')) return;
+            if (!$row()) ai_package_create($pdo, $name, 'Criado pela activação de um modelo', $uid);
+            $p = $row();
+            if ($p['status'] === 'retired') ai_err(409, "O pacote $name {$meta['version']} foi retirado: reactiva-o em Agent Updates → Pacotes");
+            if ($p['status'] === 'draft') ai_package_approve($pdo, $p, $uid);
+        },
+        'publish_recipe' => function (string $rid) use ($pdo, $uid) {
+            $disk = json_decode((string)@file_get_contents(AI_ASSETS . "recipes/$rid.json"), true);
+            $r = ai_recipe_latest($pdo, $rid);
+            if (!$r || version_compare((string)($disk['version'] ?? '0'), $r['version'], '>')) {
+                if (ai_pj_row($pdo, "SELECT id FROM aiimg_recipes WHERE rid=? AND version=?", [$rid, (string)($disk['version'] ?? '')])) ai_err(409, "A receita $rid foi retirada: publica uma versão nova");
+                ai_recipe_publish($pdo, $rid, $uid);
+                $r = ai_recipe_latest($pdo, $rid);
+            }
+            return json_decode($r['manifest'], true)['recipe'];
+        }];
+}
+function ai_su_ctx(PDO $pdo): array {
+    return ['paused' => ai_setting($pdo, 'updates_paused') === '1', 'recipe' => fn(string $rid) => ai_recipe_latest($pdo, $rid),
+            'pkg' => function (string $n) use ($pdo) { $p = ai_pkg_targets($pdo)[$n] ?? null; return $p ? ['version' => $p['version'], 'sha' => $p['manifest_sha']] : null; }];
 }
 function ai_recipes_public(PDO $pdo, array $names): array {
     $rows = $pdo->query("SELECT id, rid, version, title, manifest, manifest_sha, status, checks_json, created_by, created_at FROM aiimg_recipes")->fetchAll();
@@ -3197,6 +3283,10 @@ if (in_array($action, AI_GD_ACTIONS, true)) {
     try { ai_json(ai_gd_api($pdo, $action, $method, $uid, $isAdmin, ai_names($pdo), $method === 'POST' ? ai_body() : [], $_GET, ai_md_deps($pdo, $uid, $isAdmin))); }
     catch (AiPjError $e) { ai_err($e->getCode(), $e->getMessage()); }
 }
+if (in_array($action, AI_SU_ACTIONS, true)) {
+    try { ai_json(ai_su_api($pdo, $action, $method, $uid, $isAdmin, ai_names($pdo), $method === 'POST' ? ai_body() : [], ai_su_deps($pdo, $uid, $isAdmin))); }
+    catch (AiPjError $e) { ai_err($e->getCode(), $e->getMessage()); }
+}
 if (in_array($action, AI_MR_ACTIONS, true)) {
     try { ai_json(ai_mr_api($pdo, $action, $method, $uid, $isAdmin, $method === 'POST' ? ai_body() : [], $_GET, ai_names($pdo))); }
     catch (AiPjError $e) { ai_err($e->getCode(), $e->getMessage()); }
@@ -3434,31 +3524,9 @@ switch ($action) {
         ai_json(['ok' => true]);
     }
     // ── pacotes (admins) ──
-    case 'package_create': {
+    case 'package_create':
         $POST(); ai_need_admin($isAdmin);
-        [$meta, $files] = ai_disk_package((string)($in['name'] ?? ''));
-        $name = $meta['name'];
-        $ver = $meta['version'];
-        $st = $pdo->prepare("SELECT version FROM aiimg_packages WHERE name=?");
-        $st->execute([$name]);
-        foreach ($st->fetchAll(PDO::FETCH_COLUMN) as $v)
-            if (version_compare($ver, $v, '<=')) ai_err(409, "A versão no disco (v$ver) não é maior que a v$v do pacote $name. Sobe version em packages/$name/package.json.");
-        $checks = ai_package_checks($meta, $files, AI_ASSETS . "packages/$name/");
-        if ($bad = ai_checks_failed($checks)) ai_json(['error' => "O pacote $name v$ver não foi criado: falhou nas verificações.\n- " . implode("\n- ", $bad), 'checks' => $checks], 422);
-        if (ai_disk_package($name)[1] !== $files) ai_err(409, 'Os ficheiros do pacote mudaram durante as verificações. Tenta de novo.');
-        $manifest = ai_build_package_manifest($meta, $files);
-        $pdo->beginTransaction();
-        $pdo->prepare("INSERT INTO aiimg_packages (name, version, manifest, manifest_sha, signature, notes, created_by, checks_json) VALUES (?,?,?,?,?,?,?,?)")
-            ->execute([$name, $ver, $manifest, hash('sha256', $manifest), ai_sign($manifest), ai_str($in['notes'] ?? '', 5000), $uid, json_encode($checks, JSON_UNESCAPED_UNICODE)]);
-        $pid = (int)$pdo->lastInsertId();
-        $ins = $pdo->prepare("INSERT INTO aiimg_package_files (package_id, name, sha256, content) VALUES (?,?,?,?)");
-        foreach ($files as $n => $c) {
-            $ins->bindValue(1, $pid, PDO::PARAM_INT); $ins->bindValue(2, $n); $ins->bindValue(3, hash('sha256', $c)); $ins->bindValue(4, $c, PDO::PARAM_LOB);
-            $ins->execute();
-        }
-        $pdo->commit();
-        ai_json(['ok' => true, 'id' => $pid, 'name' => $name, 'version' => $ver]);
-    }
+        ai_json(ai_package_create($pdo, (string)($in['name'] ?? ''), (string)($in['notes'] ?? ''), $uid));
     case 'package_approve':
     case 'package_reactivate':
     case 'package_retire': {
@@ -3468,15 +3536,7 @@ switch ($action) {
         $p = $st->fetch();
         if (!$p) ai_err(404, 'Pacote não encontrado');
         if ($action === 'package_approve') {
-            if ($p['status'] !== 'draft') ai_err(409, 'Só pacotes em rascunho podem ser aprovados');
-            $ck = $p['checks_json'] ? json_decode($p['checks_json'], true) : null;
-            if (is_array($ck) && ($bad = ai_checks_failed($ck))) ai_err(409, 'O pacote falhou nas verificações: ' . implode('; ', $bad));
-            $pf = [];
-            $st = $pdo->prepare("SELECT name, content FROM aiimg_package_files WHERE package_id=?");
-            $st->execute([$p['id']]);
-            foreach ($st->fetchAll() as $f) $pf[$f['name']] = $f['content'];
-            if ($e = ai_stored_problem($p['manifest'], $p['signature'], $pf)) ai_err(409, "O pacote não pode ser aprovado: $e");
-            $pdo->prepare("UPDATE aiimg_packages SET status='approved', approved_by=?, approved_at=NOW() WHERE id=?")->execute([$uid, $p['id']]);
+            ai_package_approve($pdo, $p, $uid);
         } elseif ($action === 'package_reactivate') {   // retirado → rascunho (volta a precisar de aprovação)
             if ($p['status'] !== 'retired') ai_err(409, 'Só pacotes retirados podem ser reactivados');
             $pdo->prepare("UPDATE aiimg_packages SET status='draft', approved_by=NULL, approved_at=NULL WHERE id=? AND status='retired'")->execute([$p['id']]);
@@ -3492,25 +3552,9 @@ switch ($action) {
     }
 
     // ── Installation Manager ──
-    case 'recipe_publish': {   // receita do disco → versão assinada e imutável
+    case 'recipe_publish':   // receita do disco → versão assinada e imutável
         $POST(); ai_need_admin($isAdmin);
-        $rid = (string)($in['rid'] ?? '');
-        if (!preg_match(AI_RECIPE_ID, $rid) || !is_file($f = AI_ASSETS . "recipes/$rid.json")) ai_err(404, 'Receita não encontrada em assets/aiimage/recipes/');
-        $text = (string)file_get_contents($f);
-        $r = json_decode($text, true);
-        $ver = is_array($r) ? (string)($r['version'] ?? '') : '';
-        $st = $pdo->prepare("SELECT version FROM aiimg_recipes WHERE rid=?");
-        $st->execute([$rid]);
-        foreach ($st->fetchAll(PDO::FETCH_COLUMN) as $v)
-            if (version_compare($ver, $v, '<=')) ai_err(409, "A versão no disco (v$ver) não é maior que a v$v já publicada. Sobe version em recipes/$rid.json.");
-        $checks = ai_recipe_checks($text, $f);
-        if ($bad = ai_checks_failed($checks)) ai_json(['error' => "A receita $rid v$ver não foi publicada: falhou nas verificações.\n- " . implode("\n- ", $bad), 'checks' => $checks], 422);
-        if ((string)file_get_contents($f) !== $text) ai_err(409, 'A receita mudou durante as verificações. Tenta de novo.');
-        $manifest = ai_build_recipe_manifest($r);
-        $pdo->prepare("INSERT INTO aiimg_recipes (rid, version, title, manifest, manifest_sha, signature, created_by, checks_json) VALUES (?,?,?,?,?,?,?,?)")
-            ->execute([$rid, $ver, ai_str($r['title'], 120), $manifest, hash('sha256', $manifest), ai_sign($manifest), $uid, json_encode($checks, JSON_UNESCAPED_UNICODE)]);
-        ai_json(['ok' => true, 'id' => (int)$pdo->lastInsertId(), 'rid' => $rid, 'version' => $ver]);
-    }
+        ai_json(ai_recipe_publish($pdo, (string)($in['rid'] ?? ''), $uid));
     case 'recipe_retire': {
         $POST(); ai_need_admin($isAdmin);
         $pdo->prepare("UPDATE aiimg_recipes SET status='retired' WHERE id=?")->execute([(int)($in['id'] ?? 0)]);

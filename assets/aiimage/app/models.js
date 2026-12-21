@@ -4,7 +4,7 @@
 (function () {
   'use strict';
   const A = window.AIIMG, esc = A.esc;
-  let el = null, D = null, tab = 'registry', sel = null, timer = null, msg = null, test = {cmd: null, last: null}, cmds = null, busy = false;
+  let el = null, D = null, tab = 'registry', sel = null, timer = null, msg = null, test = {cmd: null, last: null}, cmds = null, busy = false, SU = [];
   const ST = {absent: ['secondary', 'não instalado'], installing: ['info text-dark', 'a instalar…'], installed: ['secondary', 'instalado'], loading: ['warning text-dark', 'a carregar…'],
               loaded: ['success', 'carregado'], unloading: ['warning text-dark', 'a descarregar…'], failed: ['danger', 'falhou']};
   const VS = {draft: ['secondary', 'rascunho'], approved: ['success', 'aprovada'], retired: ['dark', 'retirada']};
@@ -19,7 +19,7 @@
     {k: 'vits16', name: 'ViT-S/16 (LVD-1689M)', dims: 384, vram: 2048, d: 'lvd1689m'}, {k: 'vits16plus', name: 'ViT-S+/16 (LVD-1689M)', dims: 384, vram: 2048, d: 'lvd1689m'},
     {k: 'vitb16', name: 'ViT-B/16 (LVD-1689M)', dims: 768, vram: 3072, d: 'lvd1689m'}, {k: 'vitl16', name: 'ViT-L/16 (LVD-1689M)', dims: 1024, vram: 6144, d: 'lvd1689m'},
     {k: 'vith16plus', name: 'ViT-H+/16 (LVD-1689M)', dims: 1280, vram: 10240, d: 'lvd1689m'}, {k: 'vitl16', name: 'ViT-L/16 satélite (SAT-493M)', dims: 1024, vram: 6144, d: 'sat493m', sat: true}];
-  const DINO_HINT = 'Os <code>sha256</code> <code>&lt;sha256&gt;</code> e <code>size: 0</code> são <b>marcadores</b>: o PK só aceita manifestos com os pesos reais. Mais simples: fecha isto e usa <b>«Enviar pesos do computador»</b> (envia os ficheiros para o MinIO pelo PK, calcula o SHA-256 e abre este editor já preenchido). Alternativa: ficheiros já numa pasta do servidor GPU → Servidores → <b>Importar pesos</b> e cola aqui o bloco <code>weights</code>.';
+  const DINO_HINT = 'Os <code>sha256</code> <code>&lt;sha256&gt;</code> e <code>size: 0</code> são <b>marcadores</b>: o PK só aceita manifestos com os pesos reais. Mais simples: fecha isto e usa <b>«Enviar pesos e activar»</b> (envia os ficheiros, preenche o manifesto e instala tudo). Alternativa: ficheiros já numa pasta do servidor GPU → Servidores → <b>Importar pesos</b> e cola aqui o bloco <code>weights</code>.';
   function dinoManifest(d) {
     const id = 'dinov3-' + d.k + (d.sat ? '-sat' : ''), repo = `facebook/dinov3-${d.k}-pretrain-${d.d}`, ref = f => `ai-models/models/${id}/1.0/${f}`;
     return {id, version: '1.0', name: 'DINOv3 ' + d.name,
@@ -53,7 +53,7 @@
   };
 
   async function load(quiet) {
-    try { D = await A.api('mr_list'); if (!sel || !D.servers.some(s => s.id === sel)) sel = (D.servers.find(s => s.supported) || D.servers[0] || {}).id || null; }
+    try { await A.lib('models_setup', 'models'); [D, SU] = await Promise.all([A.api('mr_list'), A.api('ms_list').then(r => r.setups || [])]); if (!sel || !D.servers.some(s => s.id === sel)) sel = (D.servers.find(s => s.supported) || D.servers[0] || {}).id || null; }
     catch (e) { if (!quiet) { el.innerHTML = `<div class="alert alert-danger">${esc(e.message)}</div>`; } return; }
     if (!document.querySelector('#aiModal.show') && !busy && (tab !== 'test' || !el.querySelector('#tModel'))) draw();
   }
@@ -87,6 +87,7 @@
       <ul class="nav nav-tabs mb-3">${[['registry', 'Registo'], ['servers', 'Servidores'], ['test', 'Testar'], ['cmds', 'Pedidos']].map(([k, l]) =>
         `<li class="nav-item"><a class="nav-link ${tab === k ? 'active' : ''}" href="#" data-tab="${k}">${l}</a></li>`).join('')}</ul>
       ${msg ? `<div class="alert alert-${msg.ok ? 'success' : 'danger'} small py-2">${esc(msg.t)}</div>` : ''}
+      ${tab === 'registry' || tab === 'servers' ? window.AIIMG_MS.cards(SU, D.is_admin) : ''}
       <div id="mrBody"></div>`;
     drawBody();
   }
@@ -109,21 +110,23 @@
         ${m.versions.slice().reverse().map(v => `<tr><td><b>${esc(v.version)}</b></td><td><span class="badge bg-${VS[v.status][0]}">${VS[v.status][1]}</span></td>
           <td>${(v.tasks || []).map(t => `<span class="badge bg-light text-dark border">${esc(t)}</span>`).join(' ')}</td><td>${esc(v.license || '—')}</td><td>${esc(v.runtime)}</td>
           <td>${v.gpu ? 'GPU · ' + mb(v.vram_mb) : 'CPU'}</td><td>${bytes(v.size)}</td>
-          <td class="text-end text-nowrap"><button class="btn btn-sm btn-outline-secondary" data-view="${esc(v.model_id)}|${esc(v.version)}">Manifesto</button>
+          <td class="text-end text-nowrap">${D.is_admin && v.status !== 'retired' ? `<button class="btn btn-sm btn-success" data-act="${esc(v.model_id)}|${esc(v.version)}">Activar…</button> ` : ''}<button class="btn btn-sm btn-outline-secondary" data-view="${esc(v.model_id)}|${esc(v.version)}">Manifesto</button>
           ${D.is_admin && v.status === 'draft' ? `<button class="btn btn-sm btn-outline-primary" data-edit="${esc(v.model_id)}|${esc(v.version)}">Editar</button> <button class="btn btn-sm btn-success" data-approve="${esc(v.model_id)}|${esc(v.version)}">Aprovar</button>` : ''}
           ${D.is_admin && v.status === 'approved' ? `<button class="btn btn-sm btn-outline-danger" data-retire="${esc(v.model_id)}|${esc(v.version)}">Retirar</button>` : ''}
           ${D.is_admin && v.status === 'retired' ? `<button class="btn btn-sm btn-outline-success" data-react="${esc(v.model_id)}|${esc(v.version)}">Reactivar</button>` : ''}</td></tr>`).join('')}
         </tbody></table></div>`).join('');
-    return `${D.is_admin ? `<div class="mb-3"><button class="btn btn-sm btn-primary" id="mrNew"><i class="bi bi-plus-lg"></i> Novo modelo</button>
+    return `${D.is_admin ? `<div class="mb-3"><div class="btn-group btn-group-sm me-1"><button class="btn btn-success dropdown-toggle" data-bs-toggle="dropdown" id="mrUp"><i class="bi bi-cloud-upload"></i> Enviar pesos e activar</button>
+          <ul class="dropdown-menu">${DINO.map((d, i) => `<li><a class="dropdown-item" href="#" data-upw="${i}">DINOv3 ${esc(d.name)}</a></li>`).join('')}<li><hr class="dropdown-divider"></li>
+            <li><a class="dropdown-item" href="#" data-sam="up">SAM 3</a></li><li><a class="dropdown-item" href="#" data-gd="up">Grounding DINO</a></li><li><hr class="dropdown-divider"></li>
+            <li><a class="dropdown-item" href="#" data-upw="x">Outro modelo (só envia os pesos)</a></li></ul></div>
+        <button class="btn btn-sm btn-outline-primary" id="mrNew"><i class="bi bi-plus-lg"></i> Novo modelo</button>
         <div class="btn-group btn-group-sm ms-1"><button class="btn btn-outline-primary dropdown-toggle" data-bs-toggle="dropdown"><i class="bi bi-stars"></i> Novo modelo DINOv3</button>
           <ul class="dropdown-menu">${DINO.map((d, i) => `<li><a class="dropdown-item" href="#" data-dino="${i}">${esc(d.name)} <span class="ai-meta">${d.dims} dim.</span></a></li>`).join('')}</ul></div>
-        <div class="btn-group btn-group-sm ms-1"><button class="btn btn-outline-success dropdown-toggle" data-bs-toggle="dropdown"><i class="bi bi-cloud-upload"></i> Enviar pesos do computador</button>
-          <ul class="dropdown-menu">${DINO.map((d, i) => `<li><a class="dropdown-item" href="#" data-upw="${i}">${esc(d.name)}</a></li>`).join('')}<li><hr class="dropdown-divider"></li><li><a class="dropdown-item" href="#" data-upw="x">Outro modelo (manifesto genérico)</a></li></ul></div>
         <div class="btn-group btn-group-sm ms-1"><button class="btn btn-outline-primary dropdown-toggle" data-bs-toggle="dropdown"><i class="bi bi-scissors"></i> SAM 3</button>
-          <ul class="dropdown-menu"><li><a class="dropdown-item" href="#" data-sam="new">Novo modelo SAM 3</a></li><li><a class="dropdown-item" href="#" data-sam="up">Enviar pesos do computador</a></li><li><a class="dropdown-item" href="#" data-sam="lic">Licença e requisitos</a></li></ul></div>
+          <ul class="dropdown-menu"><li><a class="dropdown-item" href="#" data-sam="new">Novo modelo SAM 3</a></li><li><a class="dropdown-item" href="#" data-sam="up">Enviar pesos e activar</a></li><li><a class="dropdown-item" href="#" data-sam="lic">Licença e requisitos</a></li></ul></div>
         <button class="btn btn-sm btn-outline-secondary ms-1" data-sam="perf"><i class="bi bi-speedometer2"></i> Desempenho SAM 3</button>
         <div class="btn-group btn-group-sm ms-1"><button class="btn btn-outline-primary dropdown-toggle" data-bs-toggle="dropdown"><i class="bi bi-binoculars"></i> Grounding DINO</button>
-          <ul class="dropdown-menu"><li><a class="dropdown-item" href="#" data-gd="new">Novo modelo Grounding DINO</a></li><li><a class="dropdown-item" href="#" data-gd="up">Enviar pesos do computador</a></li><li><a class="dropdown-item" href="#" data-gd="lic">Licença e requisitos</a></li></ul></div>
+          <ul class="dropdown-menu"><li><a class="dropdown-item" href="#" data-gd="new">Novo modelo Grounding DINO</a></li><li><a class="dropdown-item" href="#" data-gd="up">Enviar pesos e activar</a></li><li><a class="dropdown-item" href="#" data-gd="lic">Licença e requisitos</a></li></ul></div>
         <button class="btn btn-sm btn-outline-secondary ms-1" data-gd="perf"><i class="bi bi-speedometer2"></i> Desempenho Grounding DINO</button>
         <button class="btn btn-sm btn-outline-secondary ms-1" id="mrGuide"><i class="bi bi-signpost-split"></i> Guia passo a passo DINOv3</button>
         <span class="ai-meta ms-2">Aprovar assina o manifesto (imutável); mudanças = versão nova.</span></div>` : '<div class="ai-meta mb-3">Só os administradores definem e aprovam modelos.</div>'}
@@ -131,13 +134,14 @@
   }
   // Guia passo a passo para pôr o DINOv3 a funcionar (licença → pesos → pacote/receita → importar → manifesto → aprovar → instalar → usar)
   // envio dos pesos do computador para o MinIO (models_upload.js) e abertura do editor com o bloco `weights` já preenchido
+  const activate = o => window.AIIMG_MS.dialog(Object.assign({servers: D.servers, sel, onDone: t => { msg = {ok: true, t}; tab = 'registry'; load(); }}, o));
   async function uploadWeights(i) {
+    if (i != null) return activate({manifest: dinoManifest(DINO[i]), title: 'DINOv3 ' + DINO[i].name});
     try { await A.lib('models_upload', 'models'); } catch (e) { msg = {ok: false, t: e.message}; return draw(); }
-    const d = i == null ? null : DINO[i], base = d ? dinoManifest(d) : null;
-    window.AIIMG_MU.dialog({model_id: base?.id || '', version: '1.0', onDone: (weights, mid, ver) => {
-      const m = base ? JSON.parse(JSON.stringify(base)) : JSON.parse(JSON.stringify(TEMPLATE));
+    window.AIIMG_MU.dialog({model_id: '', version: '1.0', onDone: (weights, mid, ver) => {
+      const m = JSON.parse(JSON.stringify(TEMPLATE));
       m.id = mid; m.version = ver; m.weights = weights;
-      editor(m, base ? 'Novo modelo DINOv3' : 'Novo modelo', 'Pesos enviados para o MinIO e SHA-256 já calculados. Confirma o resto do manifesto, valida e guarda o rascunho; depois aprova e instala no servidor GPU (separador Servidores): ele descarrega os pesos do MinIO sozinho.');
+      editor(m, 'Novo modelo', 'Pesos enviados para o MinIO e SHA-256 já calculados. Confirma o resto do manifesto, valida e guarda o rascunho; depois aprova e instala no servidor GPU (separador Servidores): ele descarrega os pesos do MinIO sozinho.');
     }});
   }
   function dinoGuide() {
@@ -149,16 +153,10 @@
       ${step(1, 'Aceitar a licença e obter os pesos', `Lê a ${lnk('https://github.com/facebookresearch/dinov3/blob/main/LICENSE.md', 'DINOv3 License')} (confirma se o teu uso é permitido; o texto não fala explicitamente de uso comercial) e pede acesso ao modelo:
         ${lnk('https://github.com/facebookresearch/dinov3', 'repositório oficial (README com o formulário de download da Meta)')} · ${DINO.filter(d => !d.sat).map(d => lnk('https://huggingface.co/facebook/dinov3-' + d.k + '-pretrain-' + d.d, d.k)).join(' · ')}.<br>No Hugging Face tens de estar autenticado e aceitar as condições na página do modelo.`)}
       ${step(2, 'Descarregar os ficheiros do modelo', `Pelo Hugging Face (depois de aceitares as condições) ou pelo link da Meta, para <b>o teu computador</b>. Precisas de pelo menos <code>config.json</code>, <code>preprocessor_config.json</code> e <code>model.safetensors</code>. (Alternativa em linha de comandos, em qualquer máquina: ${cmd('huggingface-cli download facebook/dinov3-vitb16-pretrain-lvd1689m --local-dir ~/dinov3-vitb16')})`)}
-      ${step(3, 'Enviar os pesos para o MinIO (pelo PK)', `Os ficheiros vão do browser para <code>ai-models</code> através do PK (sem tocar no servidor GPU) e o SHA-256 é calculado aqui; no fim o manifesto abre já com o bloco <code>weights</code> preenchido. Escolhe a variante:
+      ${step(3, 'Enviar os pesos e activar', `Escolhe a variante, os ficheiros e os servidores, e aceita a licença. O PK envia os pesos para o MinIO, publica o pacote e as receitas, aprova o modelo e instala tudo nos servidores; acompanhas cada etapa nesta página.
         <div class="mt-1 d-flex flex-wrap gap-1">${DINO.map((d, i) => `<button class="btn btn-sm btn-success" data-g="upw" data-i="${i}"><i class="bi bi-cloud-upload"></i> ${esc(d.name)}</button>`).join('')}</div>
-        <div class="ai-meta mt-1">Alternativa: se os ficheiros já estão numa pasta do servidor GPU, usa <a href="#" data-g="import">Importar pesos…</a> (Servidores).</div>`)}
-      ${step(4, 'Instalar o pacote pkdino e a receita dinov3 no servidor GPU', `Em Agent Updates, cria, aprova e publica o pacote <code>pkdino</code>; depois, em Installations, executa (simulação → aprovação → instalação) a receita <code>dinov3</code> (transformers, FAISS, numpy e UMAP).
-        <div class="mt-1"><a class="btn btn-sm btn-outline-primary" href="#/updates" data-close>Agent Updates</a> <a class="btn btn-sm btn-outline-primary" href="#/installations" data-close>Installations</a></div>`)}
-      ${step(5, 'Criar o modelo no Registo', `Se enviaste os pesos no passo 3, o manifesto já abriu preenchido: valida e guarda o rascunho. Se não, escolhe a variante e cola o bloco <code>weights</code>.
-        <div class="mt-1 d-flex flex-wrap gap-1">${DINO.map((d, i) => `<button class="btn btn-sm btn-outline-primary" data-g="new" data-i="${i}">${esc(d.name)}</button>`).join('')}</div>`)}
-      ${step(6, 'Aprovar e instalar no servidor GPU', `Um administrador aprova o modelo (aprovar = aceitar a licença; o manifesto fica assinado e imutável). Depois, em Servidores, «Instalar» no servidor GPU: ele descarrega os pesos do MinIO e confere o SHA-256 automaticamente; se quiseres, carrega-o em memória.
-        <div class="mt-1"><button class="btn btn-sm btn-outline-primary" data-g="tab" data-t="servers">Ir para Servidores</button></div>`)}
-      ${step(7, 'Usar no Data Explorer', `Em «Pesquisa visual» calcula embeddings do dataset e cria um índice; depois pesquisa por exemplos, procura duplicados e clusters, ou abre o «Mapa de embeddings».
+        <div class="ai-meta mt-1">Alternativa: se os ficheiros já estão numa pasta do servidor GPU, usa <a href="#" data-g="import">Importar pesos…</a> (Servidores), cria o modelo com <a href="#" data-g="new" data-i="0">o manifesto</a> e carrega em «Activar…».</div>`)}
+      ${step(4, 'Usar no Data Explorer', `Em «Pesquisa visual» calcula embeddings do dataset e cria um índice; depois pesquisa por exemplos, procura duplicados e clusters, ou abre o «Mapa de embeddings».
         <div class="mt-1"><a class="btn btn-sm btn-primary" href="#/explorer" data-close>Abrir o Data Explorer</a></div>`)}`, 'lg');
     mb.onclick = ev => {
       if (ev.target.closest('a[data-close]')) { A.closeModal(); return; }
@@ -167,7 +165,7 @@
       const k = g.dataset.g;
       if (k === 'import') { ev.preventDefault(); A.closeModal(); importDialog(); }
       else if (k === 'upw') { A.closeModal(); uploadWeights(+g.dataset.i); }
-      else if (k === 'new') { A.closeModal(); editor(dinoManifest(DINO[+g.dataset.i]), 'Novo modelo DINOv3', DINO_HINT); }
+      else if (k === 'new') { ev.preventDefault(); A.closeModal(); editor(dinoManifest(DINO[+g.dataset.i]), 'Novo modelo DINOv3', DINO_HINT); }
       else if (k === 'tab') { A.closeModal(); tab = g.dataset.t; draw(); }
     };
   }
@@ -351,7 +349,7 @@
   function verifyHtml(r) { return `<ul class="small mb-0 list-unstyled">${(r.checks || []).map(c => `<li class="${c.ok ? 'text-success' : 'text-danger'}">${c.ok ? '✔' : '✖'} ${esc(c.name)}: ${esc(c.msg)}</li>`).join('')}</ul>`; }
 
   // SAM 3 (pacote pksam3): manifesto de exemplo, envio de pesos, licença e desempenho (models_sam3.js)
-  const SAM_HINT = 'Pesos do SAM 3 (<code>facebook/sam3</code>): acesso com aprovação no Hugging Face e <b>SAM License</b> (uso comercial não referido: <code>commercial: null</code>). A lista de <code>weights</code> tem de reflectir a pasta descarregada; os <code>sha256</code> são marcadores: usa «Enviar pesos do computador» para os preencher. <b>Aprovar o manifesto = aceitar a licença.</b>';
+  const SAM_HINT = 'Pesos do SAM 3 (<code>facebook/sam3</code>): acesso com aprovação no Hugging Face e <b>SAM License</b> (uso comercial não referido: <code>commercial: null</code>). A lista de <code>weights</code> tem de reflectir a pasta descarregada; os <code>sha256</code> são marcadores: usa «Enviar pesos e activar» para os preencher. <b>Aprovar o manifesto = aceitar a licença.</b>';
   async function samAction(k) {
     try { await A.lib('models_sam3', 'models'); } catch (e) { msg = {ok: false, t: e.message}; return draw(); }
     const S = window.AIIMG_SAM3;
@@ -362,15 +360,12 @@
       if (k === 'lic') return A.modal('SAM 3 — licença e requisitos', `<div class="small">${SAM_HINT}<ul class="mt-2"><li>Licença: «SAM License» (Meta, actualizada em 19/11/2025): uso, cópia, distribuição e obras derivadas permitidos sob o acordo; sem engenharia inversa; usos proibidos (militar, nuclear, espionagem, armas, ITAR); citar em publicações; sem garantias.</li>
         <li>Requisitos oficiais: Python ≥ 3.12, PyTorch ≥ 2.7, GPU CUDA ≥ 12.6 (backend «official»); o backend «transformers» (por omissão) usa <code>Sam3Model</code>/<code>Sam3TrackerModel</code>.</li><li>VRAM, versão mínima do transformers e ficheiros de pesos não vêm indicados nas páginas oficiais: mede-se em Desempenho e acerta-se o manifesto. Modelo com ~848 M de parâmetros.</li>
         <li>Instala a receita <b>sam3</b> (Installations) e o pacote <b>pksam3</b> (Agent Updates → Criar pacote → Aprovar).</li></ul></div>`);
-      if (k === 'up') {
-        await A.lib('models_upload', 'models');
-        window.AIIMG_MU.dialog({model_id: m.id, version: m.version, onDone: (weights, mid, ver) => { const x = JSON.parse(JSON.stringify(m)); x.id = mid; x.version = ver; x.weights = weights; editor(x, 'Novo modelo SAM 3', 'Pesos enviados para o MinIO. Confirma o manifesto, valida e guarda o rascunho; depois aprova (= aceitar a licença) e instala no servidor GPU.'); }});
-      }
+      if (k === 'up') return activate({manifest: m, title: 'SAM 3'});
     } catch (e) { msg = {ok: false, t: e.message}; draw(); }
   }
 
   // Grounding DINO (pacote pkgrounding): manifesto de exemplo, envio de pesos, licença e desempenho (models_grounding.js)
-  const GD_HINT = 'Pesos do Grounding DINO (<code>IDEA-Research/grounding-dino-tiny</code>, Apache-2.0 no cartão do modelo; o README do GitHub não indica licença separada para os checkpoints: <code>commercial: null</code>). A lista de <code>weights</code> tem de reflectir a pasta descarregada (modelo, config, tokenizer); os <code>sha256</code> são marcadores: usa «Enviar pesos do computador» para os preencher. <b>Aprovar o manifesto = aceitar a licença.</b>';
+  const GD_HINT = 'Pesos do Grounding DINO (<code>IDEA-Research/grounding-dino-tiny</code>, Apache-2.0 no cartão do modelo; o README do GitHub não indica licença separada para os checkpoints: <code>commercial: null</code>). A lista de <code>weights</code> tem de reflectir a pasta descarregada (modelo, config, tokenizer); os <code>sha256</code> são marcadores: usa «Enviar pesos e activar» para os preencher. <b>Aprovar o manifesto = aceitar a licença.</b>';
   async function gdAction(k) {
     try { await A.lib('models_grounding', 'models'); } catch (e) { msg = {ok: false, t: e.message}; return draw(); }
     const S = window.AIIMG_GD;
@@ -382,10 +377,7 @@
         <li>Backend «transformers» (por omissão): <code>AutoModelForZeroShotObjectDetection</code>; backend «official»: repositório <code>IDEA-Research/GroundingDINO</code> (compilação com CUDA_HOME; <code>params.config</code> e <code>params.checkpoint</code> dentro da pasta do modelo).</li>
         <li>O prompt tem no máximo 256 tokens (o PK limita a 32 frases / 800 caracteres). VRAM e versões mínimas não vêm indicadas: mede-se em Desempenho (~0,2 B de parâmetros no tiny).</li>
         <li>Instala a receita <b>groundingdino</b> (Installations) e o pacote <b>pkgrounding</b> (Agent Updates → Criar pacote → Aprovar). As detecções são sempre propostas por validar.</li></ul></div>`);
-      if (k === 'up') {
-        await A.lib('models_upload', 'models');
-        window.AIIMG_MU.dialog({model_id: m.id, version: m.version, onDone: (weights, mid, ver) => { const x = JSON.parse(JSON.stringify(m)); x.id = mid; x.version = ver; x.weights = weights; editor(x, 'Novo modelo Grounding DINO', 'Pesos enviados para o MinIO. Confirma o manifesto, valida e guarda o rascunho; depois aprova (= aceitar a licença) e instala no servidor GPU.'); }});
-      }
+      if (k === 'up') return activate({manifest: m, title: 'Grounding DINO'});
     } catch (e) { msg = {ok: false, t: e.message}; draw(); }
   }
 
@@ -402,6 +394,8 @@
     const t = ev.target.closest('a[data-tab],button'); if (!t) return;
     if (t.dataset.tab) { ev.preventDefault(); tab = t.dataset.tab; msg = null; if (tab === 'cmds') cmds = null; draw(); if (tab === 'test') testPrepare(); return; }
     const sp = s => s.split('|');
+    if (t.dataset.ms) { try { await A.api(t.dataset.ms, {id: +t.dataset.id}); msg = null; } catch (e) { msg = {ok: false, t: e.message}; } return load(); }
+    if (t.dataset.act) { const [i, v] = sp(t.dataset.act), m = await manifestOf(i, v); return activate({model_id: i, version: v, title: `${m.name} ${v}`, license: m.license}); }
     if (t.id === 'mrNew') return editor(TEMPLATE, 'Novo modelo');
     if (t.dataset.newver) { const m = D.models.find(x => x.model_id === t.dataset.newver), v = m.versions[m.versions.length - 1];
       const man = JSON.parse(JSON.stringify(await manifestOf(v.model_id, v.version))); man.version = ''; return editor(man, 'Nova versão de ' + m.name); }

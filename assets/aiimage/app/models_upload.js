@@ -127,5 +127,5 @@
     };
   }
 
-  window.AIIMG_MU = {dialog, sha256File, Sha256};
+  window.AIIMG_MU = {dialog, sha256File, uploadFile, Sha256};
 })();

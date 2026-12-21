@@ -179,12 +179,17 @@ ok($c === 200 && count($r['comments']) >= 2 && $r['can_comment'] === false, 'o l
 [$c, $r] = call(VIEW, 'wf_provenance', [], $VQ + ['sha256' => $sha($P3)]);
 $m1 = array_values(array_filter($r['annotations'], fn($a) => $a['id'] === 'm1'))[0];
 ok($c === 200 && $m1['created']['origin'] === 'model' && $m1['created']['model'] === 'yolo' && $m1['corrected'] !== [] && $m1['corrected'][0]['by'] === 'eva', 'origem: criada pelo modelo, adoptada/corrigida por eva');
-$a1p = array_values(array_filter(call(VIEW, 'wf_provenance', [], $VQ + ['sha256' => $sha($I[0])])[1]['annotations'], fn($a) => $a['id'] === 'a2'))[0];
-ok($a1p['created']['by'] === 'eva' && $a1p['validated'] === null, 'origem: a2 criada por eva e a validação anterior perdeu-se com a edição posterior');
+$a2 = fn() => array_values(array_filter(call(VIEW, 'wf_provenance', [], $VQ + ['sha256' => $sha($I[0])])[1]['annotations'], fn($a) => $a['id'] === 'a2'))[0];
+ok($a2()['validated']['by'] === 'carla', 'origem: acrescentar outra anotação à imagem não tira a validação da a2');
+$sv = call(ANN, 'as_save', $VQ + ['sha256' => $sha($I[0]), 'base' => call(ANN, 'as_image', [], $VQ + ['sha256' => $sha($I[0])])[1]['state'], 'width' => 200, 'height' => 150, 'upsert' => [['id' => 'a2', 'type' => 'bbox', 'class' => ['id' => 1], 'bbox' => ['x' => 80, 'y' => 90, 'w' => 30, 'h' => 20]]]]);
+$a1p = $a2();
+ok($sv[0] === 200 && $a1p['created']['by'] === 'eva' && $a1p['corrected'] !== [] && $a1p['validated'] === null, 'origem: a2 criada por eva e a validação anterior perdeu-se com a edição posterior');
 
 // ── indicadores ──
 [$c, $r] = call(VIEW, 'wf_metrics', [], $VQ);
 ok($c === 200 && $r['images'] === 10 && $r['tasked'] === 8 && $r['tasks']['open'] === 2 && array_sum($r['states']) === 8, 'indicadores: imagens, em tarefas, tarefas abertas');
+$st = array_map('intval', $pdo->query("SELECT w.state, COUNT(*) FROM aiimg_wf_items w JOIN aiimg_wf_tasks t ON t.id=w.task_id WHERE w.dataset_id=$D AND t.status='open' GROUP BY w.state")->fetchAll(PDO::FETCH_KEY_PAIR));
+ok(array_keys($r['states']) === array_keys(AI_WF_STATES) && array_filter($r['states']) == $st && !array_filter($r['states'], 'is_string'), 'indicadores: contagem por estado (números, não os nomes dos estados)');
 ok($r['quality']['decided_images'] >= 1 && $r['quality']['returned_images'] >= 1 && $r['quality']['proposals']['rejected'] === 1, 'indicadores: qualidade (devolvidas, propostas rejeitadas)');
 ok(call(OUT, 'wf_metrics', [], $VQ)[0] === 404, 'indicadores: fora do projecto 404');
 
@@ -193,7 +198,9 @@ ok(call(OUT, 'wf_metrics', [], $VQ)[0] === 404, 'indicadores: fora do projecto 4
 ok($c === 200 && $r['ready'] === false && $r['blockers'] !== [], 'prontidão: há imagens por aprovar');
 [$c] = call(ANN, 'wf_publish', $VQ + ['notes' => 'x']);
 ok($c === 403, 'quem não tem «publicar» não publica');
-[$c, $r] = call(RES, 'wf_publish', $VQ + ['notes' => 'x']);
+[$c] = call(RES, 'wf_publish', $VQ + ['notes' => 'x']);
+ok($c === 403, 'um investigador também não, por omissão');
+[$c, $r] = call(MGR, 'wf_publish', $VQ + ['notes' => 'x']);
 ok($c === 409 && str_contains(json_encode($r), 'revis'), 'publicar sem a revisão completa é recusado (409)');
 $before = $n("SELECT COUNT(*) FROM aiimg_ds_versions WHERE dataset_id=$D AND status='published'");
 ok($before === 0, 'nenhuma versão publicada ainda');

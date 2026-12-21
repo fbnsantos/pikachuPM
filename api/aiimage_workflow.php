@@ -920,7 +920,7 @@ function ai_wf_api(PDO $pdo, string $action, string $method, int $uid, bool $isA
         if ($vid) { $v = ai_pj_row($pdo, "SELECT dataset_id FROM aiimg_ds_versions WHERE id=?", [$vid]); if (!$v) ai_pj_fail(404, 'Versão não encontrada'); $did = (int)$v['dataset_id']; }
         $c = ai_ds_ctx($pdo, $did, $uid, $isAdmin);
         if (!$vid) $vid = (int)(ai_pj_row($pdo, "SELECT id FROM aiimg_ds_versions WHERE dataset_id=? ORDER BY CASE WHEN status='draft' THEN 0 ELSE 1 END, id DESC LIMIT 1", [$did])['id'] ?? 0) ?: null;
-        return ['dataset' => ['id' => $did, 'name' => $c['d']['name']], 'version_id' => $vid, 'states' => AI_WF_STATES] + ai_wf_metrics($pdo, $did, $vid, $uname);
+        return ['dataset' => ['id' => $did, 'name' => $c['d']['name']], 'version_id' => $vid] + ai_wf_metrics($pdo, $did, $vid, $uname);
     }
 
     case 'wf_publish_check': {   // ?version_id[&strict=1]

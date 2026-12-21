@@ -144,7 +144,8 @@ def work():
                 rq = json.load(open(os.path.join(c.inputs[0]["path"] if k != "embed" else c.inputs[1]["path"], "spec.json")))
                 f, o = {"embed": lambda: ("run.json", {"format": "pkdino-embed/1", "complete": True, "count": 8, "dims": 4, "kinds": {"image": 8}}),
                         "index": lambda: ("manifest.json", {"format": "pkdino-index/1", "dims": 4, "count": 8, "type": "flat", "faiss": False}),
-                        "analyze": lambda: ("result.json", {"format": "pkdino-result/1", "result": {"results": [{"query": q, "hits": [
+                        "analyze": lambda: ("result.json", {"format": "pkdino-result/1", "result": {"clusters": [{"cluster": c, "size": n, "cohesion": .9, "representatives": [{"sha256": s, "run": rq["allowed_runs"][0]} for s in r]}
+                            for c, n, r in ((0, 5, SH[:3]), (1, 3, [SH[5], "f" * 64]))]}} if rq["op"] == "cluster" else {"format": "pkdino-result/1", "result": {"results": [{"query": q, "hits": [
                             {"sha256": s, "run": rq["allowed_runs"][0], "score": .9 - n / 10} for n, s in enumerate([SH[4], SH[5], "f" * 64])] + [{"sha256": SH[6], "run": "de-outro-projecto", "score": .99}]} for q in rq["queries"]]}})}[k]()
                 json.dump(o, open(os.path.join(c.outputs[0]["path"], f), "w"))
         except Exception as e:
@@ -237,7 +238,7 @@ start = [o for o in pk.ops if o[0] == "start"]
 ok(raw(do="engine", job=one("SELECT job_uuid FROM aiimg_ag_runs WHERE uuid='%s'" % U), **{"in": {"op": "tool", "step": "s1"}})[0] == 403, "a tarefa do motor já terminada não consegue pedir nada")
 ok(api(ANN, "ag_plan_decide", uuid=U, rev=1, decision="approve")[0] == 403, "quem não pode executar não aprova planos")
 ok(api(RES, "ag_plan_decide", uuid=U, rev=1, decision="reject")[0] == 422, "rejeitar exige dizer o que muda")
-c, r = api(RES, "ag_plan_decide", uuid=U, rev=1, decision="reject", note="Afinal quero também as folhas, sem segmentar... só caixas")
+c, r = api(RES, "ag_plan_decide", uuid=U, rev=1, decision="reject", note="Afinal quero também as folhas")
 ok(c == 200, "plano rejeitado com correcção", r)
 r, _, _ = engine(U)
 g = get(U)
@@ -420,6 +421,195 @@ engine(U6)
 gd_batch.batch = bad
 g = get(U6)
 ok(g["run"]["status"] == "partial" and "detect falhou" in g["run"]["error"], "tarefa de um modelo falhada: execução parcial com o motivo", g["run"])
+
+# ── AI Assistant: conversas ──
+def say(txt, chat=None, uid=RES, interrupt=False, **cfg):
+    c = {"detect": MOD["detect"], "segment": MOD["segment"], "vlm": MOD["vlm"], "planner": "rules", "approve": "auto"}
+    c.update(cfg)
+    c, r = api(uid, "ag_chat_send", chat=chat, version_id=V, text=txt, config=c, limits={}, interrupt=interrupt)
+    return c, r
+
+
+def tools_of(u, n=-1):
+    return [s["tool"] for s in get(u)["plans"][n]["plan"]["steps"]]
+
+
+chat = lambda u, uid=RES: api(uid, "ag_chat_get", get={"uuid": u})
+for u in (r["uuid"] for r in sql("SELECT uuid FROM aiimg_ag_runs WHERE status IN ('queued','running','awaiting')")):
+    api(RES, "ag_cancel", uuid=u)
+ok(say("Procura cachos", uid=ANN)[0] == 403 and say("Procura cachos", uid=OUT)[0] == 404 and say("x")[0] == 422, "conversar com o agente exige poder executar no projecto (403/404/422)")
+c, r = say("Mostra-me as imagens com folhas", detect=None, segment=None, vlm=None)
+ok(c == 200, "procurar não precisa de modelos", r)
+CH, R1 = r["chat"], r["run"]
+engine(R1)
+ok(tools_of(R1) == ["dataset_query"] and get(R1)["run"]["status"] == "done" and "imagens encontradas" in get(R1)["run"]["summary"], "pesquisa: escolhe imagens e não anota nada", get(R1)["run"])
+it = api(VIEW, "ag_items", get={"uuid": R1, "plan": 1, "step": "s1"})
+n1 = it[1]["total"]
+ok(it[0] == 200 and n1 == 7 and it[1]["kind"] == "images" and it[1]["items"][0]["name"], "o resultado do passo vê-se com nomes de ficheiro", it)
+sql("UPDATE aiimg_annotations SET is_current=0")
+c, r = say("Agora detecta-as e segmenta-as", CH, approve="plan")
+R2 = r["run"]
+engine(R2)
+g = get(R2)
+ok(c == 200 and r["chat"] == CH and tools_of(R2)[0] == "previous_images" and [p["class_id"] for p in g["plans"][0]["plan"]["steps"][1]["args"]["prompts"]] == [2], "«detecta-as»: usa as imagens e a classe da mensagem anterior", g["plans"])
+es = g["plans"][0]["estimate"]
+ok(es["total"] == {"jobs": 2, "image_ops": 14, "vram_mb": 12288} and es["confirm"] == [] and es["without_server"] == ["s2", "s3"], "estimativa: 2 tarefas, 14 passagens, a VRAM do maior modelo (não a soma) e nenhum servidor pronto", es)
+c, r = say("Sem segmentar", CH)
+ok(c == 200 and r.get("correction") and r["run"] == R2, "com um plano por aprovar, a mensagem corrige-o", r)
+engine(R2)
+ok(tools_of(R2) == ["previous_images", "detect", "propose", "request_review"], "a correcção «sem segmentar» tira a segmentação", tools_of(R2))
+ok(api(RES, "ag_plan_decide", uuid=R2, rev=2, decision="approve")[0] == 200 and say("Mais uma coisa", CH)[0] == 409, "a trabalhar: outra instrução tem de esperar ou interromper")
+engine(R2)
+g = get(R2)
+ok(g["run"]["status"] == "done" and g["run"]["usage"]["max_proposals"] == 7, "7 folhas propostas", g["run"])
+c, m = chat(CH)
+ok([x["kind"] for x in m["messages"]] == ["ask", "ask", "fix", "event"] and m["messages"][0]["user"] == "inv" and set(m["runs"]) == {R1, R2}, "a conversa guarda instruções, correcções e decisões", m["messages"])
+ok(chat(CH, VIEW)[0] == 200 and chat(CH, OUT)[0] == 404 and len(api(VIEW, "ag_chats", get={"project_id": P})[1]["chats"]) == 1, "o histórico é do projecto; de fora não se vê")
+ok(api(OUT, "ag_chats", get={"project_id": P})[1] == {"chats": [], "runs": []} and api(OUT, "ag_items", get={"uuid": R2, "plan": 2, "step": "s2"})[0] == 404, "quem é de fora recebe listas vazias e 404")
+ok(len(api(RES, "ag_chats", get={"version_id": V, "q": "segmentar"})[1]["chats"]) == 1 and api(RES, "ag_chats", get={"version_id": V, "q": "zzz"})[1]["chats"] == [], "procurar no histórico pelo texto das mensagens")
+
+# resultados intermédios e aprovação das propostas
+cand = api(RES, "ag_items", get={"uuid": R2, "plan": 2, "step": "s2"})[1]
+ok(cand["kind"] == "candidates" and cand["total"] == 7 and len(cand["items"][0]["anns"][0]["box"]) == 4 and cand["items"][0]["dims"] == [40, 30], "candidatas de um passo intermédio, com caixas", cand)
+pr = api(RES, "ag_items", get={"uuid": R2, "plan": 2, "step": "s3"})[1]
+a1, a2 = pr["items"][0], pr["items"][1]
+pick = lambda i: [{"sha256": i["sha256"], "id": i["anns"][0]["id"], "revision": i["anns"][0]["revision"]}]
+ok(api(VIEW, "wf_proposals", version_id=V, decision="accept", items=pick(a1))[0] == 403, "leitor não aprova resultados")
+c1, _ = api(OWNER, "wf_proposals", version_id=V, decision="accept", items=pick(a1))
+c2, _ = api(OWNER, "wf_proposals", version_id=V, decision="reject", items=pick(a2))
+pr = api(RES, "ag_items", get={"uuid": R2, "plan": 2, "step": "s3", "pending": 1})[1]
+ok(c1 == c2 == 200 and pr["counts"] == {"validated": 1, "rejected": 1, "pending": 5} and pr["total"] == 5, "aprovar e rejeitar resultados; ficam 5 por decidir", (c1, c2, pr["counts"], pr["total"]))
+
+# repetir uma etapa com outros valores
+ok(api(ANN, "ag_step_retry", uuid=R2, plan=2, step="s2")[0] == 403 and api(RES, "ag_step_retry", uuid=R2, plan=2, step="s2", args={"box_threshold": 7})[0] == 422 and api(RES, "ag_step_retry", uuid=R2, plan=2, step="s2", args={"cmd": "id"})[0] == 422,
+   "repetir: permissão e argumentos verificados no PK")
+n = len(JOBS_RUN)
+c, r = api(RES, "ag_step_retry", uuid=R2, plan=2, step="s2", args={"box_threshold": .5})
+ok(c == 200 and r["rev"] == 3, "repetir uma etapa", r)
+engine(R2)
+g = get(R2)
+p3 = g["plans"][2]["plan"]["steps"]
+ok([s["tool"] for s in p3] == ["detect", "propose", "request_review"] and p3[0]["args"]["images"] == "$r2.s1" and p3[0]["args"]["box_threshold"] == .5 and g["plans"][2]["planner"] == "person", "só ela e o que depende dela; as imagens reaproveitam-se", p3)
+ok(g["run"]["status"] in ("done", "partial") and JOBS_RUN[n:] == ["pkgrounding.batch"], "uma tarefa nova, a detecção", (g["run"]["status"], g["run"]["error"], JOBS_RUN[n:]))
+
+# interromper só uma etapa
+c, r = say("Detecta e segmenta folhas", CH)
+R3 = r["run"]
+
+
+def halt(pk, op, kw):
+    if op == "tool" and kw["step"] == "s2" and not getattr(pk, "x", 0):
+        pk.x = 1
+        raw(do="engine", job=pk.job, **{"in": {"op": "tool", "step": "s2"}})
+        ok(api(ANN, "ag_step_stop", uuid=R3, plan=1, step="s2")[0] == 403 and api(RES, "ag_step_stop", uuid=R3, plan=1, step="s2")[0] == 200, "interromper uma etapa em curso")
+
+
+n = len(JOBS_RUN)
+engine(R3, hook=halt)
+g = get(R3)
+ok(g["run"]["status"] == "partial" and "interrompida" in g["run"]["error"] and len(JOBS_RUN) == n and len(g["plans"]) == 1, "a tarefa pára, o que depende dela não corre e o agente não insiste", (g["run"], len(g["plans"])))
+c, r = api(RES, "ag_step_retry", uuid=R3, plan=1, step="s2")
+engine(R3)
+ok(c == 200 and get(R3)["run"]["status"] == "done", "a etapa interrompida repete-se e a execução conclui-se", (r, get(R3)["run"]["error"], get(R3)["calls"][-2:]))
+
+# interromper e mudar de ideias
+c, r = say("Segmenta cachos", CH, approve="plan")
+R4 = r["run"]
+c, r = say("Afinal só quero folhas", CH, interrupt=True, approve="plan")
+engine(r["run"])
+g = get(r["run"])
+ok(c == 200 and r["run"] != R4 and get(R4)["run"]["status"] == "cancelled" and tools_of(r["run"]) == ["dataset_query", "segment", "propose", "request_review"] or "detect" in tools_of(r["run"]), "interromper e corrigir a meio: a nova instrução herda a operação", tools_of(r["run"]))
+api(RES, "ag_cancel", uuid=r["run"])
+
+# agrupar
+ix = one("SELECT id FROM aiimg_emb_versions WHERE status='ready' ORDER BY id LIMIT 1")
+c, r = say("Agrupa as imagens em 2 grupos", CH, index_version_id=ix)
+engine(r["run"])
+g = get(r["run"])
+it = api(RES, "ag_items", get={"uuid": r["run"], "plan": 1, "step": "s1"})[1]
+ok(tools_of(r["run"]) == ["cluster"] and g["run"]["status"] == "done" and g["calls"][0]["result"]["groups"] == 2 and [x["size"] for x in it["groups"]] == [5, 3] and it["groups"][1]["shas"] == [SH[5]], "agrupamento DINOv3: tamanhos e imagens representativas desta versão", (g["run"], it))
+
+# publicar: confirmação obrigatória, mesmo com aprovação automática
+c, r = say("Publica o dataset", CH, uid=RES)
+engine(r["run"])
+ok("não tens permissão para publicar" in (get(r["run"])["run"]["error"] or ""), "sem a capacidade de publicar, a ferramenta nem existe", get(r["run"])["run"])
+c, r = say("Publica o dataset", uid=OWNER)
+RP = r["run"]
+engine(RP)
+g = get(RP)
+ok(g["run"]["status"] == "awaiting" and [x["code"] for x in g["plans"][0]["estimate"]["confirm"]] == ["publish"], "publicar espera sempre por uma pessoa", g["run"]["status"])
+c, r = api(OWNER, "ag_plan_decide", uuid=RP, rev=1, decision="approve")
+ok(c == 409 and "confirmação explícita" in r, "aprovar sem confirmar é recusado no PK", r)
+ok(api(RES, "ag_plan_decide", uuid=RP, rev=1, decision="approve", confirm=["publish"])[0] == 403, "quem não pode publicar não confirma")
+ok(api(OWNER, "ag_plan_decide", uuid=RP, rev=1, decision="approve", confirm=["publish"])[0] == 200, "aprovar com confirmação")
+engine(RP)
+g = get(RP)
+ok(g["run"]["status"] == "failed" and "revisão não está concluída" in g["run"]["error"] and one("SELECT status FROM aiimg_ds_versions WHERE id=%d" % V) == "draft", "com propostas por decidir não se publica", g["run"])
+sql("UPDATE aiimg_annotations SET status='validated' WHERE status='pending'")
+sql("UPDATE aiimg_wf_tasks SET status='closed'")
+sql("UPDATE aiimg_ds_members SET split='val' WHERE item_id=%d" % ids[-1])
+sql("UPDATE aiimg_ds_members SET split='test' WHERE item_id=%d" % ids[0])
+c, r = api(OWNER, "ag_step_retry", uuid=RP, plan=1, step="s1")
+ok(c == 200 and r.get("awaiting") and get(RP)["run"]["status"] == "awaiting", "repetir a publicação volta a pedir confirmação", r)
+ok(api(OWNER, "ag_plan_decide", uuid=RP, rev=2, decision="approve", confirm=["publish"])[0] == 200, "confirmar de novo")
+engine(RP)
+ok(get(RP)["run"]["status"] == "done" and one("SELECT status FROM aiimg_ds_versions WHERE id=%d" % V) == "published" and get(RP)["plans"][1]["estimate"]["confirmed_by"] == "dona", "versão publicada, com o nome de quem confirmou", get(RP)["run"])
+
+# treinar: só com um pacote de treino instalado, sempre confirmado, sem o conjunto de teste
+c, r = say("Treina um modelo com 20 épocas", CH)
+engine(r["run"])
+ok("pacote de treino" in (get(r["run"])["run"]["error"] or ""), "sem pacote de treino, di-lo em vez de inventar")
+ok(say("Treina um modelo", CH, train={"id": "pkx.train"})[0] == 422, "pacote de treino não instalado recusado")
+rt = {"plugins": [{"id": "pkx.train", "kind": "train", "description": "treino", "resources": {"gpus": 1, "vram_mb": 8000}, "params": {"epochs": {"type": "int"}}}, {"id": "pkgrounding.batch"}]}
+sql("INSERT INTO aiimg_servers (id, name, owner_id, token_hash, runtime_json) VALUES (1,'gpu',%d,'h','%s')" % (RES, json.dumps(rt)))
+ok([t["id"] for t in api(RES, "ag_options", get={"version_id": V})[1]["trainers"]] == ["pkx.train"] and api(OWNER, "ag_options", get={"version_id": V})[1]["trainers"] == [], "pacotes de treino dos servidores de cada pessoa")
+c, r = say("Treina um modelo com 20 épocas", CH, train={"id": "pkx.train"})
+RT = r["run"]
+engine(RT)
+g = get(RT)
+ok(g["run"]["status"] == "awaiting" and [x["code"] for x in g["plans"][0]["estimate"]["confirm"]] == ["train"] and g["plans"][0]["estimate"]["steps"][0]["servers"] == ["gpu"] and g["plans"][0]["estimate"]["total"]["vram_mb"] == 8000, "treino: confirmação, servidor capaz e VRAM", g["plans"])
+api(RES, "ag_plan_decide", uuid=RT, rev=1, decision="approve", confirm=["train"])
+_work, work = work, lambda: None      # o pacote de treino é só um nome neste teste
+engine(RT)
+work = _work
+g = get(RT)
+tj = g["calls"][0]["job_uuid"]
+sp = json.loads(one("SELECT spec FROM jobs WHERE uuid='%s'" % tj))
+mf = [json.loads(l) for l in open(os.path.join(S3, sp["inputs"][1]["ref"]))]
+rq = os.path.join(S3, sp["inputs"][0]["ref"])
+an = [json.loads(l) for l in open(os.path.join(rq, "annotations.jsonl"))]
+ok(g["run"]["status"] == "done" and sp["type"] == "pkx.train" and sp["category"] == "training" and sp["params"] == {"epochs": 20}, "treino lançado como tarefa do Job Manager", (g["run"], sp))
+ok(sorted({m["split"] for m in mf}) == ["train", "val"] and len(mf) == 7 and SH[0] not in {m["sha256"] for m in mf} and SH[0] not in {a["sha256"] for a in an} and an, "o conjunto de teste não sai do PK: nem imagens nem anotações", [m["split"] for m in mf])
+ok(g["calls"][0]["job"]["status"] == "queued" and api(RES, "ag_step_stop", uuid=RT, plan=1, step="s1")[0] == 200 and one("SELECT status FROM jobs WHERE uuid='%s'" % tj) == "cancelled", "o treino acompanha-se e interrompe-se na conversa")
+
+# tarefas pesadas
+sql("UPDATE aiimg_ds_versions SET status='draft' WHERE id=%d" % V)
+heavy = {"steps": [{"id": "s%d" % i, "tool": "detect" if i > 1 else "dataset_query", "args": {"images": "$s1", "prompts": [{"text": "folha", "class_id": 2}]} if i > 1 else {}} for i in range(1, 8)]}
+c, r = say("Detecta folhas", CH)
+J = one("SELECT job_uuid FROM aiimg_ag_runs WHERE uuid='%s'" % r["run"])
+raw(do="engine", job=J, **{"in": {"op": "start"}})
+c, h = raw(do="engine", job=J, **{"in": {"op": "plan", "plan": heavy}})
+ok(h["plan"]["status"] == "pending" and [x["code"] for x in get(r["run"])["plans"][0]["estimate"]["confirm"]] == ["heavy"], "muitas tarefas de GPU: confirmação obrigatória mesmo em modo automático", h)
+api(RES, "ag_cancel", uuid=r["run"])
+
+ok(api(VIEW, "ag_chat_update", uuid=CH, archived=True)[0] == 403 and api(RES, "ag_chat_update", uuid=CH, title="Folhas", archived=True)[0] == 200, "mudar o nome e arquivar")
+ok(CH in [x["uuid"] for x in api(RES, "ag_chats", get={"project_id": P, "archived": 1})[1]["chats"]] and say("Detecta folhas", CH)[0] == 409 and chat(CH)[0] == 200, "conversa arquivada: consulta-se mas não continua")
+ok(len(api(RES, "ag_chats", get={"project_id": P})[1]["runs"]) > 5, "as execuções antigas, sem conversa, continuam acessíveis")
+
+# ── interpretação das instruções ──
+CL = [{"id": 1, "name": "cacho"}, {"id": 2, "name": "folha"}]
+def tl(t, tools="dataset_info dataset_query dino_index similar_search detect segment vlm_filter vlm_classify vlm_verify propose request_review cluster train publish_dataset", hist=None, fb=None):
+    i = {"instruction": t, "classes": CL, "tools": [{"name": x} for x in tools.split()], "limits": {}, "feedback": fb or [], "history": hist or [], "has_index": True}
+    try:
+        return [s["tool"] for s in ag_plan.rule_plan(i, ag_plan.interpret(i))["steps"]]
+    except ag_plan.PlanError as e:
+        return str(e)
+
+
+for t, want in (("Quantas imagens tem o dataset?", ["dataset_info"]), ("Agrupa as imagens parecidas", ["cluster"]), ("Encontra as imagens com folhas", ["dataset_query"]), ("Publica esta versão", ["publish_dataset"]), ("Treina um modelo", ["train"]),
+                ("Classifica as imagens por cacho e folha", ["dataset_query", "vlm_classify", "propose", "request_review"]), ("Detecta cachos sem revisão", ["dataset_query", "detect", "propose"]), ("Group the images into 4 clusters", ["cluster"]),
+                ("Detecta cachos com um modelo já treinado", ["dataset_query", "detect", "propose", "request_review"])):
+    ok(tl(t) == want, "«%s» → %s" % (t, " → ".join(want)), tl(t))
 
 # ── motores: a interface é a mesma ──
 c, r = create("Isto não fala de nada conhecido")

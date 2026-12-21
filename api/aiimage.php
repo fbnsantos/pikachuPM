@@ -630,7 +630,7 @@ try {
 
 // ── Schema ───────────────────────────────────────────────────────
 // Só corre quando AI_SCHEMA muda (sobe-o ao alterar tabelas/colunas abaixo); o normal é uma consulta por pedido.
-const AI_SCHEMA = '29';
+const AI_SCHEMA = '30';
 $aiSchemaOk = false;
 try { $aiSchemaOk = $pdo->query("SELECT v FROM aiimg_settings WHERE k='schema'")->fetchColumn() === AI_SCHEMA; } catch (PDOException $e) {}
 if (!$aiSchemaOk) {
@@ -950,7 +950,7 @@ ai_gd_schema($pdo);   // Grounding DINO: pedidos e lotes (schema 26)
 ai_mr_schema($pdo);   // Model Registry: modelos, versões assinadas, pedidos aos agentes (schema 22)
 ai_su_schema($pdo);   // Activação de modelos: dos pesos no MinIO até disponível nos servidores (schema 28)
 ai_wf_schema($pdo);   // Workflow de anotação e revisão: tarefas, itens, eventos, comentários (schema 20)
-ai_ag_schema($pdo);   // Agentic Labeling: execuções, planos, chamadas de ferramentas, registo, proveniência (schema 27)
+ai_ag_schema($pdo);   // Agentic Labeling: execuções, planos, chamadas de ferramentas, registo, proveniência (schema 27), conversas do AI Assistant (schema 30)
 ai_al_schema($pdo);   // Active Learning: ciclos, imagens escolhidas, motivos, medições antes/depois (schema 29)
 $pdo->prepare("REPLACE INTO aiimg_settings (k, v) VALUES ('schema', ?)")->execute([AI_SCHEMA]);
 }
@@ -3140,8 +3140,15 @@ if (in_array($action, AI_ON_ACTIONS, true)) {
 // Dependências do módulo: MinIO (escrita de pedidos, leitura de índices, URLs assinados), Job Manager e definições
 function ai_md_deps(PDO $pdo, int $uid, bool $isAdmin): array {
     [$scfg, $secret] = ai_st_load($pdo);
-    $deps = ['store' => [], 'job' => fn(array $spec) => ai_job_create($pdo, $spec, $uid, $isAdmin),
+    $deps = ['admin' => $isAdmin, 'store' => [], 'job' => fn(array $spec) => ai_job_create($pdo, $spec, $uid, $isAdmin),
              'job_status' => function (string $u) use ($pdo) { $st = $pdo->prepare("SELECT status FROM aiimg_jobs WHERE uuid=?"); $st->execute([$u]); return $st->fetchColumn() ?: null; },
+             'job_info' => function (array $uu) use ($pdo): array {   // progresso das tarefas de uma execução do AI Assistant
+                 $st = $pdo->prepare("SELECT j.uuid, j.status, j.progress_json, j.started_at, s.name AS server FROM aiimg_jobs j LEFT JOIN aiimg_servers s ON s.id=j.server_id WHERE j.uuid IN (" . implode(',', array_fill(0, count($uu), '?')) . ")");
+                 $st->execute(array_values($uu));
+                 $o = [];
+                 foreach ($st->fetchAll() as $j) $o[$j['uuid']] = ['status' => $j['status'], 'progress' => $j['progress_json'] ? json_decode($j['progress_json'], true) : null, 'server' => $j['server'], 'started_at' => $j['started_at']];
+                 return $o;
+             },
              'job_cancel' => function (string $u) use ($pdo, $uid) {   // só trabalhos criados pelo próprio utilizador (Agentic Labeling)
                  $j = ai_pj_row($pdo, "SELECT * FROM aiimg_jobs WHERE uuid=? AND created_by=?", [$u, $uid]);
                  if ($j) ai_job_cancel($pdo, $j);

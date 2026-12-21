@@ -8,14 +8,20 @@
 //     passos do plano APROVADO, com os argumentos desse plano (os que o motor enviasse seriam ignorados), as permissões actuais de quem lançou
 //     (revistas em cada pedido) e os limites da execução. Os modelos correm sempre como tarefas do Job Manager (pkgrounding, pksam3, pkdino, pkvlm).
 //   • Tudo o que o agente grava são propostas (origin model, status pending). Só pessoas validam; não há validação automática aqui, nem pela política do SAM 3.
+//   • Conversas (AI Assistant): cada instrução de uma conversa é uma execução; a conversa guarda as mensagens e as decisões das pessoas, por projecto.
+//   • Publicar, treinar e tarefas pesadas (AI_AG_HEAVY) pedem sempre a confirmação explícita de uma pessoa, mesmo com aprovação automática. Não há
+//     nenhuma ferramenta que apague.
 // Proveniência: cada anotação leva ext.agentic (execução, plano, passo, chamada, ferramentas) e uma linha em aiimg_ag_anns.
 require_once __DIR__ . '/aiimage_projects.php';
 
 const AI_AG_PKG = 'pkagentic';
 const AI_AG_VLM_PKG = 'pkvlm';
 const AI_AG_VLM_FORMAT = 'pkvlm-batch/1';
-const AI_AG_ACTIONS = ['ag_options', 'ag_create', 'ag_runs', 'ag_get', 'ag_log', 'ag_plan_decide', 'ag_cancel', 'ag_resume', 'ag_provenance'];
-const AI_AG_GET = ['ag_options', 'ag_runs', 'ag_get', 'ag_log', 'ag_provenance'];
+const AI_AG_ACTIONS = ['ag_options', 'ag_create', 'ag_runs', 'ag_get', 'ag_log', 'ag_plan_decide', 'ag_cancel', 'ag_resume', 'ag_provenance',
+                       'ag_items', 'ag_step_stop', 'ag_step_retry', 'ag_chats', 'ag_chat_get', 'ag_chat_send', 'ag_chat_update'];
+const AI_AG_GET = ['ag_options', 'ag_runs', 'ag_get', 'ag_log', 'ag_provenance', 'ag_items', 'ag_chats', 'ag_chat_get'];
+const AI_AG_HEAVY = ['image_ops' => 1000, 'jobs' => 6];   // a partir daqui o plano pede confirmação explícita
+const AI_AG_MAX_REV = 60;
 const AI_AG_FINAL = ['done', 'partial', 'failed', 'cancelled'];
 const AI_AG_OPEN_PER_USER = 5;
 const AI_AG_MAX_STEPS = 12;
@@ -59,6 +65,12 @@ const AI_AG_TOOLS = [
     'propose'        => ['d' => 'Grava candidatas como propostas por validar (nunca validadas).', 'out' => 'proposals', 'cap' => 'annotate', 'args' => [
         'from' => ['t' => 'refs', 'of' => ['candidates'], 'req' => 1], 'min_confidence' => ['t' => 'num', 'min' => 0, 'max' => 1],
         'dedupe_iou' => ['t' => 'num', 'min' => 0.3, 'max' => 1, 'd' => 'salta candidatas iguais a anotações existentes ou já rejeitadas da mesma classe e tipo']]],
+    'previous_images' => ['d' => 'As imagens do último resultado desta conversa.', 'out' => 'images', 'cap' => 'view', 'args' => ['limit' => ['t' => 'int', 'min' => 1, 'max' => 5000]]],
+    'cluster'        => ['d' => 'Agrupa as imagens parecidas de um índice DINOv3 (não anota nada).', 'out' => 'groups', 'cap' => 'run', 'job' => 1, 'need' => 'index', 'args' => [
+        'index' => ['t' => 'ref', 'of' => ['index']], 'k' => ['t' => 'int', 'min' => 1, 'max' => 200, 'd' => 'número de grupos (vazio = automático)']]],
+    'publish_dataset' => ['d' => 'Publica a versão em trabalho (fica imutável). Só se a pessoa o pedir; precisa sempre de confirmação.', 'out' => 'version', 'cap' => 'publish', 'args' => ['notes' => ['t' => 'text', 'max' => 500]]],
+    'train'          => ['d' => 'Lança um treino num servidor com a versão publicada (só treino e validação). Só se a pessoa o pedir; precisa sempre de confirmação.', 'out' => 'training', 'cap' => 'run', 'job' => 1, 'need' => 'train', 'args' => [
+        'epochs' => ['t' => 'int', 'min' => 1, 'max' => 10000]]],
     'request_review' => ['d' => 'Cria uma tarefa de revisão humana com as imagens indicadas.', 'out' => 'task', 'cap' => 'review', 'args' => [
         'from' => ['t' => 'ref', 'of' => ['proposals', 'candidates', 'images'], 'req' => 1], 'name' => ['t' => 'text', 'max' => 120], 'note' => ['t' => 'text', 'max' => 500]]],
 ];
@@ -84,6 +96,12 @@ function ai_ag_schema(PDO $pdo): void {
     $pdo->exec("CREATE TABLE IF NOT EXISTS aiimg_ag_anns ($id, run_id INT NOT NULL, call_id INT NOT NULL, source_call_id INT NOT NULL, dataset_id INT NOT NULL, image_sha256 CHAR(64) NOT NULL, ann_uid VARCHAR(64) NOT NULL,
         type VARCHAR(16) NOT NULL, class_id INT NULL, model VARCHAR(80) NOT NULL, model_version VARCHAR(32) NOT NULL, confidence FLOAT NULL, created_at $dt NOT NULL,
         UNIQUE (run_id, dataset_id, image_sha256, ann_uid)" . $k('INDEX idx_ann (dataset_id, image_sha256, ann_uid)') . ")$o");
+    // schema 30: conversas do AI Assistant e estimativa de recursos de cada plano (o que a pessoa viu e confirmou)
+    $pdo->exec("CREATE TABLE IF NOT EXISTS aiimg_ag_chats ($id, uuid CHAR(36) NOT NULL UNIQUE, project_id INT NOT NULL, dataset_id INT NOT NULL, version_id INT NOT NULL, title VARCHAR(160) NOT NULL, archived INT NOT NULL DEFAULT 0,
+        created_by INT NOT NULL, created_at $dt NOT NULL, updated_at $dt NOT NULL" . $k('INDEX idx_proj (project_id, archived, updated_at)') . ")$o");
+    $pdo->exec("CREATE TABLE IF NOT EXISTS aiimg_ag_msgs ($id, chat_id INT NOT NULL, run_id INT NOT NULL, kind VARCHAR(8) NOT NULL, text TEXT NOT NULL, user_id INT NOT NULL, created_at $dt NOT NULL"
+        . $k('INDEX idx_chat (chat_id, id), INDEX idx_run (run_id, kind)') . ")$o");
+    $pdo->exec("CREATE TABLE IF NOT EXISTS aiimg_ag_estimates ($id, run_id INT NOT NULL, rev INT NOT NULL, est_json TEXT NOT NULL, confirmed_json VARCHAR(200) NULL, confirmed_by INT NULL, UNIQUE (run_id, rev))$o");
 }
 
 // ───────────────────────── regras puras ─────────────────────────
@@ -207,11 +225,12 @@ function ai_ag_set(PDO $pdo, int $rid, array $f): void {
     $pdo->prepare('UPDATE aiimg_ag_runs SET ' . implode(', ', array_map(fn($k) => "$k=?", array_keys($f))) . ' WHERE id=?')->execute(array_merge(array_values($f), [$rid]));
 }
 // Ferramentas realmente disponíveis: escolhidas, com o modelo configurado e com a capacidade no projecto
-function ai_ag_allowed_tools(array $cfg, array $caps): array {
+function ai_ag_allowed_tools(array $cfg, array $caps, bool $draft = false, bool $prev = false): array {
     $o = [];
     foreach (AI_AG_TOOLS as $t => $s) {
         if (!in_array($t, $cfg['tools'], true) || !in_array($s['cap'], $caps, true)) continue;
         $n = $s['need'] ?? null;
+        if (($t === 'publish_dataset' && !$draft) || ($t === 'previous_images' && !$prev)) continue;
         if ($n === 'index' ? (empty($cfg['index_version_id']) && empty($cfg['embed'])) : ($n && empty($cfg[$n]))) continue;
         $o[] = $t;
     }
@@ -331,6 +350,7 @@ function ai_ag_cost(array $x, int $rev, string $tool, array $a): int {
     switch ($tool) {
     case 'dino_index': return ai_md_count($x['pdo'], $x['S']);
     case 'similar_search': return min(20, count(ai_ag_images($x, $rev, $a['images'])));
+    case 'train': return array_sum(ai_ag_train_counts($x['pdo'], (int)$x['S']['id']));
     case 'detect': case 'vlm_filter': case 'vlm_classify': return count(ai_ag_images($x, $rev, $a['images']));
     case 'segment': case 'vlm_verify': return count(ai_ag_images($x, $rev, $a['from'] ?? $a['images']));
     }
@@ -363,8 +383,7 @@ function ai_ag_start(array $x, array $call, array $a): array {
     }
     case 'similar_search': {
         $q = array_slice(ai_ag_images($x, $rev, $a['images']), 0, 20);
-        $ix = isset($a['index']) ? (int)(json_decode((string)ai_ag_ref_call($x, $rev, $a['index'])['result_json'], true)['index_version_id'] ?? 0) : (int)($cfg['index_version_id'] ?? 0);
-        if (!$ix) ai_pj_fail(422, 'Sem índice de semelhança: escolhe um na configuração ou usa dino_index antes');
+        $ix = ai_ag_index_id($x, $rev, $a);
         $r = ai_emb_api($pdo, 'emb_analyze', 'POST', $uid, $adm, $names, ['version_id' => $ix, 'op' => 'search', 'server_id' => $common['server_id'], 'params' => ['k' => $a['k'] ?? 50, 'kinds' => ['image'], 'exclude_same_image' => true] + (isset($a['min_sim']) ? ['min_sim' => $a['min_sim']] : []),
                          'queries' => array_map(fn($s) => ['dataset_id' => $did, 'sha256' => $s], $q)], [], $deps);
         return ['status' => 'queued', 'job_uuid' => $r['uuid'], 'data' => ['analysis' => $r['uuid'], 'index' => $ix, 'queries' => $q]];
@@ -423,8 +442,34 @@ function ai_ag_start(array $x, array $call, array $a): array {
         }
         return ['status' => 'running', 'data' => ['queue' => $q, 'done' => 0, 'saved' => 0, 'duplicates' => 0, 'low_confidence' => 0, 'errors' => [], 'images' => []]];
     }
+    case 'previous_images': {
+        $p = ai_ag_previous($pdo, $x['run'], (int)$S['id']);
+        if (!$p) ai_pj_fail(422, 'Ainda não há nenhum resultado com imagens nesta conversa');
+        $shas = array_slice($p, 0, min($a['limit'] ?? $lim['max_images'], $lim['max_images']));
+        return ['status' => 'done', 'shas' => $shas, 'result' => ['images' => count($shas), 'matching' => count($p), 'truncated' => count($p) > count($shas)]];
+    }
+    case 'cluster': {
+        $ix = ai_ag_index_id($x, $rev, $a);
+        $r = ai_emb_api($pdo, 'emb_analyze', 'POST', $uid, $adm, $names, ['version_id' => $ix, 'op' => 'cluster', 'server_id' => $common['server_id'], 'params' => ['reps' => 12, 'max_members' => 0] + (isset($a['k']) ? ['k' => $a['k']] : [])], [], $deps);
+        return ['status' => 'queued', 'job_uuid' => $r['uuid'], 'data' => ['analysis' => $r['uuid'], 'index' => $ix]];
+    }
+    case 'publish_dataset': {
+        $v = ai_pj_row($pdo, "SELECT * FROM aiimg_ds_versions WHERE id=?", [$vid]);
+        if ($v['status'] === 'published' && $v['published_at'] >= $call['created_at'])   // publicou-se e a resposta perdeu-se
+            return ['status' => 'done', 'result' => ['number' => (int)$v['number'], 'manifest_sha256' => $v['manifest_sha256']]];
+        $r = ai_wf_api($pdo, 'wf_publish', 'POST', $uid, $adm, $names, ['version_id' => $vid, 'notes' => $a['notes'] ?? ('AI Assistant: ' . $x['run']['name'])], [], $deps);   // sem override: a revisão tem de estar concluída
+        return ['status' => 'done', 'result' => ['number' => $r['number'], 'manifest_sha256' => $r['manifest_sha256'], 'draft_id' => $r['draft_id']]];
+    }
+    case 'train': return ai_ag_train($x, $call, $a);
     case 'request_review': {
         $shas = ai_ag_images($x, $rev, $a['from']);
+        $in = [];   // numa conversa é normal que as imagens já estejam numa tarefa de revisão aberta: não é uma falha
+        foreach (array_chunk($shas, 400) as $ch) {
+            $st = $pdo->prepare("SELECT w.sha256, MIN(w.task_id) AS t FROM aiimg_wf_items w JOIN aiimg_wf_tasks t ON t.id=w.task_id WHERE w.dataset_id=? AND t.status='open' AND w.sha256 IN (" . ai_wf_in($ch) . ') GROUP BY w.sha256');
+            $st->execute(array_merge([$did], $ch));
+            foreach ($st->fetchAll(PDO::FETCH_ASSOC) as $w) $in[$w['sha256']] = (int)$w['t'];
+        }
+        if (count($in) === count($shas)) return ['status' => 'done', 'shas' => $shas, 'result' => ['task_id' => min($in), 'images' => count($shas), 'already_in_task' => count($shas)]];
         $r = ai_wf_api($pdo, 'wf_task_create', 'POST', $uid, $adm, $names, ['version_id' => $vid, 'shas' => $shas, 'name' => $a['name'] ?? mb_substr('Rever: ' . $x['run']['name'], 0, 120),
                        'description' => trim(($a['note'] ?? '') . "\nPropostas do Agentic Labeling, execução {$x['run']['uuid']}.")], [], $deps);
         return ['status' => 'done', 'shas' => $shas, 'result' => ['task_id' => $r['task']['id'], 'images' => $r['task']['total'], 'already_in_task' => $r['skipped']]];
@@ -484,6 +529,24 @@ function ai_ag_step(array $x, array $call, array $a): ?array {
         }
         $shas = array_slice(array_values(array_filter(array_keys($sim), fn($s) => isset($in[$s]))), 0, $x['lim']['max_images']);
         return ['status' => 'done', 'shas' => $shas, 'result' => ['images' => count($shas), 'outside_version' => count($sim) - count($in), 'best' => $shas ? round($sim[$shas[0]], 3) : null, 'worst' => $shas ? round($sim[end($shas)], 3) : null]];
+    }
+    case 'cluster': {
+        $v = ai_emb_version_for($pdo, (int)$d['index'], $uid, $adm, $deps);
+        [$allowed] = ai_emb_allowed_for_version($pdo, $v, $uid, $adm);
+        $res = ai_emb_get_json($deps, ai_emb_prefix_analysis($d['analysis']) . '/out/result.json');
+        if (!$res || ($res['format'] ?? '') !== 'pkdino-result/1') ai_pj_fail(422, 'Resultado do agrupamento ilegível');
+        $cl = array_slice(ai_emb_filter_result($res, $allowed)['result']['clusters'] ?? [], 0, 200);
+        $reps = [];
+        foreach ($cl as $c) foreach ($c['representatives'] ?? [] as $m) if (preg_match('/^[0-9a-f]{64}$/D', (string)($m['sha256'] ?? ''))) $reps[$m['sha256']] = 1;
+        $in = array_flip(ai_ag_in_version($pdo, (int)$S['id'], array_map('strval', array_keys($reps))));
+        $g = []; $shas = [];
+        foreach ($cl as $c) {
+            $s = array_values(array_unique(array_filter(array_column($c['representatives'] ?? [], 'sha256'), fn($s) => isset($in[$s]))));
+            $g[] = ['cluster' => (int)$c['cluster'], 'size' => (int)$c['size'], 'cohesion' => ai_sam_num($c['cohesion'] ?? null), 'shas' => $s];
+            array_push($shas, ...$s);
+        }
+        $n = array_column($g, 'size');
+        return ['status' => 'done', 'data' => $d + ['groups' => $g], 'shas' => array_values(array_unique($shas)), 'result' => ['groups' => count($g), 'vectors' => array_sum($n), 'largest' => $n ? max($n) : 0, 'smallest' => $n ? min($n) : 0]];
     }
     case 'vlm_filter': {
         $run = ai_ag_run_json($x, $d['vlm'], AI_AG_VLM_FORMAT);
@@ -567,7 +630,7 @@ function ai_ag_store(PDO $pdo, array $call, array $u): array {
     foreach (['job_uuid', 'jobs', 'error'] as $k) if (array_key_exists($k, $u)) $f[$k] = $u[$k];
     foreach (['data' => 'data_json', 'shas' => 'shas_json', 'result' => 'result_json'] as $k => $c) if (array_key_exists($k, $u)) $f[$c] = ai_ds_json($u[$k]);
     if (in_array($u['status'], ['done', 'failed', 'cancelled'], true)) $f['ended_at'] = ai_pj_now();
-    $pdo->prepare('UPDATE aiimg_ag_calls SET ' . implode(', ', array_map(fn($k) => "$k=?", array_keys($f))) . ' WHERE id=?')->execute(array_merge(array_values($f), [$call['id']]));
+    $pdo->prepare('UPDATE aiimg_ag_calls SET ' . implode(', ', array_map(fn($k) => "$k=?", array_keys($f))) . " WHERE id=? AND status<>'cancelled'")->execute(array_merge(array_values($f), [$call['id']]));
     return ai_pj_row($pdo, "SELECT * FROM aiimg_ag_calls WHERE id=?", [$call['id']]);
 }
 function ai_ag_call_public(array $c): array {
@@ -590,7 +653,11 @@ function ai_ag_call(array $x, int $rev, string $step, string $tool, array $a, ?c
                 ->execute([$r['id'], $rev, $step, $tool, ai_ds_json((object)$a), $jobs, $ops, ai_pj_now()]);
             $c = $sel();
         }
-        if ($c['status'] === 'starting') $c = ai_ag_store($pdo, $c, $start ? $start() : ai_ag_start($x, $c, $a));
+        if ($c['status'] === 'starting') {
+            $u = $start ? $start() : ai_ag_start($x, $c, $a);
+            $c = ai_ag_store($pdo, $c, $u);
+            if ($c['status'] === 'cancelled' && !empty($u['job_uuid']) && !empty($x['deps']['job_cancel'])) ($x['deps']['job_cancel'])($u['job_uuid']);   // interrompida enquanto a tarefa era lançada
+        }
         elseif (in_array($c['status'], ['queued', 'running'], true) && ($u = ai_ag_step($x, $c, $a))) $c = ai_ag_store($pdo, $c, $u);
     } catch (AiPjError $e) {   // 429 e 5xx são passageiros: o motor repete; o resto é o resultado do passo
         if ($e->getCode() === 429 || $e->getCode() >= 500) throw $e;
@@ -616,7 +683,7 @@ function ai_ag_engine(PDO $pdo, string $jobUuid, int $uid, bool $adm, array $nam
     $c = ai_ds_ctx($pdo, (int)$r['dataset_id'], $uid, $adm);
     $classes = ai_an_classes($c['d']);
     $x = ['pdo' => $pdo, 'run' => $r, 'cfg' => $cfg, 'lim' => $lim, 'uid' => $uid, 'adm' => $adm, 'names' => $names, 'deps' => $deps, 'S' => $S, 'classes' => $classes];
-    $tools = ai_ag_allowed_tools($cfg, $S['caps']);
+    $tools = ai_ag_allowed_tools($cfg, $S['caps'], $S['c']['v']['status'] === 'draft', (bool)ai_ag_previous($pdo, $r, (int)$S['id']));
     $last = ai_pj_row($pdo, "SELECT * FROM aiimg_ag_plans WHERE run_id=? ORDER BY rev DESC LIMIT 1", [$rid]);
     $planPub = fn(?array $p) => $p ? ['rev' => (int)$p['rev'], 'status' => $p['status'], 'plan' => json_decode($p['plan_json'], true), 'note' => $p['note']] : null;
     $out = function (array $o) use ($pdo, $r) { return $o + ['cancel' => false, 'usage' => ai_ag_usage($pdo, $r)]; };
@@ -625,7 +692,7 @@ function ai_ag_engine(PDO $pdo, string $jobUuid, int $uid, bool $adm, array $nam
     case 'start': {
         if ($r['status'] !== 'running') ai_ag_set($pdo, $rid, ['status' => 'running']);
         $notes = array_column($pdo->query("SELECT note FROM aiimg_ag_plans WHERE run_id=$rid AND status='rejected' AND note IS NOT NULL ORDER BY rev")->fetchAll(PDO::FETCH_ASSOC), 'note');
-        return $out(['run' => $r['uuid'], 'instruction' => $r['instruction'], 'feedback' => $notes, 'classes' => array_map(fn($k, $n) => ['id' => $k, 'name' => $n, 'prompt' => $cfg['prompts'][$k] ?? null], array_keys($classes ?? []), array_values($classes ?? [])),
+        return $out(['run' => $r['uuid'], 'instruction' => $r['instruction'], 'feedback' => $notes, 'history' => ai_ag_history($pdo, $r), 'classes' => array_map(fn($k, $n) => ['id' => $k, 'name' => $n, 'prompt' => $cfg['prompts'][$k] ?? null], array_keys($classes ?? []), array_values($classes ?? [])),
                      'tools' => ai_ag_tools_public($tools), 'limits' => $lim, 'planner' => $cfg['planner'], 'approve' => $cfg['approve'], 'has_index' => !empty($cfg['index_version_id']), 'has_vlm' => !empty($cfg['vlm']), 'plan' => $planPub($last),
                      'checkpoint' => $r['checkpoint_json'] ? json_decode($r['checkpoint_json'], true) : null]);
     }
@@ -646,10 +713,12 @@ function ai_ag_engine(PDO $pdo, string $jobUuid, int $uid, bool $adm, array $nam
         if ($last && $last['status'] === 'pending') ai_pj_fail(409, 'Já há um plano à espera de decisão');
         if ($late) return $out($late);
         if (ai_ag_usage($pdo, $r)['max_iterations'] >= $lim['max_iterations'] || ($last && (int)$last['rev'] >= 25)) return $out(['limit' => 'max_iterations', 'error' => 'Limite atingido: ' . $lim['max_iterations'] . ' ' . AI_AG_LIMITS['max_iterations'][3]]);
-        $auto = $cfg['approve'] === 'auto';
+        $est = ai_ag_estimate($x, $plan);
+        $auto = $cfg['approve'] === 'auto' && !$est['confirm'];   // publicar, treinar e tarefas pesadas nunca se aprovam sozinhas
         $rev = $last ? (int)$last['rev'] + 1 : 1;
         $pdo->prepare("INSERT INTO aiimg_ag_plans (run_id, rev, status, planner, plan_json, sha, decided_at, created_at) VALUES (?,?,?,?,?,?,?,?)")
             ->execute([$rid, $rev, $auto ? 'approved' : 'pending', ($in['planner'] ?? '') === 'vlm' && $cfg['vlm'] ? mb_substr("vlm:{$cfg['vlm']['id']} {$cfg['vlm']['version']}", 0, 80) : 'rules', $js, $sha, $auto ? ai_pj_now() : null, ai_pj_now()]);
+        ai_ag_save_estimate($pdo, $rid, $rev, $est);
         if (!$auto) ai_ag_set($pdo, $rid, ['status' => 'awaiting']);
         ai_ag_event($pdo, $rid, 'info', 'plan', "Plano $rev com " . count($plan['steps']) . ' passos: ' . ($auto ? 'aprovação automática' : 'à espera de aprovação'));
         return $out(['plan' => $planPub(ai_pj_row($pdo, "SELECT * FROM aiimg_ag_plans WHERE run_id=? AND rev=?", [$rid, $rev]))]);
@@ -671,8 +740,10 @@ function ai_ag_engine(PDO $pdo, string $jobUuid, int $uid, bool $adm, array $nam
         $s = null;
         foreach (json_decode($last['plan_json'], true)['steps'] as $p) if ($p['id'] === $step) $s = $p;
         if (!$s) ai_pj_fail(403, 'Esse passo não faz parte do plano aprovado');
-        if (!in_array($s['tool'], $tools, true)) return $out(['failed' => true, 'error' => "Já não há autorização para {$s['tool']}"]);
-        if ($late && !ai_pj_row($pdo, "SELECT id FROM aiimg_ag_calls WHERE run_id=? AND plan_rev=? AND step=?", [$rid, $last['rev'], $step])) return $out($late);
+        $old = ai_pj_row($pdo, "SELECT * FROM aiimg_ag_calls WHERE run_id=? AND plan_rev=? AND step=?", [$rid, $last['rev'], $step]);
+        if ($old && in_array($old['status'], ['done', 'cancelled'], true)) return $out(['call' => ai_ag_call_public($old)]);
+        if (!in_array($s['tool'], $tools, true) && !($old && $s['tool'] === 'publish_dataset')) return $out(['failed' => true, 'error' => "Já não há autorização para {$s['tool']}"]);
+        if ($late && !$old) return $out($late);
         return $out(ai_ag_call($x, (int)$last['rev'], $step, $s['tool'], $s['args']));
     }
     case 'checkpoint': {
@@ -715,6 +786,335 @@ function ai_ag_sync(PDO $pdo, array $r, array $deps): array {
     ai_ag_set($pdo, (int)$r['id'], ['status' => 'failed', 'error' => $done ? 'O motor terminou sem concluir a execução' : 'A tarefa do motor não terminou com sucesso (ver Jobs)', 'ended_at' => ai_pj_now()]);
     return ai_pj_row($pdo, "SELECT * FROM aiimg_ag_runs WHERE id=?", [$r['id']]);
 }
+// ───────────────────────── recursos e confirmações ─────────────────────────
+const AI_AG_CONFIRM = ['publish' => 'publicar a versão do dataset', 'train' => 'lançar um treino', 'heavy' => 'tarefa com elevado consumo de recursos'];
+// Pacotes de treino (kind train) instalados nos servidores que a pessoa pode usar → [id do plugin => plugin]
+function ai_ag_trainers(PDO $pdo, int $uid, bool $adm): array {
+    $o = [];
+    foreach (ai_ag_servers($pdo, $uid, $adm) as $s) foreach ($s['plugins'] as $id => $p) if (($p['kind'] ?? '') === 'train' && empty($p['unavailable'])) $o[$id] = $o[$id] ?? $p;
+    return $o;
+}
+function ai_ag_servers(PDO $pdo, int $uid, bool $adm): array {
+    $o = [];
+    foreach ($pdo->query("SELECT * FROM aiimg_servers WHERE token_hash IS NOT NULL ORDER BY id")->fetchAll(PDO::FETCH_ASSOC) as $s) {
+        if (!$adm && (int)$s['owner_id'] !== $uid) continue;   // a mesma regra do Job Manager
+        $m = json_decode((string)($s['metrics_json'] ?? ''), true);
+        $o[] = ['id' => (int)$s['id'], 'name' => $s['name'], 'plugins' => array_column((json_decode((string)$s['runtime_json'], true) ?: [])['plugins'] ?? [], null, 'id'),
+                'gpus' => is_array($m['gpus'] ?? null) ? array_map(fn($g) => (int)($g['mem_total'] ?? 0), $m['gpus']) : null];
+    }
+    return $o;
+}
+// Quanto custa um plano, antes de o aprovar: por passo, tarefas, imagens (limite superior), GPU e servidores capazes. A VRAM é a do passo maior: nunca se soma.
+function ai_ag_estimate(array $x, array $plan): array {
+    ['pdo' => $pdo, 'cfg' => $cfg, 'lim' => $lim, 'S' => $S, 'run' => $run] = $x;
+    $srv = ai_ag_servers($pdo, $x['uid'], $x['adm']);
+    if ($cfg['server_id']) $srv = array_values(array_filter($srv, fn($s) => $s['id'] === (int)$cfg['server_id']));
+    $all = ai_md_count($pdo, $S);
+    $n = []; $steps = []; $tot = ['jobs' => 0, 'image_ops' => 0, 'vram_mb' => 0]; $cf = []; $none = [];
+    $plug = ['detect' => AI_GD_PKG . '.batch', 'segment' => AI_SAM_PKG . '.batch', 'vlm' => AI_AG_VLM_PKG . '.batch', 'embed' => AI_EMB_PKG . '.embed', 'index' => AI_EMB_PKG . '.analyze'];
+    foreach ($plan['steps'] as $s) {
+        $a = (array)$s['args']; $t = $s['tool']; $spec = AI_AG_TOOLS[$t];
+        $in = 0;
+        foreach (['images', 'from'] as $k) foreach ((array)($a[$k] ?? []) as $ref) {
+            if (isset($n[substr($ref, 1)])) $in = max($in, $n[substr($ref, 1)]);
+            elseif (preg_match('/^\$r(\d+)\.(s\d+)$/D', $ref, $m) && ($c = ai_pj_row($pdo, "SELECT shas_json FROM aiimg_ag_calls WHERE run_id=? AND plan_rev=? AND step=?", [$run['id'], (int)$m[1], $m[2]]))) $in = max($in, count(json_decode((string)$c['shas_json'], true) ?: []));
+        }
+        $img = $in; $ops = 0;
+        switch ($t) {
+        case 'dataset_info': case 'publish_dataset': $img = $all; break;
+        case 'dataset_query':
+            [$fw, $args] = ai_ex_from($pdo, $S, array_intersect_key($a, ['q' => 1, 'split' => 1, 'classes' => 1, 'annotated' => 1]), $x['uid'], $x['adm']);
+            $st = $pdo->prepare("SELECT COUNT(DISTINCT i.sha256) FROM $fw"); $st->execute($args);
+            $img = min((int)$st->fetchColumn(), $a['limit'] ?? $lim['max_images'], $lim['max_images']); break;
+        case 'previous_images': $img = min(count(ai_ag_previous($pdo, $run, (int)$S['id'])), $a['limit'] ?? $lim['max_images'], $lim['max_images']); break;
+        case 'dino_index': $img = $ops = $all; break;
+        case 'similar_search': $ops = min(20, $in); $img = min($all, $a['k'] ?? 50); break;
+        case 'train': $img = $ops = array_sum(ai_ag_train_counts($pdo, (int)$S['id'])); break;
+        case 'detect': case 'segment': case 'vlm_filter': case 'vlm_classify': case 'vlm_verify': $ops = $in; break;
+        }
+        $n[$s['id']] = $img;
+        $e = ['id' => $s['id'], 'tool' => $t, 'images' => $img, 'jobs' => empty($spec['job']) ? 0 : ($t === 'dino_index' ? 2 : 1), 'image_ops' => $ops];
+        if ($e['jobs']) {
+            $need = $spec['need']; $pid = $need === 'train' ? $cfg['train']['id'] : $plug[$need];
+            $vram = 0;
+            if (isset($cfg[$need]['version']) && ($v = ai_mr_version($pdo, $cfg[$need]['id'], $cfg[$need]['version']))) { $vram = (int)((json_decode($v['manifest'], true) ?: [])['requirements']['vram_mb'] ?? 0); $e['model'] = $cfg[$need]['id']; }
+            if ($need === 'train') { $e['model'] = $pid; $vram = (int)max(array_merge([0], array_map(fn($q) => (int)($q['plugins'][$pid]['resources']['vram_mb'] ?? 0), $srv))); }
+            $e['vram_mb'] = $vram;
+            $can = array_filter($srv, fn($q) => isset($q['plugins'][$pid]) && empty($q['plugins'][$pid]['unavailable']) && (!$vram || $q['gpus'] === null || array_filter($q['gpus'], fn($g) => $g >= $vram)));
+            $e['servers'] = array_values(array_column($can, 'name'));
+            if (!$can) $none[] = $s['id'];
+            $tot['jobs'] += $e['jobs']; $tot['image_ops'] += $ops; $tot['vram_mb'] = max($tot['vram_mb'], $vram);
+        }
+        if ($t === 'publish_dataset') $cf[] = ['code' => 'publish', 'msg' => "Publicar «{$S['name']}» ($all imagens): a versão fica imutável e não se pode desfazer"];
+        if ($t === 'train') $cf[] = ['code' => 'train', 'msg' => "Treinar com {$e['model']} em $img imagens: pode ocupar uma GPU durante horas"];
+        $steps[] = $e;
+    }
+    if ($tot['image_ops'] >= AI_AG_HEAVY['image_ops'] || $tot['jobs'] >= AI_AG_HEAVY['jobs']) $cf[] = ['code' => 'heavy', 'msg' => "Até {$tot['image_ops']} imagens a passar por modelos, em {$tot['jobs']} tarefas"];
+    return ['steps' => $steps, 'total' => $tot, 'confirm' => $cf, 'without_server' => $none];
+}
+function ai_ag_save_estimate(PDO $pdo, int $rid, int $rev, array $est): void {
+    $pdo->prepare("INSERT INTO aiimg_ag_estimates (run_id, rev, est_json) VALUES (?,?,?)")->execute([$rid, $rev, ai_ds_json($est)]);
+}
+// O que este plano pede para confirmar foi mesmo confirmado por quem aprova? → códigos confirmados
+function ai_ag_confirm(PDO $pdo, array $r, array $S, int $rev, $given, int $uid): array {
+    $e = ai_pj_row($pdo, "SELECT est_json FROM aiimg_ag_estimates WHERE run_id=? AND rev=?", [$r['id'], $rev]);
+    $need = $e ? (json_decode($e['est_json'], true)['confirm'] ?? []) : [];
+    $given = is_array($given) ? $given : [];
+    if ($miss = array_filter($need, fn($c) => !in_array($c['code'], $given, true))) ai_pj_fail(409, 'Este plano precisa de confirmação explícita: ' . implode('; ', array_column($miss, 'msg')));
+    $codes = array_values(array_unique(array_column($need, 'code')));
+    if (in_array('publish', $codes, true)) ai_md_need($pdo, $S, 'publish', $uid, 'agentic.publish');
+    return $codes;
+}
+
+// ───────────────────────── conversas ─────────────────────────
+function ai_ag_chat_of(PDO $pdo, int $rid): ?array {
+    return ai_pj_row($pdo, "SELECT c.*, m.id AS msg_id FROM aiimg_ag_msgs m JOIN aiimg_ag_chats c ON c.id=m.chat_id WHERE m.run_id=? AND m.kind='ask' LIMIT 1", [$rid]) ?: null;
+}
+function ai_ag_msg(PDO $pdo, array $run, int $uid, string $kind, string $text, ?int $chat = null): void {   // ask | fix | event; execuções sem conversa não guardam mensagens
+    $chat = $chat ?? (ai_ag_chat_of($pdo, (int)$run['id'])['id'] ?? null);
+    if (!$chat) return;
+    $pdo->prepare("INSERT INTO aiimg_ag_msgs (chat_id, run_id, kind, text, user_id, created_at) VALUES (?,?,?,?,?,?)")->execute([$chat, $run['id'], $kind, $text, $uid, ai_pj_now()]);
+    $pdo->prepare("UPDATE aiimg_ag_chats SET updated_at=? WHERE id=?")->execute([ai_pj_now(), $chat]);
+}
+function ai_ag_earlier(PDO $pdo, array $run): array {   // execuções anteriores da mesma conversa, da mais recente para a mais antiga
+    if (!($c = ai_ag_chat_of($pdo, (int)$run['id']))) return [];
+    $st = $pdo->prepare("SELECT r.* FROM aiimg_ag_msgs m JOIN aiimg_ag_runs r ON r.id=m.run_id WHERE m.chat_id=? AND m.kind='ask' AND r.id<? ORDER BY r.id DESC LIMIT 8");
+    $st->execute([$c['id'], $run['id']]);
+    return $st->fetchAll(PDO::FETCH_ASSOC);
+}
+function ai_ag_history(PDO $pdo, array $run): array {
+    $o = [];
+    foreach (array_reverse(ai_ag_earlier($pdo, $run)) as $r) {
+        $st = $pdo->prepare("SELECT note FROM aiimg_ag_plans WHERE run_id=? AND status='rejected' AND note IS NOT NULL ORDER BY rev"); $st->execute([$r['id']]);
+        $o[] = ['instruction' => mb_substr($r['instruction'], 0, 1000), 'feedback' => array_map(fn($n) => mb_substr($n, 0, 500), $st->fetchAll(PDO::FETCH_COLUMN)), 'status' => $r['status'], 'summary' => mb_substr((string)strtok((string)$r['summary'], "\n"), 0, 300)];
+    }
+    return $o;
+}
+function ai_ag_in_version(PDO $pdo, int $vid, array $shas): array {   // mantém a ordem
+    $in = [];
+    foreach (array_chunk($shas, 400) as $ch) {
+        $st = $pdo->prepare('SELECT DISTINCT i.sha256 FROM aiimg_ds_members m JOIN aiimg_items i ON i.id=m.item_id WHERE m.version_id=? AND i.sha256 IN (' . ai_wf_in($ch) . ')');
+        $st->execute(array_merge([$vid], $ch));
+        foreach ($st->fetchAll(PDO::FETCH_COLUMN) as $s) $in[$s] = 1;
+    }
+    return array_values(array_filter($shas, fn($s) => isset($in[$s])));
+}
+// Imagens do último resultado da conversa que ainda pertencem a esta versão
+function ai_ag_previous(PDO $pdo, array $run, int $vid): array {
+    foreach (ai_ag_earlier($pdo, $run) as $r) {
+        $c = ai_pj_row($pdo, "SELECT shas_json FROM aiimg_ag_calls WHERE run_id=? AND status='done' AND shas_json IS NOT NULL AND shas_json<>'[]' ORDER BY id DESC LIMIT 1", [$r['id']]);
+        if ($c) return ai_ag_in_version($pdo, $vid, json_decode($c['shas_json'], true) ?: []);
+    }
+    return [];
+}
+function ai_ag_chat(PDO $pdo, string $uuid, int $uid, bool $isAdmin): array {   // [conversa, âmbito]: vê-a quem vê o dataset em que começou
+    $c = ai_pj_row($pdo, "SELECT * FROM aiimg_ag_chats WHERE uuid=?", [$uuid]);
+    if (!$c) ai_pj_fail(404, 'Conversa não encontrada');
+    try { return [$c, ai_md_scope($pdo, ['version_id' => (int)$c['version_id']], $uid, $isAdmin)]; }
+    catch (AiPjError $e) { ai_pj_fail(404, 'Conversa não encontrada'); }
+    return [];
+}
+function ai_ag_chat_public(PDO $pdo, array $c, array $names): array {
+    $l = ai_pj_row($pdo, "SELECT r.status, d.name FROM aiimg_ag_msgs m JOIN aiimg_ag_runs r ON r.id=m.run_id LEFT JOIN aiimg_datasets d ON d.id=r.dataset_id WHERE m.chat_id=? AND m.kind='ask' ORDER BY m.id DESC LIMIT 1", [$c['id']]);
+    return ['uuid' => $c['uuid'], 'title' => $c['title'], 'project_id' => (int)$c['project_id'], 'dataset_id' => (int)$c['dataset_id'], 'version_id' => (int)$c['version_id'], 'archived' => (bool)(int)$c['archived'], 'status' => $l['status'] ?? null, 'dataset' => $l['name'] ?? null,
+            'created_by' => $names[$c['created_by']] ?? null, 'created_at' => $c['created_at'], 'updated_at' => $c['updated_at']];
+}
+
+// ───────────────────────── agrupar e treinar ─────────────────────────
+function ai_ag_index_id(array $x, int $rev, array $a): int {
+    $ix = isset($a['index']) ? (int)(json_decode((string)ai_ag_ref_call($x, $rev, $a['index'])['result_json'], true)['index_version_id'] ?? 0) : (int)($x['cfg']['index_version_id'] ?? 0);
+    if (!$ix) ai_pj_fail(422, 'Sem índice de semelhança: escolhe um na configuração ou usa dino_index antes');
+    return $ix;
+}
+function ai_ag_train_counts(PDO $pdo, int $vid): array {
+    $st = $pdo->prepare("SELECT split, COUNT(*) AS n FROM aiimg_ds_members WHERE version_id=? AND split IN ('train','val') GROUP BY split"); $st->execute([$vid]);
+    return array_map('intval', array_column($st->fetchAll(PDO::FETCH_ASSOC), 'n', 'split')) + ['train' => 0, 'val' => 0];
+}
+// Treino: tarefa do Job Manager com o pacote de treino escolhido. Recebe só o conjunto de treino e o de validação (o de teste nunca sai do PK) e as
+// anotações validadas. O passo termina ao lançar a tarefa: um treino pode durar mais do que o motor; o estado vê-se na conversa e em Jobs.
+// Contrato (pktrain-request/1): entradas pedido/{spec.json, annotations.jsonl} e imagens (manifesto); saída out/result.json {"metrics": {nome: número}} e o que o pacote quiser.
+function ai_ag_train(array $x, array $call, array $a): array {
+    ['pdo' => $pdo, 'S' => $S, 'deps' => $deps, 'cfg' => $cfg, 'classes' => $classes] = $x;
+    $vid = (int)$S['id']; $v = $S['c']['v'];
+    if ($v['status'] !== 'published') ai_pj_fail(422, 'Treina-se com uma versão publicada (imutável): publica primeiro esta versão');
+    $n = ai_ag_train_counts($pdo, $vid);
+    if (!$n['train'] || !$n['val']) ai_pj_fail(422, 'A versão precisa de imagens de treino e de validação: divide-a em Datasets antes de publicar');
+    $plug = ai_ag_trainers($pdo, $x['uid'], $x['adm'])[$cfg['train']['id']] ?? null;
+    if (!$plug) ai_pj_fail(422, 'O pacote de treino já não está instalado em nenhum dos teus servidores');
+    if (empty($deps['store']['put']) || empty($deps['job'])) ai_pj_fail(409, 'Armazenamento (MinIO) ou Job Manager indisponível');
+    $st = $pdo->prepare("SELECT i.*, m.split FROM aiimg_ds_members m JOIN aiimg_items i ON i.id=m.item_id WHERE m.version_id=? AND m.split IN ('train','val') ORDER BY m.item_id"); $st->execute([$vid]);
+    $mf = ''; $split = [];
+    while ($i = $st->fetch(PDO::FETCH_ASSOC)) { $mf .= ai_ds_manifest_line($i); $split[$i['sha256']] = $i['split']; }
+    $an = ''; $boxes = 0;
+    foreach (array_chunk(array_keys($split), 400) as $ch) foreach (ai_cov_lines($pdo, $S['c'], ['validated'], true, array_map('strval', $ch)) as [$sha, $doc]) if (!empty($doc['annotations']) && isset($split[$sha])) {
+        $an .= ai_ds_json(['sha256' => $sha, 'split' => $split[$sha]] + $doc) . "\n"; $boxes += count($doc['annotations']);
+    }
+    if (!$boxes) ai_pj_fail(422, 'Nenhuma anotação validada no treino e na validação: as propostas por validar não servem para treinar');
+    $u = ai_io_uuid(); $pre = "agentic/{$x['run']['uuid']}/$u";
+    ai_emb_put($deps, 'ai-derived', "$pre/request/spec.json", ai_ds_json(['format' => 'pktrain-request/1', 'run' => $u, 'dataset' => ['id' => (int)$S['dataset_id'], 'version_id' => $vid, 'number' => (int)$v['number'], 'manifest_sha256' => $v['manifest_sha256']],
+        'classes' => array_map(fn($k, $c) => ['id' => $k, 'name' => $c], array_keys($classes ?? []), array_values($classes ?? [])), 'images' => $n, 'annotations' => $boxes, 'test_excluded' => true]), 'application/json');
+    ai_emb_put($deps, 'ai-derived', "$pre/request/annotations.jsonl", $an, 'application/x-ndjson');
+    ai_emb_put($deps, 'ai-datasets', "$pre/train-val.jsonl", $mf, 'application/x-ndjson');
+    ($deps['job'])(['uuid' => $u, 'type' => $cfg['train']['id'], 'name' => mb_substr('Treino: ' . $x['run']['name'], 0, 80), 'params' => (object)(isset($a['epochs'], $plug['params']['epochs']) ? ['epochs' => $a['epochs']] : []),
+        'inputs' => [['kind' => 's3', 'ref' => "ai-derived/$pre/request/", 'name' => 'pedido'], ['kind' => 's3', 'ref' => "ai-datasets/$pre/train-val.jsonl", 'name' => 'imagens']], 'outputs' => [['kind' => 's3', 'ref' => "ai-derived/$pre/out/", 'name' => 'modelo']],
+        'server_id' => $cfg['server_id'] ?: null, 'category' => 'training', 'timeout' => 604800]);
+    return ['status' => 'done', 'job_uuid' => $u, 'data' => ['train' => "$pre/out"], 'result' => ['launched' => true, 'images' => $n, 'annotations' => $boxes] + (isset($a['epochs']) && !isset($plug['params']['epochs']) ? ['ignored' => 'epochs: o pacote não aceita este parâmetro'] : [])];
+}
+// Chamadas com o estado da tarefa no servidor: progresso das que correm e, nos treinos, as métricas no fim
+function ai_ag_calls_live(array $run, array $calls, array $deps): array {
+    $live = array_values(array_filter(array_map(fn($c) => $c['job_uuid'] && (in_array($c['status'], ['queued', 'running'], true) || $c['tool'] === 'train') ? $c['job_uuid'] : null, $calls)));
+    $ji = $live && !empty($deps['job_info']) ? ($deps['job_info'])($live) : [];
+    return array_map(function ($c) use ($deps, $ji, $live) {
+        $o = ai_ag_call_public($c) + ['has_items' => $c['shas_json'] !== null && $c['shas_json'] !== '[]'];
+        if (!in_array($c['job_uuid'], $live, true)) return $o;
+        $o['job'] = $ji[$c['job_uuid']] ?? ['status' => !empty($deps['job_status']) ? ($deps['job_status'])($c['job_uuid']) : null];
+        if ($c['tool'] === 'train' && $o['job']['status'] === 'completed') {
+            $m = ai_emb_get_json($deps, json_decode((string)$c['data_json'], true)['train'] . '/result.json')['metrics'] ?? null;
+            $o['metrics'] = (object)array_slice(array_filter(is_array($m) ? $m : [], fn($v) => is_int($v) || is_float($v)), 0, 20, true);
+        }
+        return $o;
+    }, $calls);
+}
+// Repetir a partir de um passo, com outros argumentos se for preciso: plano novo só com ele e o que depende dele; o resto reaproveita-se por referência ($rN.sM)
+function ai_ag_repeat_plan(array $plan, int $rev, string $step, array $args): ?array {
+    $ids = []; $out = [];
+    $ref = function ($v) use (&$ids, $rev) { return is_string($v) && preg_match('/^\$(s\d+)$/D', $v, $m) ? (isset($ids[$m[1]]) ? '$' . $ids[$m[1]] : "\$r$rev.{$m[1]}") : $v; };
+    foreach ($plan['steps'] as $s) {
+        $refs = [];
+        foreach (['images', 'from', 'index'] as $k) foreach ((array)($s['args'][$k] ?? []) as $v) if (is_string($v)) $refs[] = substr($v, 1);
+        if ($s['id'] !== $step && !array_intersect($refs, array_keys($ids))) continue;
+        $a = $s['id'] === $step ? array_filter($args + $s['args'], fn($v) => $v !== null) : $s['args'];
+        foreach (['images', 'from', 'index'] as $k) if (isset($a[$k])) $a[$k] = is_array($a[$k]) ? array_map($ref, $a[$k]) : $ref($a[$k]);
+        $ids[$s['id']] = 's' . (count($out) + 1);
+        $out[] = ['id' => $ids[$s['id']], 'tool' => $s['tool'], 'args' => $a, 'why' => $s['id'] === $step ? "repetir $step do plano $rev a pedido de uma pessoa" : ($s['why'] ?? '')];
+    }
+    return $out ? ['summary' => "Repetir a partir de $step do plano $rev.", 'steps' => $out] : null;
+}
+// Imagens de um passo com o que se encontrou nelas: propostas gravadas (com a revisão actual, para decidir) ou candidatas ainda não gravadas
+function ai_ag_items(PDO $pdo, array $r, array $S, array $call, array $P, array $x): array {
+    $did = (int)$S['dataset_id']; $data = json_decode((string)$call['data_json'], true) ?: [];
+    $all = json_decode((string)$call['shas_json'], true) ?: [];
+    $lim = max(1, min(60, (int)($P['limit'] ?? 24))); $pg = max(0, (int)($P['page'] ?? 0));
+    $anns = []; $dims = [];
+    if ($call['tool'] === 'propose') {
+        $st = $pdo->prepare("SELECT p.image_sha256 AS s, a.uid, a.revision, a.status, a.origin, a.data_json, p.model, p.confidence FROM aiimg_ag_anns p JOIN aiimg_annotations a ON a.dataset_id=p.dataset_id AND a.image_sha256=p.image_sha256 AND a.uid=p.ann_uid AND a.is_current=1 WHERE p.call_id=? ORDER BY p.id");
+        $st->execute([$call['id']]);
+        $cnt = [];
+        foreach ($st->fetchAll(PDO::FETCH_ASSOC) as $p) {
+            $d = json_decode($p['data_json'], true) ?: [];
+            $k = $p['status'] === 'pending' && $p['origin'] === 'human' ? 'accepted' : $p['status'];   // aceite por quem só anota: fica humana, por validar
+            $cnt[$k] = ($cnt[$k] ?? 0) + 1;
+            $anns[$p['s']][] = ['id' => $p['uid'], 'revision' => (int)$p['revision'], 'status' => $k, 'type' => $d['type'] ?? null, 'class_id' => $d['class']['id'] ?? null, 'box' => ai_wf_bbox($d), 'model' => $p['model'], 'confidence' => $p['confidence'] !== null ? (float)$p['confidence'] : null];
+        }
+        if (!empty($P['pending'])) $all = array_values(array_filter($all, fn($s) => array_filter($anns[$s] ?? [], fn($a) => $a['status'] === 'pending')));
+    }
+    $shas = array_slice($all, $pg * $lim, $lim);
+    if (isset($data['cand']) && $shas) {
+        $want = array_flip($shas); $left = count($shas);
+        foreach ($data['cand']['shards'] as $sh) {
+            if ($left <= 0) break;
+            ai_ag_cand_docs($x, $data['cand'], $sh, function ($sha, $dim, $as) use (&$anns, &$dims, &$left, $want) {
+                if (!isset($want[$sha])) return;
+                $dims[$sha] = $dim; $left--;
+                $anns[$sha] = array_map(fn($a) => ['id' => $a['id'], 'status' => 'candidate', 'type' => $a['type'], 'class_id' => $a['class']['id'], 'box' => ai_wf_bbox($a), 'confidence' => $a['confidence'] ?? null], array_slice($as, 0, 100));
+            });
+        }
+    }
+    $items = [];
+    if ($shas) {
+        $st = $pdo->prepare('SELECT sha256, MIN(name) AS name FROM aiimg_items WHERE sha256 IN (' . ai_wf_in($shas) . ') GROUP BY sha256'); $st->execute($shas);
+        $nm = array_column($st->fetchAll(PDO::FETCH_ASSOC), 'name', 'sha256');
+        $st = $pdo->prepare('SELECT * FROM aiimg_an_images WHERE sha256 IN (' . ai_wf_in($shas) . ')'); $st->execute($shas);
+        foreach ($st->fetchAll(PDO::FETCH_ASSOC) as $i) $dims[$i['sha256']] = [(int)$i['width'], (int)$i['height']];
+        $st = $pdo->prepare('SELECT i.id, i.sha256, i.size, i.name, i.collection_id, m.split FROM aiimg_ds_members m JOIN aiimg_items i ON i.id=m.item_id WHERE m.version_id=? AND i.sha256 IN (' . ai_wf_in($shas) . ') ORDER BY i.id');
+        $st->execute(array_merge([$S['id']], $shas));
+        $im = array_column($st->fetchAll(PDO::FETCH_ASSOC), null, 'sha256');
+        $pub = $im ? array_column(ai_md_items_public($pdo, $S, array_values($im), $x['deps'], ['thumb', 'meta']), null, 'sha256') : [];
+        foreach ($shas as $s) $items[] = ['sha256' => $s, 'name' => $nm[$s] ?? '', 'dims' => $dims[$s] ?? null, 'v' => $pub[$s]['v'] ?? null, 'anns' => $anns[$s] ?? []];
+    }
+    return ['total' => count($all), 'page' => $pg, 'limit' => $lim, 'items' => $items, 'groups' => $data['groups'] ?? null, 'counts' => (object)($cnt ?? []), 'kind' => $call['tool'] === 'propose' ? 'proposals' : (isset($data['cand']) ? 'candidates' : 'images')];
+}
+
+// Cria uma execução e lança o motor. $strict: pedido directo do Agentic Labeling (precisa de ontologia, anotação e modelos); numa conversa basta poder executar
+function ai_ag_new_run(PDO $pdo, array $P, int $uid, bool $isAdmin, array $deps, bool $strict): array {
+    $now = ai_pj_now();
+    $S = ai_md_scope($pdo, ['version_id' => (int)($P['version_id'] ?? 0)], $uid, $isAdmin);
+    if (ai_ex_is_agg($pdo, $S)) ai_pj_fail(422, 'O agente grava propostas numa versão de dataset (os agregados anotam-se nas versões de origem)');
+    ai_md_need($pdo, $S, 'run', $uid, 'ag_create');
+    if ($strict) ai_md_need($pdo, $S, 'annotate', $uid, 'ag_create');
+    $c = ai_ds_ctx($pdo, (int)$S['dataset_id'], $uid, $isAdmin);
+    $classes = ai_an_classes($c['d']);
+    if (!$classes && $strict) ai_pj_fail(422, 'O dataset precisa de uma ontologia com classes');
+    $txt = ai_pj_text($P['instruction'] ?? '', 4000, true);
+    if (mb_strlen($txt) < 3) ai_pj_fail(422, 'instruction: diz o que o agente deve fazer');
+    $k = is_array($P['config'] ?? null) ? $P['config'] : [];
+    $cfg = [];
+    foreach (['detect' => 'ai_gd_model', 'segment' => 'ai_sam_model', 'embed' => 'ai_emb_model', 'vlm' => 'ai_ag_vlm_model'] as $m => $fn) {
+        $cfg[$m] = null;
+        if (empty($k[$m])) continue;
+        $mid = (string)($k[$m]['id'] ?? ''); $ver = (string)($k[$m]['version'] ?? '');
+        $fn($pdo, $mid, $ver);
+        $cfg[$m] = ['id' => $mid, 'version' => $ver];
+    }
+    $cfg['index_version_id'] = null;
+    if (!empty($k['index_version_id'])) $cfg['index_version_id'] = (int)ai_emb_version_for($pdo, (int)$k['index_version_id'], $uid, $isAdmin, $deps)['id'];
+    $cfg['train'] = null;
+    if (!empty($k['train'])) {
+        $tid = (string)(is_array($k['train']) ? ($k['train']['id'] ?? '') : $k['train']);
+        if (!isset(ai_ag_trainers($pdo, $uid, $isAdmin)[$tid])) ai_pj_fail(422, 'Esse pacote de treino não está instalado em nenhum dos teus servidores');
+        $cfg['train'] = ['id' => $tid];
+    }
+    $cfg['prompts'] = [];
+    foreach (is_array($k['prompts'] ?? null) ? $k['prompts'] : [] as $cid => $t) {
+        if (trim((string)$t) === '') continue;
+        $cfg['prompts'][(int)$cid] = ai_gd_clean_prompts([['text' => $t, 'class_id' => (int)$cid]], $classes ?? [])[0]['text'];
+    }
+    $want = is_array($k['tools'] ?? null) ? $k['tools'] : array_keys(AI_AG_TOOLS);
+    if (array_filter($want, fn($t) => !is_string($t) || !isset(AI_AG_TOOLS[$t]))) ai_pj_fail(422, 'tools: ferramenta desconhecida');
+    $cfg['tools'] = array_values(array_unique($want));
+    foreach (['planner' => ['auto', 'rules', 'vlm'], 'engine' => ['builtin', 'langgraph'], 'approve' => ['plan', 'auto']] as $f => $vals) {
+        $cfg[$f] = $k[$f] ?? $vals[0];
+        if (!in_array($cfg[$f], $vals, true)) ai_pj_fail(422, "$f: " . implode(', ', $vals));
+    }
+    if ($cfg['planner'] === 'vlm' && !$cfg['vlm']) ai_pj_fail(422, 'O planeamento por VLM precisa de um VLM escolhido');
+    $cfg['server_id'] = !empty($k['server_id']) ? (int)$k['server_id'] : null;
+    $lim = ai_ag_limits($P['limits'] ?? []);
+    if ($strict && !array_intersect(ai_ag_allowed_tools($cfg, $S['caps']), ['detect', 'segment', 'vlm_classify', 'vlm_filter', 'similar_search'])) ai_pj_fail(422, 'Escolhe pelo menos um modelo: sem modelos o agente só consegue consultar o dataset');
+    $st = $pdo->prepare("SELECT COUNT(*) FROM aiimg_ag_runs WHERE created_by=? AND status IN ('queued','running','awaiting')");
+    $st->execute([$uid]);
+    if ((int)$st->fetchColumn() >= AI_AG_OPEN_PER_USER) ai_pj_fail(429, 'Tens ' . AI_AG_OPEN_PER_USER . ' execuções abertas: espera que terminem ou cancela uma');
+    $r = ['uuid' => ai_io_uuid(), 'name' => ai_pj_text($P['name'] ?? '', 120) ?: mb_substr(strtok($txt, "\n"), 0, 80), 'limits_json' => ai_ds_json($lim)];
+    [$ju, $warn] = ai_ag_launch($r, $cfg, $deps);
+    $pdo->prepare("INSERT INTO aiimg_ag_runs (uuid, project_id, dataset_id, version_id, name, instruction, config_json, limits_json, status, job_uuid, created_by, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,'queued',?,?,?,?)")
+        ->execute([$r['uuid'], $S['project_id'], $S['dataset_id'], $S['id'], $r['name'], $txt, ai_ds_json(['prompts' => (object)$cfg['prompts']] + $cfg), $r['limits_json'], $ju, $uid, $now, $now]);
+    ai_pj_audit($pdo, $uid, (int)$S['project_id'], 'agentic.create', 'run:' . $r['uuid'], ['dataset' => $S['name'], 'engine' => $cfg['engine'], 'approve' => $cfg['approve']]);
+    return ['ok' => true, 'uuid' => $r['uuid'], 'job_uuid' => $ju, 'warning' => $warn];
+}
+function ai_ag_full(PDO $pdo, string $uuid, int $uid, bool $isAdmin, array $names, array $deps): array {
+    [$r, $S] = ai_ag_run($pdo, $uuid, $uid, $isAdmin);
+    $r = ai_ag_sync($pdo, $r, $deps);
+    $c = ai_ds_ctx($pdo, (int)$r['dataset_id'], $uid, $isAdmin);
+    $rid = (int)$r['id'];
+    $est = [];
+    foreach ($pdo->query("SELECT * FROM aiimg_ag_estimates WHERE run_id=$rid")->fetchAll(PDO::FETCH_ASSOC) as $e) $est[(int)$e['rev']] = json_decode($e['est_json'], true) + ['confirmed' => json_decode((string)$e['confirmed_json'], true) ?: [], 'confirmed_by' => $names[$e['confirmed_by']] ?? null];
+    $calls = $pdo->query("SELECT * FROM aiimg_ag_calls WHERE run_id=$rid ORDER BY id")->fetchAll(PDO::FETCH_ASSOC);
+    return ['run' => ai_ag_public($pdo, $r, $names), 'chat' => ai_ag_chat_of($pdo, $rid)['uuid'] ?? null, 'caps' => $S['caps'], 'dataset' => $S['name'], 'classes' => (object)(ai_an_classes($c['d']) ?? []),
+            'plans' => array_map(fn($p) => ['rev' => (int)$p['rev'], 'status' => $p['status'], 'planner' => $p['planner'], 'plan' => json_decode($p['plan_json'], true), 'sha256' => $p['sha'], 'note' => $p['note'],
+                'decided_by' => $p['decided_by'] ? ($names[$p['decided_by']] ?? null) : null, 'created_at' => $p['created_at'], 'estimate' => $est[(int)$p['rev']] ?? null], $pdo->query("SELECT * FROM aiimg_ag_plans WHERE run_id=$rid ORDER BY rev")->fetchAll(PDO::FETCH_ASSOC)),
+            'calls' => ai_ag_calls_live($r, $calls, $deps)];
+}
+function ai_ag_cancel(PDO $pdo, array $r, int $uid, array $names, callable $depsFor): void {
+    $now = ai_pj_now();
+    if (in_array($r['status'], AI_AG_FINAL, true)) ai_pj_fail(409, 'A execução já terminou');
+    ai_ag_set($pdo, (int)$r['id'], ['status' => 'cancelled', 'ended_at' => $now]);   // primeiro o estado: a partir daqui o motor já não consegue pedir nada
+    $own = $depsFor((int)$r['created_by']);
+    $jobs = $pdo->query("SELECT job_uuid FROM aiimg_ag_calls WHERE run_id=" . (int)$r['id'] . " AND status IN ('queued','running') AND job_uuid IS NOT NULL")->fetchAll(PDO::FETCH_COLUMN);
+    foreach (array_filter(array_merge([$r['job_uuid']], $jobs)) as $j) if (!empty($own['job_cancel'])) ($own['job_cancel'])($j);
+    $pdo->prepare("UPDATE aiimg_ag_calls SET status='cancelled', ended_at=? WHERE run_id=? AND status IN ('starting','queued','running')")->execute([$now, $r['id']]);
+    ai_ag_event($pdo, (int)$r['id'], 'warn', 'cancel', 'Cancelada por ' . ($names[$uid] ?? "user$uid") . ' (' . count($jobs) . ' tarefa(s) de modelos paradas)');
+    ai_ag_msg($pdo, $r, $uid, 'event', 'Interrompeu a execução');
+    ai_pj_audit($pdo, $uid, (int)$r['project_id'], 'agentic.cancel', 'run:' . $r['uuid'], ['jobs' => count($jobs)]);
+}
 function ai_ag_api(PDO $pdo, string $action, string $method, int $uid, bool $isAdmin, array $names, array $in, array $get, array $deps, callable $depsFor): array {
     if (!in_array($action, AI_AG_GET, true) && $method !== 'POST') ai_pj_fail(405, 'POST');
     $P = in_array($action, AI_AG_GET, true) ? $get : $in;
@@ -739,55 +1139,11 @@ function ai_ag_api(PDO $pdo, string $action, string $method, int $uid, bool $isA
             $srv[] = ['id' => (int)$s['id'], 'name' => $s['name'], 'builtin' => $has(AI_AG_PKG . '.run'), 'langgraph' => $has(AI_AG_PKG . '.run_langgraph'), 'tools' => array_values(array_filter(array_keys($kind), fn($k) => $has($k . ($k === AI_EMB_PKG ? '.embed' : '.batch'))))];
         }
         return ['caps' => $S['caps'], 'agg' => ai_ex_is_agg($pdo, $S), 'classes' => array_map(fn($k, $n) => ['id' => $k, 'name' => $n], array_keys(ai_an_classes($c['d']) ?? []), array_values(ai_an_classes($c['d']) ?? [])), 'images' => ai_md_count($pdo, $S),
-                'models' => $models, 'indexes' => $ix->fetchAll(PDO::FETCH_ASSOC), 'servers' => $srv, 'tools' => ai_ag_tools_public(array_keys(AI_AG_TOOLS)),
+                'models' => $models, 'version_status' => $S['c']['v']['status'], 'heavy' => AI_AG_HEAVY, 'trainers' => array_values(array_map(fn($p) => ['id' => $p['id'], 'description' => $p['description'] ?? ''], ai_ag_trainers($pdo, $uid, $isAdmin))), 'indexes' => $ix->fetchAll(PDO::FETCH_ASSOC), 'servers' => $srv, 'tools' => ai_ag_tools_public(array_keys(AI_AG_TOOLS)),
                 'tool_needs' => array_map(fn($t) => ['cap' => $t['cap'], 'need' => $t['need'] ?? null], AI_AG_TOOLS), 'limits' => AI_AG_LIMITS];
     }
     case 'ag_create': {   // {version_id, instruction, name?, config{detect,segment,embed,vlm: {id,version}, index_version_id, prompts{class_id: texto}, tools[], planner, engine, approve, server_id}, limits}
-        $S = ai_md_scope($pdo, ['version_id' => (int)($P['version_id'] ?? 0)], $uid, $isAdmin);
-        if (ai_ex_is_agg($pdo, $S)) ai_pj_fail(422, 'O agente grava propostas numa versão de dataset (os agregados anotam-se nas versões de origem)');
-        ai_md_need($pdo, $S, 'run', $uid, 'ag_create');
-        ai_md_need($pdo, $S, 'annotate', $uid, 'ag_create');
-        $c = ai_ds_ctx($pdo, (int)$S['dataset_id'], $uid, $isAdmin);
-        $classes = ai_an_classes($c['d']);
-        if (!$classes) ai_pj_fail(422, 'O dataset precisa de uma ontologia com classes');
-        $txt = ai_pj_text($P['instruction'] ?? '', 4000, true);
-        if (mb_strlen($txt) < 5) ai_pj_fail(422, 'instruction: diz o que o agente deve fazer');
-        $k = is_array($P['config'] ?? null) ? $P['config'] : [];
-        $cfg = [];
-        foreach (['detect' => 'ai_gd_model', 'segment' => 'ai_sam_model', 'embed' => 'ai_emb_model', 'vlm' => 'ai_ag_vlm_model'] as $m => $fn) {
-            $cfg[$m] = null;
-            if (empty($k[$m])) continue;
-            $mid = (string)($k[$m]['id'] ?? ''); $ver = (string)($k[$m]['version'] ?? '');
-            $fn($pdo, $mid, $ver);
-            $cfg[$m] = ['id' => $mid, 'version' => $ver];
-        }
-        $cfg['index_version_id'] = null;
-        if (!empty($k['index_version_id'])) $cfg['index_version_id'] = (int)ai_emb_version_for($pdo, (int)$k['index_version_id'], $uid, $isAdmin, $deps)['id'];
-        $cfg['prompts'] = [];
-        foreach (is_array($k['prompts'] ?? null) ? $k['prompts'] : [] as $cid => $t) {
-            if (trim((string)$t) === '') continue;
-            $cfg['prompts'][(int)$cid] = ai_gd_clean_prompts([['text' => $t, 'class_id' => (int)$cid]], $classes)[0]['text'];
-        }
-        $want = is_array($k['tools'] ?? null) ? $k['tools'] : array_keys(AI_AG_TOOLS);
-        if (array_filter($want, fn($t) => !is_string($t) || !isset(AI_AG_TOOLS[$t]))) ai_pj_fail(422, 'tools: ferramenta desconhecida');
-        $cfg['tools'] = array_values(array_unique($want));
-        foreach (['planner' => ['auto', 'rules', 'vlm'], 'engine' => ['builtin', 'langgraph'], 'approve' => ['plan', 'auto']] as $f => $vals) {
-            $cfg[$f] = $k[$f] ?? $vals[0];
-            if (!in_array($cfg[$f], $vals, true)) ai_pj_fail(422, "$f: " . implode(', ', $vals));
-        }
-        if ($cfg['planner'] === 'vlm' && !$cfg['vlm']) ai_pj_fail(422, 'O planeamento por VLM precisa de um VLM escolhido');
-        $cfg['server_id'] = !empty($k['server_id']) ? (int)$k['server_id'] : null;
-        $lim = ai_ag_limits($P['limits'] ?? []);
-        if (!array_intersect(ai_ag_allowed_tools($cfg, $S['caps']), ['detect', 'segment', 'vlm_classify', 'vlm_filter', 'similar_search'])) ai_pj_fail(422, 'Escolhe pelo menos um modelo: sem modelos o agente só consegue consultar o dataset');
-        $st = $pdo->prepare("SELECT COUNT(*) FROM aiimg_ag_runs WHERE created_by=? AND status IN ('queued','running','awaiting')");
-        $st->execute([$uid]);
-        if ((int)$st->fetchColumn() >= AI_AG_OPEN_PER_USER) ai_pj_fail(429, 'Tens ' . AI_AG_OPEN_PER_USER . ' execuções abertas: espera que terminem ou cancela uma');
-        $r = ['uuid' => ai_io_uuid(), 'name' => ai_pj_text($P['name'] ?? '', 120) ?: mb_substr(strtok($txt, "\n"), 0, 80), 'limits_json' => ai_ds_json($lim)];
-        [$ju, $warn] = ai_ag_launch($r, $cfg, $deps);
-        $pdo->prepare("INSERT INTO aiimg_ag_runs (uuid, project_id, dataset_id, version_id, name, instruction, config_json, limits_json, status, job_uuid, created_by, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,'queued',?,?,?,?)")
-            ->execute([$r['uuid'], $S['project_id'], $S['dataset_id'], $S['id'], $r['name'], $txt, ai_ds_json(['prompts' => (object)$cfg['prompts']] + $cfg), $r['limits_json'], $ju, $uid, $now, $now]);
-        ai_pj_audit($pdo, $uid, (int)$S['project_id'], 'agentic.create', 'run:' . $r['uuid'], ['dataset' => $S['name'], 'engine' => $cfg['engine'], 'approve' => $cfg['approve']]);
-        return ['ok' => true, 'uuid' => $r['uuid'], 'job_uuid' => $ju, 'warning' => $warn];
+        return ai_ag_new_run($pdo, $P, $uid, $isAdmin, $deps, true);
     }
     case 'ag_runs': {
         $S = ai_md_scope($pdo, ['version_id' => (int)($P['version_id'] ?? 0)], $uid, $isAdmin);
@@ -796,14 +1152,7 @@ function ai_ag_api(PDO $pdo, string $action, string $method, int $uid, bool $isA
         return ['runs' => array_map(fn($r) => ai_ag_public($pdo, ai_ag_sync($pdo, $r, $deps), $names), $st->fetchAll(PDO::FETCH_ASSOC)), 'caps' => $S['caps']];
     }
     case 'ag_get': {
-        [$r, $S] = ai_ag_run($pdo, (string)($P['uuid'] ?? ''), $uid, $isAdmin);
-        $r = ai_ag_sync($pdo, $r, $deps);
-        $c = ai_ds_ctx($pdo, (int)$r['dataset_id'], $uid, $isAdmin);
-        $rid = (int)$r['id'];
-        return ['run' => ai_ag_public($pdo, $r, $names), 'caps' => $S['caps'], 'dataset' => $S['name'], 'classes' => (object)(ai_an_classes($c['d']) ?? []),
-                'plans' => array_map(fn($p) => ['rev' => (int)$p['rev'], 'status' => $p['status'], 'planner' => $p['planner'], 'plan' => json_decode($p['plan_json'], true), 'sha256' => $p['sha'], 'note' => $p['note'],
-                    'decided_by' => $p['decided_by'] ? ($names[$p['decided_by']] ?? null) : null, 'created_at' => $p['created_at']], $pdo->query("SELECT * FROM aiimg_ag_plans WHERE run_id=$rid ORDER BY rev")->fetchAll(PDO::FETCH_ASSOC)),
-                'calls' => array_map('ai_ag_call_public', $pdo->query("SELECT * FROM aiimg_ag_calls WHERE run_id=$rid ORDER BY id")->fetchAll(PDO::FETCH_ASSOC))];
+        return ai_ag_full($pdo, (string)($P['uuid'] ?? ''), $uid, $isAdmin, $names, $deps);
     }
     case 'ag_log': {   // {uuid, after?}: só os eventos novos
         [$r] = ai_ag_run($pdo, (string)($P['uuid'] ?? ''), $uid, $isAdmin);
@@ -811,18 +1160,21 @@ function ai_ag_api(PDO $pdo, string $action, string $method, int $uid, bool $isA
         $st->execute([$r['id'], (int)($P['after'] ?? 0)]);
         return ['events' => array_map(fn($e) => ['id' => (int)$e['id'], 'data' => $e['data_json'] ? json_decode($e['data_json'], true) : null] + array_diff_key($e, ['data_json' => 1, 'id' => 1]), $st->fetchAll(PDO::FETCH_ASSOC))];
     }
-    case 'ag_plan_decide': {   // {uuid, rev, decision: approve|reject, note?}: rejeitar com nota pede um plano novo
+    case 'ag_plan_decide': {   // {uuid, rev, decision: approve|reject, note?, confirm?[]}: rejeitar com nota pede um plano novo; confirm: o que a estimativa diz que precisa de confirmação
         [$r, $S] = ai_ag_run($pdo, (string)($P['uuid'] ?? ''), $uid, $isAdmin, 'run');
         $dec = $P['decision'] ?? '';
         if (!in_array($dec, ['approve', 'reject'], true)) ai_pj_fail(422, 'decision: approve ou reject');
         $note = ai_pj_text($P['note'] ?? '', 1000, true);
         if ($dec === 'reject' && $note === '') ai_pj_fail(422, 'note: diz o que o plano deve mudar (ou cancela a execução)');
         if ($r['status'] !== 'awaiting') ai_pj_fail(409, 'Não há nenhum plano à espera de decisão');
+        $cf = $dec === 'approve' ? ai_ag_confirm($pdo, $r, $S, (int)($P['rev'] ?? 0), $P['confirm'] ?? [], $uid) : [];
         $q = $pdo->prepare("UPDATE aiimg_ag_plans SET status=?, note=?, decided_by=?, decided_at=? WHERE run_id=? AND rev=? AND status='pending'");
         $q->execute([$dec === 'approve' ? 'approved' : 'rejected', $note !== '' ? $note : null, $uid, $now, $r['id'], (int)($P['rev'] ?? 0)]);
         if (!$q->rowCount()) ai_pj_fail(409, 'Esse plano já foi decidido ou não é o actual');
         ai_ag_event($pdo, (int)$r['id'], 'info', 'plan', 'Plano ' . (int)$P['rev'] . ($dec === 'approve' ? ' aprovado' : ' rejeitado') . ' por ' . ($names[$uid] ?? "user$uid"));
-        ai_pj_audit($pdo, $uid, (int)$r['project_id'], 'agentic.plan_' . $dec, 'run:' . $r['uuid'], ['rev' => (int)$P['rev']]);
+        if ($cf) $pdo->prepare("UPDATE aiimg_ag_estimates SET confirmed_json=?, confirmed_by=? WHERE run_id=? AND rev=?")->execute([ai_ds_json($cf), $uid, $r['id'], (int)$P['rev']]);
+        ai_ag_msg($pdo, $r, $uid, $dec === 'approve' ? 'event' : 'fix', $dec === 'approve' ? 'Aprovou o plano ' . (int)$P['rev'] . ($cf ? ' e confirmou: ' . implode(', ', array_map(fn($c) => AI_AG_CONFIRM[$c], $cf)) : '') : $note);
+        ai_pj_audit($pdo, $uid, (int)$r['project_id'], 'agentic.plan_' . $dec, 'run:' . $r['uuid'], ['rev' => (int)$P['rev']] + ($cf ? ['confirmed' => $cf] : []));
         return ['ok' => true] + ai_ag_relaunch($pdo, $r, $depsFor((int)$r['created_by']));
     }
     case 'ag_resume': {   // recomeça do checkpoint; os passos já feitos não se repetem
@@ -831,19 +1183,142 @@ function ai_ag_api(PDO $pdo, string $action, string $method, int $uid, bool $isA
         if ($r['status'] !== 'failed') ai_pj_fail(409, 'Só se retoma uma execução falhada');
         $pdo->prepare("UPDATE aiimg_ag_calls SET status='starting', error=NULL, ended_at=NULL WHERE run_id=? AND status='failed'")->execute([$r['id']]);   // os passos falhados tentam-se de novo
         ai_ag_event($pdo, (int)$r['id'], 'info', 'resume', 'Retomada por ' . ($names[$uid] ?? "user$uid"));
+        ai_ag_msg($pdo, $r, $uid, 'event', 'Retomou a execução');
         ai_pj_audit($pdo, $uid, (int)$r['project_id'], 'agentic.resume', 'run:' . $r['uuid'], []);
         return ['ok' => true] + ai_ag_relaunch($pdo, $r, $depsFor((int)$r['created_by']));
     }
     case 'ag_cancel': {   // pára o motor e todas as tarefas que lançou; o que já foi proposto fica (por validar)
         [$r] = ai_ag_run($pdo, (string)($P['uuid'] ?? ''), $uid, $isAdmin, 'run');
-        if (in_array($r['status'], AI_AG_FINAL, true)) ai_pj_fail(409, 'A execução já terminou');
-        ai_ag_set($pdo, (int)$r['id'], ['status' => 'cancelled', 'ended_at' => $now]);   // primeiro o estado: a partir daqui o motor já não consegue pedir nada
+        ai_ag_cancel($pdo, $r, $uid, $names, $depsFor);
+        return ['ok' => true];
+    }
+    case 'ag_items': {   // {uuid, plan, step, page?, limit?, pending?}: resultado intermédio de um passo
+        [$r, $S] = ai_ag_run($pdo, (string)($P['uuid'] ?? ''), $uid, $isAdmin);
+        $call = ai_pj_row($pdo, "SELECT * FROM aiimg_ag_calls WHERE run_id=? AND plan_rev=? AND step=?", [$r['id'], (int)($P['plan'] ?? 0), (string)($P['step'] ?? '')]);
+        if (!$call) ai_pj_fail(404, 'Passo não encontrado');
+        if ($call['status'] !== 'done') ai_pj_fail(409, 'Este passo ainda não tem resultado');
+        $c = ai_ds_ctx($pdo, (int)$r['dataset_id'], $uid, $isAdmin);
+        return ai_ag_items($pdo, $r, $S, $call, $P, ['deps' => $deps, 'classes' => ai_an_classes($c['d'])]);
+    }
+    case 'ag_step_stop': {   // {uuid, plan, step}: pára só esta tarefa; o que depende dela não corre e a execução fecha com o que tem
+        [$r] = ai_ag_run($pdo, (string)($P['uuid'] ?? ''), $uid, $isAdmin, 'run');
+        $call = ai_pj_row($pdo, "SELECT * FROM aiimg_ag_calls WHERE run_id=? AND plan_rev=? AND step=?", [$r['id'], (int)($P['plan'] ?? 0), (string)($P['step'] ?? '')]);
+        $open = $call && in_array($call['status'], ['queued', 'running'], true);
+        if ($call && $call['tool'] === 'train' && $call['status'] === 'done') $open = ai_emb_done(($deps['job_status'])((string)$call['job_uuid'])) === null;   // o passo já terminou, o treino não
+        if (!$open) ai_pj_fail(409, 'Este passo não está a correr');
+        $pdo->prepare("UPDATE aiimg_ag_calls SET status='cancelled', error=?, ended_at=? WHERE id=?")->execute(['Interrompida por ' . ($names[$uid] ?? "user$uid"), $now, $call['id']]);
         $own = $depsFor((int)$r['created_by']);
-        $jobs = $pdo->query("SELECT job_uuid FROM aiimg_ag_calls WHERE run_id=" . (int)$r['id'] . " AND status IN ('queued','running') AND job_uuid IS NOT NULL")->fetchAll(PDO::FETCH_COLUMN);
-        foreach (array_filter(array_merge([$r['job_uuid']], $jobs)) as $j) if (!empty($own['job_cancel'])) ($own['job_cancel'])($j);
-        $pdo->prepare("UPDATE aiimg_ag_calls SET status='cancelled', ended_at=? WHERE run_id=? AND status IN ('starting','queued','running')")->execute([$now, $r['id']]);
-        ai_ag_event($pdo, (int)$r['id'], 'warn', 'cancel', 'Cancelada por ' . ($names[$uid] ?? "user$uid") . ' (' . count($jobs) . ' tarefa(s) de modelos paradas)');
-        ai_pj_audit($pdo, $uid, (int)$r['project_id'], 'agentic.cancel', 'run:' . $r['uuid'], ['jobs' => count($jobs)]);
+        if ($call['job_uuid'] && !empty($own['job_cancel'])) ($own['job_cancel'])($call['job_uuid']);
+        ai_ag_event($pdo, (int)$r['id'], 'warn', 'cancel', "Plano {$call['plan_rev']}, {$call['step']} ({$call['tool']}) interrompido por " . ($names[$uid] ?? "user$uid"));
+        ai_ag_msg($pdo, $r, $uid, 'event', "Interrompeu a etapa {$call['step']} do plano {$call['plan_rev']}");
+        ai_pj_audit($pdo, $uid, (int)$r['project_id'], 'agentic.step_stop', 'run:' . $r['uuid'], ['plan' => (int)$call['plan_rev'], 'step' => $call['step'], 'tool' => $call['tool']]);
+        return ['ok' => true];
+    }
+    case 'ag_step_retry': {   // {uuid, plan, step, args?}: repete a etapa e as que dependem dela; é a pessoa que pede, por isso o plano nasce aprovado (excepto o que precisa de confirmação)
+        [$r, $S] = ai_ag_run($pdo, (string)($P['uuid'] ?? ''), $uid, $isAdmin, 'run');
+        $r = ai_ag_sync($pdo, $r, $deps);
+        if (!in_array($r['status'], AI_AG_FINAL, true)) ai_pj_fail(409, 'Espera que a execução termine, ou interrompe-a, antes de repetir uma etapa');
+        $pl = ai_pj_row($pdo, "SELECT * FROM aiimg_ag_plans WHERE run_id=? AND rev=?", [$r['id'], (int)($P['plan'] ?? 0)]);
+        if (!$pl) ai_pj_fail(404, 'Plano não encontrado');
+        $plan = ai_ag_repeat_plan(json_decode($pl['plan_json'], true), (int)$pl['rev'], (string)($P['step'] ?? ''), is_array($P['args'] ?? null) ? $P['args'] : []);
+        if (!$plan) ai_pj_fail(404, 'Passo não encontrado nesse plano');
+        $own = $depsFor((int)$r['created_by']); $cuid = (int)$r['created_by']; $cadm = !empty($own['admin']);
+        $cS = ai_md_scope($pdo, ['version_id' => (int)$r['version_id']], $cuid, $cadm);   // corre em nome de quem criou a execução, com as permissões dessa pessoa
+        $cfg = json_decode($r['config_json'], true); $lim = json_decode($r['limits_json'], true);
+        $c = ai_ds_ctx($pdo, (int)$r['dataset_id'], $uid, $isAdmin); $classes = ai_an_classes($c['d']); $rid = (int)$r['id'];
+        [$plan, $errs] = ai_ag_check_plan($plan, ai_ag_allowed_tools($cfg, $cS['caps'], $cS['c']['v']['status'] === 'draft', (bool)ai_ag_previous($pdo, $r, (int)$S['id'])), $classes, function (int $rv, string $s) use ($pdo, $rid) {
+            $q = ai_pj_row($pdo, "SELECT tool FROM aiimg_ag_calls WHERE run_id=? AND plan_rev=? AND step=? AND status='done'", [$rid, $rv, $s]);
+            return $q ? (AI_AG_TOOLS[$q['tool']]['out'] ?? null) : null;
+        });
+        if ($errs) ai_pj_fail(422, 'Não se pode repetir esta etapa: ' . implode('; ', $errs));
+        $rev = (int)ai_pj_row($pdo, "SELECT MAX(rev) AS n FROM aiimg_ag_plans WHERE run_id=?", [$rid])['n'] + 1;
+        if ($rev > AI_AG_MAX_REV) ai_pj_fail(409, 'Esta execução já foi repetida demasiadas vezes: manda uma instrução nova');
+        $est = ai_ag_estimate(['pdo' => $pdo, 'run' => $r, 'cfg' => $cfg, 'lim' => $lim, 'uid' => $cuid, 'adm' => $cadm, 'S' => $cS], $plan);
+        // a pessoa pediu mais trabalho: os limites desta execução sobem o necessário, nunca acima do máximo permitido
+        $u = ai_ag_usage($pdo, $r);
+        foreach (['max_iterations' => 1, 'max_calls' => count($plan['steps']), 'max_jobs' => $est['total']['jobs'], 'max_image_ops' => $est['total']['image_ops'], 'max_minutes' => 60] as $k => $n) {
+            if ($u[$k] + $n <= $lim[$k]) continue;
+            if ($u[$k] + $n > AI_AG_LIMITS[$k][1]) ai_pj_fail(409, 'Repetir esta etapa passa o máximo de ' . AI_AG_LIMITS[$k][3] . ': manda uma instrução nova');
+            $lim[$k] = $u[$k] + $n;
+        }
+        $auto = !$est['confirm'];
+        $js = ai_ds_json($plan);
+        $pdo->prepare("UPDATE aiimg_ag_plans SET status='superseded' WHERE run_id=? AND status='pending'")->execute([$rid]);
+        $pdo->prepare("INSERT INTO aiimg_ag_plans (run_id, rev, status, planner, plan_json, sha, decided_by, decided_at, created_at) VALUES (?,?,?,'person',?,?,?,?,?)")
+            ->execute([$rid, $rev, $auto ? 'approved' : 'pending', $js, hash('sha256', $js), $auto ? $uid : null, $auto ? $now : null, $now]);
+        ai_ag_save_estimate($pdo, $rid, $rev, $est);
+        ai_ag_set($pdo, $rid, ['limits_json' => ai_ds_json($lim)]); $r['limits_json'] = ai_ds_json($lim);
+        ai_ag_event($pdo, $rid, 'info', 'plan', "Plano $rev: repetir {$P['step']} do plano {$pl['rev']}, a pedido de " . ($names[$uid] ?? "user$uid"));
+        ai_ag_msg($pdo, $r, $uid, 'event', "Pediu para repetir a etapa {$P['step']} do plano {$pl['rev']}" . (!empty($P['args']) ? ' com outros valores' : ''));
+        ai_pj_audit($pdo, $uid, (int)$r['project_id'], 'agentic.step_retry', 'run:' . $r['uuid'], ['plan' => (int)$pl['rev'], 'step' => (string)$P['step'], 'rev' => $rev]);
+        if (!$auto) { ai_ag_set($pdo, $rid, ['status' => 'awaiting', 'ended_at' => null, 'error' => null]); return ['ok' => true, 'rev' => $rev, 'awaiting' => true]; }
+        return ['ok' => true, 'rev' => $rev] + ai_ag_relaunch($pdo, $r, $own);
+    }
+    case 'ag_chats': {   // {project_id | version_id, archived?, q?}: histórico do projecto
+        $pid = !empty($P['version_id']) ? (int)ai_md_scope($pdo, ['version_id' => (int)$P['version_id']], $uid, $isAdmin)['project_id'] : (int)($P['project_id'] ?? 0);
+        $see = [];
+        $can = function (int $vid) use (&$see, $pdo, $uid, $isAdmin): bool {
+            if (!isset($see[$vid])) try { ai_md_scope($pdo, ['version_id' => $vid], $uid, $isAdmin); $see[$vid] = true; } catch (AiPjError $e) { $see[$vid] = false; }
+            return $see[$vid];
+        };
+        $q = ai_pj_text($P['q'] ?? '', 100);
+        $st = $pdo->prepare("SELECT c.* FROM aiimg_ag_chats c WHERE c.project_id=? AND c.archived=?" . ($q !== '' ? " AND (c.title LIKE ? OR EXISTS (SELECT 1 FROM aiimg_ag_msgs m WHERE m.chat_id=c.id AND m.kind<>'event' AND m.text LIKE ?))" : '') . " ORDER BY c.updated_at DESC, c.id DESC LIMIT 100");
+        $st->execute(array_merge([$pid, empty($P['archived']) ? 0 : 1], $q !== '' ? array_fill(0, 2, '%' . $q . '%') : []));
+        $chats = array_values(array_filter($st->fetchAll(PDO::FETCH_ASSOC), fn($c) => $can((int)$c['version_id'])));
+        $loose = [];
+        if ($q === '' && empty($P['archived'])) {   // execuções lançadas antes de haver conversas
+            $st = $pdo->prepare("SELECT * FROM aiimg_ag_runs r WHERE r.project_id=? AND NOT EXISTS (SELECT 1 FROM aiimg_ag_msgs m WHERE m.run_id=r.id) ORDER BY r.id DESC LIMIT 50"); $st->execute([$pid]);
+            $loose = array_values(array_filter($st->fetchAll(PDO::FETCH_ASSOC), fn($r) => $can((int)$r['version_id'])));
+        }
+        return ['chats' => array_map(fn($c) => ai_ag_chat_public($pdo, $c, $names), $chats), 'runs' => array_map(fn($r) => ['uuid' => $r['uuid'], 'name' => $r['name'], 'status' => $r['status'], 'created_at' => $r['created_at'], 'created_by' => $names[$r['created_by']] ?? null], $loose)];
+    }
+    case 'ag_chat_get': {   // {uuid}: mensagens e execuções (as 20 mais recentes, completas)
+        [$c, $S] = ai_ag_chat($pdo, (string)($P['uuid'] ?? ''), $uid, $isAdmin);
+        $st = $pdo->prepare("SELECT m.*, r.uuid AS run FROM aiimg_ag_msgs m JOIN aiimg_ag_runs r ON r.id=m.run_id WHERE m.chat_id=? ORDER BY m.id"); $st->execute([$c['id']]);
+        $ms = $st->fetchAll(PDO::FETCH_ASSOC);
+        $runs = [];
+        foreach (array_slice(array_values(array_unique(array_column($ms, 'run'))), -20) as $u) try { $runs[$u] = ai_ag_full($pdo, $u, $uid, $isAdmin, $names, $deps); } catch (AiPjError $e) {}   // sem acesso ao dataset dessa execução
+        return ['chat' => ai_ag_chat_public($pdo, $c, $names), 'caps' => $S['caps'], 'messages' => array_map(fn($m) => ['id' => (int)$m['id'], 'kind' => $m['kind'], 'text' => $m['text'], 'run' => $m['run'], 'user' => $names[$m['user_id']] ?? null, 'at' => $m['created_at']], $ms), 'runs' => (object)$runs];
+    }
+    case 'ag_chat_send': {   // {chat?, version_id, text, config, limits, interrupt?}: instrução nova; com um plano por aprovar, é uma correcção desse plano
+        $S = ai_md_scope($pdo, ['version_id' => (int)($P['version_id'] ?? 0)], $uid, $isAdmin);
+        ai_md_need($pdo, $S, 'run', $uid, 'ag_chat_send');
+        $txt = ai_pj_text($P['text'] ?? '', 4000, true);
+        if (mb_strlen($txt) < 3) ai_pj_fail(422, 'Escreve o que queres fazer');
+        $c = null;
+        if (!empty($P['chat'])) {
+            [$c] = ai_ag_chat($pdo, (string)$P['chat'], $uid, $isAdmin);
+            if ((int)$c['archived']) ai_pj_fail(409, 'Conversa arquivada: reactiva-a para continuar');
+            if ((int)$c['project_id'] !== (int)$S['project_id']) ai_pj_fail(409, 'Esta conversa é de outro projecto: começa uma nova');
+            $r = ai_pj_row($pdo, "SELECT r.* FROM aiimg_ag_msgs m JOIN aiimg_ag_runs r ON r.id=m.run_id WHERE m.chat_id=? AND m.kind='ask' ORDER BY m.id DESC LIMIT 1", [$c['id']]);
+            if ($r) $r = ai_ag_sync($pdo, $r, $deps);
+            if ($r && !in_array($r['status'], AI_AG_FINAL, true)) {
+                if (!empty($P['interrupt'])) { ai_ag_run($pdo, $r['uuid'], $uid, $isAdmin, 'run'); ai_ag_cancel($pdo, $r, $uid, $names, $depsFor); }
+                elseif ($r['status'] === 'awaiting') {
+                    $rev = (int)ai_pj_row($pdo, "SELECT MAX(rev) AS n FROM aiimg_ag_plans WHERE run_id=? AND status='pending'", [$r['id']])['n'];
+                    return ai_ag_api($pdo, 'ag_plan_decide', 'POST', $uid, $isAdmin, $names, ['uuid' => $r['uuid'], 'rev' => $rev, 'decision' => 'reject', 'note' => mb_substr($txt, 0, 1000)], [], $deps, $depsFor) + ['chat' => $c['uuid'], 'run' => $r['uuid'], 'correction' => true];
+                } else ai_pj_fail(409, 'O agente ainda está a trabalhar na instrução anterior: espera que termine ou interrompe-o');
+            }
+        }
+        $n = ai_ag_new_run($pdo, ['instruction' => $txt, 'version_id' => $S['id'], 'config' => $P['config'] ?? [], 'limits' => $P['limits'] ?? []], $uid, $isAdmin, $deps, false);
+        $run = ai_pj_row($pdo, "SELECT * FROM aiimg_ag_runs WHERE uuid=?", [$n['uuid']]);
+        if (!$c) {
+            $cu = ai_io_uuid();
+            $pdo->prepare("INSERT INTO aiimg_ag_chats (uuid, project_id, dataset_id, version_id, title, created_by, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?)")->execute([$cu, $S['project_id'], $S['dataset_id'], $S['id'], $run['name'], $uid, $now, $now]);
+            $c = ai_pj_row($pdo, "SELECT * FROM aiimg_ag_chats WHERE uuid=?", [$cu]);
+        }
+        ai_ag_msg($pdo, $run, $uid, 'ask', $txt, (int)$c['id']);
+        return ['ok' => true, 'chat' => $c['uuid'], 'run' => $n['uuid'], 'warning' => $n['warning']];
+    }
+    case 'ag_chat_update': {   // {uuid, title?, archived?}: não se apagam conversas
+        [$c, $S] = ai_ag_chat($pdo, (string)($P['uuid'] ?? ''), $uid, $isAdmin);
+        ai_md_need($pdo, $S, 'run', $uid, 'ag_chat_update');
+        $f = [];
+        if (array_key_exists('title', $P)) { $f['title'] = ai_pj_text($P['title'], 120); if ($f['title'] === '') ai_pj_fail(422, 'title: 1 a 120 caracteres'); }
+        if (array_key_exists('archived', $P)) $f['archived'] = $P['archived'] ? 1 : 0;
+        if (!$f) ai_pj_fail(422, 'title ou archived');
+        $pdo->prepare('UPDATE aiimg_ag_chats SET ' . implode(', ', array_map(fn($k) => "$k=?", array_keys($f))) . ' WHERE id=?')->execute(array_merge(array_values($f), [$c['id']]));
+        ai_pj_audit($pdo, $uid, (int)$c['project_id'], 'agentic.chat_update', 'chat:' . $c['uuid'], $f);
         return ['ok' => true];
     }
     case 'ag_provenance': {   // {uuid, page?} anotações da execução · {dataset_id, sha256, ann_id} de onde veio uma anotação

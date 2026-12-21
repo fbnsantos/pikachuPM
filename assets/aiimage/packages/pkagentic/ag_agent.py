@@ -208,7 +208,10 @@ class Agent:
         if not bad:
             self.log("reflect", "todos os passos deram resultados")
             return
-        if st["rev"] >= self.info["limits"]["max_iterations"] + 20:
+        if any(o["status"] == "cancelled" for o in st["obs"].values()):
+            self.log("reflect", "uma pessoa interrompeu uma etapa: não insisto")
+            return
+        if st["rev"] >= self.info["limits"]["max_iterations"] + 40:
             return
         if self.info["planner"] != "rules" and self.info.get("has_vlm"):
             st["next"] = P.revise(self.info, st["plan"], st["rev"], st["obs"]) or True   # o VLM decide; as regras ficam de reserva
@@ -222,11 +225,13 @@ class Agent:
         saved = sum((x.get("result") or {}).get("saved", 0) for x in h if x["tool"] == "propose")
         imgs = sum((x.get("result") or {}).get("images", 0) for x in h if x["tool"] == "propose")
         lim = st.get("limit") or stop.get("limit")
-        fails = [x for x in h if x["status"] == "failed"]
-        err = stop.get("error") or lim or (("%s falhou: %s" % (fails[-1]["tool"], fails[-1]["error"])) if fails else None)
+        now = [x for x in h if x["plan"] == st.get("rev")] or h   # o que conta é o último plano: uma etapa repetida com sucesso apaga a falha antiga
+        fails = [x for x in now if x["status"] == "failed"]
+        halt = [x for x in now if x["status"] == "cancelled"]
+        err = stop.get("error") or lim or (("%s falhou: %s" % (fails[-1]["tool"], fails[-1]["error"])) if fails else None) or (("%s: etapa interrompida por uma pessoa" % halt[-1]["tool"]) if halt else None)
         done = [x for x in h if x["status"] == "done"]
         status = "failed" if not done else "partial" if err else "done"
-        lines = ["%d propostas por validar em %d imagens." % (saved, imgs)]
+        lines = [P.report(h, saved, imgs)]
         lines += ["Plano %d, %s (%s): %s" % (x["plan"], x["step"], x["tool"], x.get("error") or x.get("result")) for x in h]
         st["outcome"] = status
         self.log("finish", lines[0])

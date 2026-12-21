@@ -22,7 +22,7 @@ $store = [
     'head' => fn($b, $k) => is_file($p = $path($b, $k)) ? ['sha256' => hash_file('sha256', $p), 'size' => filesize($p)] : ['sha256' => null, 'size' => -1],
     'get' => fn($b, $k) => is_file($p = $path($b, $k)) ? file_get_contents($p) : null,
 ];
-$depsFor = fn(int $u) => ['store' => $store,
+$depsFor = fn(int $u) => ['admin' => $u === 1, 'store' => $store,
     'job' => function (array $s) use ($pdo, $u) { $pdo->prepare("INSERT INTO jobs VALUES (?,?,'queued',?)")->execute([$s['uuid'], $u, json_encode($s)]); return ['ok' => true, 'uuid' => $s['uuid']]; },
     'job_status' => function (string $j) use ($pdo) { return ai_pj_row($pdo, "SELECT status FROM jobs WHERE uuid=?", [$j])['status'] ?? null; },
     'job_cancel' => function (string $j) use ($pdo, $u) { $pdo->prepare("UPDATE jobs SET status='cancelled' WHERE uuid=? AND uid=? AND status IN ('queued','running')")->execute([$j, $u]); },

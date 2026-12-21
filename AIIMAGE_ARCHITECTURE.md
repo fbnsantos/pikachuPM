@@ -620,7 +620,7 @@ Um agente interpreta uma instrução, escreve um plano e executa-o com as ferram
 - **Estados**: `queued, running, awaiting, done, partial, failed, cancelled`. Cancelar muda primeiro o estado (o motor deixa de conseguir pedir) e depois cancela as tarefas. `failed` retoma-se do checkpoint; os passos falhados tentam-se de novo.
 - **Proveniência**: tudo entra como `origin: model`, `status: pending`, com `ext.agentic` (execução, plano e o seu SHA-256, planeador, passo, ferramenta, tarefa, verificação) e uma linha em `aiimg_ag_anns`. `ag_provenance` vai da execução às anotações e de uma anotação à execução. Não se repetem propostas existentes nem as que uma pessoa rejeitou (mesma classe e tipo, IoU ≥ 0,85).
 - **`pkvlm`**: VLM local (`transformers`, `AutoModelForImageTextToText`), modos `filter | classify | verify | think`, retoma por fragmentos. Respostas reduzidas a sim/não/incerto ou ids conhecidos; «incerto» não passa na verificação. Manifesto de exemplo Qwen2.5-VL-7B-Instruct (Apache-2.0 segundo a página; `commercial: null` até confirmação).
-- **UI**: `assets/aiimage/app/assistant.js` (`#/assistant`).
+- **UI**: `assets/aiimage/app/assistant.js` (`#/assistant`), ver §4.30.
 - **Não validado**: LangGraph verdadeiro (só um substituto com a mesma API), VLM/GPU reais, MySQL real. A extracção da frase de um filtro pelas regras é simples: rever o plano.
 
 ### 4.29 Active Learning e controlo de qualidade (PK schema 29, pacote `pkactive`)
@@ -637,6 +637,20 @@ Um **ciclo** escolhe as imagens onde o trabalho humano rende mais, regista porqu
 - **Resultado por estratégia**: das imagens apontadas, quantas foram revistas e em quantas mudaram as anotações.
 - **Limites**: 2000 imagens por ciclo, 100 000 candidatas, 5000 imagens de validação. Só se medem modelos com o pacote Grounding DINO ou SAM 3; o PK ainda não treina modelos, por isso o «depois» exige registar em Models a versão treinada.
 - **Não validado**: MySQL real, datasets grandes, modelos reais e o caminho com numpy de `al_vec.py` (os testes usam Python puro, que só aceita 3000 vectores).
+
+### 4.30 AI Assistant: conversa com o agente (PK schema 30, `pkagentic` 1.1)
+
+A página `#/assistant` é uma conversa por cima do Agentic Labeling (§4.28): **cada instrução é uma execução** (`aiimg_ag_runs`), com as mesmas regras. Nenhum modelo corre no PK nem no browser.
+
+- **Tabelas**: `aiimg_ag_chats` (projecto, dataset e versão em que começou, título, arquivada), `aiimg_ag_msgs` (`ask` = instrução, `fix` = correcção, `event` = decisão de uma pessoa; sempre ligada a uma execução) e `aiimg_ag_estimates` (recursos de cada plano, o que foi confirmado e por quem). As execuções anteriores ficam acessíveis por `?run=`.
+- **API**: `ag_chats`, `ag_chat_get`, `ag_chat_send`, `ag_chat_update` (nome, arquivar; não se apagam conversas), `ag_items` (imagens, candidatas, grupos ou propostas de um passo), `ag_step_stop`, `ag_step_retry`. Ler exige ver o dataset; dar instruções, `run`; decidir propostas usa `wf_proposals`, com as permissões de quem decide.
+- **Mensagem com um plano à espera** = correcção (rejeita com essa nota). Com o agente a trabalhar: 409, ou `interrupt` para o parar e começar outra instrução. O motor recebe até 8 instruções anteriores (`history`) e a ferramenta `previous_images`: «agora segmenta-as» usa as imagens e as classes de antes.
+- **Ferramentas novas**: `previous_images`, `cluster` (análise `cluster` do índice DINOv3; só propõe grupos, não anota), `publish_dataset` (`wf_publish` sem `override`; só existe em versões em trabalho e para quem tem `publish`) e `train`.
+- **Recursos** (`ai_ag_estimate`): por passo, tarefas, imagens (limite superior), VRAM do manifesto e servidores capazes. A VRAM do plano é a do passo maior, nunca uma soma. É uma estimativa: conta memória instalada, não a livre.
+- **Confirmações** (`ai_ag_confirm`, no PK): publicar, treinar e planos a partir de `AI_AG_HEAVY` (1000 imagens por modelos ou 6 tarefas) ficam por decidir mesmo com `approve: auto`, e aprovar sem `confirm: [códigos]` dá 409. Não há ferramentas que apaguem.
+- **Repetir uma etapa** cria um plano novo (`planner: person`) com ela e as que dependem dela; o resto reaproveita-se por `$rN.sM`. Nasce aprovado (foi uma pessoa que pediu), salvo se precisar de confirmação. Os limites da execução sobem o necessário, até ao máximo de `AI_AG_LIMITS`.
+- **Treino**: o PK ainda não tem um pacote de treino. `train` lança um plugin `kind: train` assinado, instalado num servidor da pessoa, com uma versão **publicada**, só as imagens de treino e validação e as anotações validadas (`pktrain-request/1`: `spec.json`, `annotations.jsonl` e o manifesto das imagens; saída `result.json` com `metrics`). O passo termina ao lançar a tarefa. Sem pacote, o agente diz que não pode.
+- **Não validado**: MySQL real, GPU/VLM reais, um pacote de treino verdadeiro (o teste só verifica a tarefa e os ficheiros que ela recebe).
 
 ## 6. Ficheiros no servidor de IA
 
@@ -785,11 +799,11 @@ Custo: leitura de 3–4 ficheiros pequenos de `/proc` + um JSON de ≤ ~7 KB (< 
 | `tests/aiimage/test_sam3.py` | pacote `pksam3` com o backend de teste (sem torch): prompts, RLE, conversão validada pelo `pk_annotation.py`, cache LRU, sessões, cancelamento, estatísticas, adaptador, lote com retoma, manifesto |
 | `tests/aiimage/test_sam3.php` | regras puras de `aiimage_sam3.php` (prompts, sanitização das propostas, política explícita, percentis) |
 | `tests/aiimage/test_grounding.py` | pacote `pkgrounding` com o backend de teste (sem torch): frases, limiares, NMS, conversão validada pelo `pk_annotation.py`, cancelamento, adaptador, lote com retoma, manifesto |
-| `tests/aiimage/test_agentic.py` + `agentic_cli.php` | Agentic Labeling de ponta a ponta: motor real ↔ PK real (SQLite), trabalhos com os pacotes reais e backends de teste; permissões, planos hostis, aprovação, retoma, limites, cancelamento, proveniência, dois motores, manifestos aceites pelo Model Registry |
+| `tests/aiimage/test_agentic.py` + `agentic_cli.php` | Agentic Labeling de ponta a ponta: motor real ↔ PK real (SQLite), trabalhos com os pacotes reais e backends de teste; permissões, planos hostis, aprovação, retoma, limites, cancelamento, proveniência, conversas, confirmações, repetir e parar etapas, publicação, treino, dois motores, manifestos aceites pelo Model Registry |
 | `tests/aiimage/test_active.py` (com `agentic_cli.php`) | Active Learning: cada estratégia com contas feitas à mão, AP como no COCO, e o circuito completo com o PK real (SQLite) e os pacotes reais; prova que imagens de teste não são escolhidas, contadas, comparadas nem medidas, mesmo com um servidor que as devolva |
 | `tests/aiimage/ui/active.test.js` | página Active Learning sobre o backend real e motivos no Annotation Studio |
 | `tests/aiimage/test_setup.php` | activação de modelos: manifestos e receitas reais, agente simulado, retoma do envio, falhas, repetir, cancelar, permissões |
 | `tests/aiimage/ui/models.test.js` | página Models: «Enviar pesos e activar» (envio por partes, retoma, licença, andamento; `ms_*` simulado) |
-| `tests/aiimage/ui/assistant.test.js` | página AI Assistant sobre o backend real (o teste faz de motor) |
+| `tests/aiimage/ui/assistant.test.js` | página AI Assistant (conversa, correcções, progresso, decisão de propostas, confirmações, leitora) sobre o backend real; o teste faz de motor |
 | `tests/aiimage/test_grounding.php` | regras puras de `aiimage_grounding.php` (frases, sanitização das caixas, caixas → prompts do SAM 3) |
 | `tests/aiimage/run_all.sh` | lint + todos os anteriores excepto o harness (o da API é saltado, código 77, sem BD) | — |

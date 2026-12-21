@@ -1,7 +1,7 @@
 {
   "name": "pkagentic",
-  "version": "1.0.0",
-  "description": "Motor do Agentic Labeling: interpreta uma instrução, constrói um plano e executa-o pedindo ao PK passos autorizados (consultas, DINOv3, Grounding DINO, SAM 3, VLM, propostas, revisão humana). Não executa modelos, comandos nem tem acesso a credenciais; os modelos correm como tarefas do Job Manager.",
+  "version": "1.1.0",
+  "description": "Motor do Agentic Labeling: interpreta uma instrução, constrói um plano e executa-o pedindo ao PK passos autorizados (consultas, DINOv3, agrupamento, Grounding DINO, SAM 3, VLM, propostas, revisão humana, publicação e treino). Não executa modelos, comandos nem tem acesso a credenciais; os modelos correm como tarefas do Job Manager.",
   "requires": {"python": "3.9", "agent": "2.8.0", "min_free_mb": 100},
   "plugins": {
     "run": {

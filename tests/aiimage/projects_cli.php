@@ -140,6 +140,9 @@ try {
     $mdDeps = ['store' => $store, 'job' => fn(array $s) => ['uuid' => $s['uuid'], 'warning' => 'Nenhum servidor emparelhado tem o plugin pkmedia.prepare (página de teste)'],
                'job_status' => fn($u) => 'running', 'lines' => fn() => false, 'setting' => $kv,
                'set_setting' => function ($k, $v) use ($pdo) { $pdo->prepare("REPLACE INTO fake_kv VALUES (?, ?)")->execute([$k, $v]); }, 'encrypt' => fn($v) => 'enc', 'pk_access_key' => 'PKKEY', 'browser_presign' => fn() => null];
+    $jdone = function ($u) use ($pdo) { $st = $pdo->prepare('SELECT 1 FROM fake_kv WHERE k=?'); $st->execute(["done:$u"]); return $st->fetchColumn() ? 'completed' : 'running'; };
+    $agDeps = ['job_status' => $jdone, 'job_info' => fn($uu) => array_combine($uu, array_map(fn($u) => ['status' => $jdone($u), 'progress' => $jdone($u) === 'running' ? ['pct' => 40, 'msg' => '2 de 5 imagens'] : null, 'server' => 'gpu-lab-01', 'started_at' => null], $uu)),
+               'lines' => function ($b, $k, $fn) use ($store) { $t = ($store['get'])($b, $k); if (!is_string($t)) return false; foreach (explode("\n", $t) as $l) if (is_array($d = json_decode($l, true))) $fn($d); return true; }] + $mdDeps;
     if (in_array($action, AI_AL_ACTIONS, true)) {   // as tarefas de Active Learning acabam quando o teste grava o resultado (test_al_result)
         $done = function ($u) use ($pdo) { $st = $pdo->prepare('SELECT 1 FROM fake_kv WHERE k=?'); $st->execute(["done:$u"]); return $st->fetchColumn() ? 'completed' : 'running'; };
         $body = ai_al_api($pdo, $action, $method, $uid, $uid === 1, $names, $in, $get, ['job_status' => $done] + $mdDeps, fn($u) => ['job_status' => $done] + $mdDeps, fn($u) => $u === 1);
@@ -148,10 +151,10 @@ try {
         foreach ($in['jobs'] ?? [] as $u) $pdo->prepare('REPLACE INTO fake_kv VALUES (?, ?)')->execute(["done:$u", '1']);
         $body = ['ok' => true, 'request' => isset($in['read']) ? ($store['get'])('ai-derived', $in['read']) : null];
     } else
-    if (in_array($action, AI_AG_ACTIONS, true)) $body = ai_ag_api($pdo, $action, $method, $uid, $uid === 1, $names, $in, $get, $mdDeps, fn($u) => $mdDeps); else
+    if (in_array($action, AI_AG_ACTIONS, true)) $body = ai_ag_api($pdo, $action, $method, $uid, $uid === 1, $names, $in, $get, $agDeps, fn($u) => $agDeps); else
     if ($action === 'test_ag_engine') {   // o teste da interface faz de motor (pkagentic): o protocolo é o verdadeiro
         $j = ai_pj_row($pdo, "SELECT job_uuid, created_by FROM aiimg_ag_runs WHERE uuid=?", [$in['uuid'] ?? '']);
-        $body = ai_ag_engine($pdo, $j['job_uuid'], (int)$j['created_by'], false, $names, $in, $mdDeps);
+        $body = ai_ag_engine($pdo, $j['job_uuid'], (int)$j['created_by'], false, $names, $in, $agDeps);
     } else
     if (in_array($action, AI_WF_ACTIONS, true)) $body = ai_wf_api($pdo, $action, $method, $uid, $uid === 1, $names, $in, $get, $mdDeps); else
     if (in_array($action, AI_AS_ACTIONS, true)) $body = ai_as_api($pdo, $action, $method, $uid, $uid === 1, $names, $in, $get, $mdDeps); else

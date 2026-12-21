@@ -7,6 +7,8 @@
 //     instalação) → instalar o modelo → carregar (opcional). Continua com o browser fechado. Nunca toca em drivers, kernel, sudo nem na versão do agente.
 // Funções testadas sobre SQLite em tests/aiimage/test_setup.php.
 
+// model_type do config.json que cada adaptador sabe carregar (sem entrada = não se verifica)
+const AI_SU_MODEL_TYPES = ['pkdino' => '/^dinov3_vit$/', 'pksam3' => '/^sam3/', 'pkgrounding' => '/^(mm-)?grounding-dino$/'];
 const AI_SU_ACTIONS = ['ms_version', 'ms_start', 'ms_list', 'ms_retry', 'ms_cancel'];
 const AI_SU_GET = ['ms_list'];
 const AI_SU_MIN_AGENT = '2.8.0';
@@ -166,6 +168,19 @@ function ai_su_step(PDO $pdo, array $srv, array $s, array &$x, array $S): ?strin
 
 // ───────────────────────── API web ─────────────────────────
 // $deps = ['head' => fn(bucket, chave): ?{size, sha256}, 'publish_package' => fn(nome), 'publish_recipe' => fn(rid): receita, 'S' => ver ai_su_advance]
+// Os pesos são do tipo de modelo que o adaptador carrega? (ex.: CHMv2 usa o DINOv3 por dentro, mas é outro modelo.) Só recusa quando tem a certeza.
+function ai_su_check_config(array $m, array $deps): void {
+    $re = AI_SU_MODEL_TYPES[$m['entry']['package'] ?? ''] ?? null;
+    if (!$re || empty($deps['get'])) return;
+    foreach ($m['weights'] ?? [] as $w) {
+        if ($w['name'] !== 'config.json' || (int)$w['size'] > 1048576) continue;
+        $c = json_decode((string)($deps['get'])('ai-models', substr($w['ref'], 10)), true);
+        $t = is_array($c) && is_string($c['model_type'] ?? null) ? $c['model_type'] : null;
+        if ($t !== null && !preg_match($re, $t))
+            ai_pj_fail(422, 'Estes pesos são de outro tipo de modelo («' . mb_substr($t, 0, 60) . "») e não funcionam como {$m['id']}: descarrega os ficheiros de "
+                . (($m['source']['url'] ?? '') ?: 'o modelo certo') . ' e envia-os de novo (o PK cria uma versão nova)');
+    }
+}
 function ai_su_api(PDO $pdo, string $action, string $method, int $uid, bool $isAdmin, array $names, array $in, array $deps): array {
     if (!in_array($action, AI_SU_GET, true) && $method !== 'POST') ai_pj_fail(405, 'POST');
     $now = date('Y-m-d H:i:s');
@@ -230,6 +245,7 @@ function ai_su_api(PDO $pdo, string $action, string $method, int $uid, bool $isA
             if (!is_array($h)) ai_pj_fail(502, 'Não foi possível consultar o MinIO');
             if ($h['size'] !== $w['size']) ai_pj_fail(409, "O ficheiro {$w['name']} " . ($h['size'] < 0 ? 'não está' : 'está incompleto ou é outro') . ' no MinIO: envia os pesos primeiro');
         }
+        ai_su_check_config($m, $deps);
         // pacote e receitas primeiro: se uma verificação falhar, o modelo não chega a ser aprovado
         ($deps['publish_package'])($m['entry']['package']);
         $rec = ai_su_recipes($m, $deps['publish_recipe']);
@@ -268,6 +284,8 @@ function ai_su_api(PDO $pdo, string $action, string $method, int $uid, bool $isA
         }
         if (!in_array($s['status'], ['failed', 'cancelled'], true)) ai_pj_fail(409, 'Só se repete uma activação falhada ou cancelada');
         if (ai_pj_row($pdo, "SELECT id FROM aiimg_mr_setups WHERE server_id=? AND model_id=? AND version=? AND status='running'", [$s['server_id'], $s['model_id'], $s['version']])) ai_pj_fail(409, 'Já há uma activação deste modelo em curso neste servidor');
+        $v = ai_mr_version($pdo, $s['model_id'], $s['version']);
+        if ($v) ai_su_check_config(json_decode($v['manifest'], true) ?: [], $deps);   // com estes pesos nunca vai carregar: não vale a pena repetir
         $steps = json_decode($s['steps_json'], true) ?: [];
         if (isset($steps[(int)$s['step']])) unset($steps[(int)$s['step']]['iid'], $steps[(int)$s['step']]['cid']);   // o passo que falhou recomeça; os feitos não se repetem
         $pdo->prepare("UPDATE aiimg_mr_setups SET status='running', steps_json=?, error=NULL, note=NULL, updated_at=?, ended_at=NULL WHERE id=?")->execute([ai_mr_json($steps), $now, $s['id']]);

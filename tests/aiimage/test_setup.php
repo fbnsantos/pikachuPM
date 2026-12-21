@@ -102,6 +102,22 @@ ok($s['status'] === 'done' && !array_filter($s['steps'], fn($x) => $x['state'] !
 $ap = $pdo->query("SELECT * FROM aiimg_installs WHERE mode='apply' LIMIT 1")->fetch();
 ok((int)$ap['approved_by'] === ADMIN && $ap['dry_run_id'] && json_decode($ap['params_json'], true) === ['venv' => 'pk-ai'], 'instalação com quem aprovou, a simulação correspondente e o ambiente do modelo');
 
+// ── pesos de outro tipo de modelo (ex.: CHMv2 enviado como DINOv3) ──
+$dl = ['id' => 'dinov3-vitl16'] + json_decode(file_get_contents($A . 'packages/pkdino/models/dinov3-vits16.json'), true);
+$put('1.0', $w, 'dinov3-vitl16');
+$CFG = '{"model_type":"chmv2","backbone_config":{"model_type":"dinov3_vit"}}';
+$deps['get'] = function ($b, $k) use (&$CFG) { return $CFG; };
+$gl = ['manifest' => $withW($dl, '1.0', $w), 'server_ids' => [4], 'load' => true, 'accept_license' => true];
+fails(fn() => su(ADMIN, 'ms_start', $gl), 422, 'CHMv2 como DINOv3: recusado');
+ok(ai_mr_version($pdo, 'dinov3-vitl16', '1.0') === null, '… sem aprovar o modelo');
+$CFG = '{"model_type":"dinov3_vit"}';
+$idl = su(ADMIN, 'ms_start', $gl)['ids'][0]; run(4, 'load');
+ok(one($idl)['status'] === 'failed', 'DINOv3 verdadeiro aceite');
+$CFG = '{"model_type":"chmv2"}';
+fails(fn() => su(ADMIN, 'ms_retry', ['id' => $idl]), 422, 'repetir com pesos incompatíveis explica o problema em vez de falhar outra vez');
+unset($deps['get']);
+$pdo->exec("DELETE FROM aiimg_mr_setups WHERE server_id=4"); $pdo->exec("DELETE FROM aiimg_mr_cmds WHERE server_id=4"); $pdo->exec("DELETE FROM aiimg_installs WHERE server_id=4");
+
 // ── segundo modelo no mesmo servidor: só o que falta ──
 $dino = ['id' => 'dinov3-vits16', 'version' => '1.0', 'entry' => ['package' => 'pkdino', 'module' => 'adapters', 'class' => 'Dinov3']] + json_decode(file_get_contents($A . 'packages/pkdino/models/dinov3-vits16.json'), true);
 $put('1.0', $w, 'dinov3-vits16');

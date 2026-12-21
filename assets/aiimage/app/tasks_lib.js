@@ -263,7 +263,8 @@
         ${w?.can?.reopen ? '<button class="btn btn-sm btn-outline-secondary py-0" data-w="reopen">Reabrir</button>' : ''}
         <button class="btn btn-sm btn-outline-secondary py-0" data-w="compare" title="Comparar humanas e automáticas; aceitar ou rejeitar propostas"><i class="bi bi-intersect"></i> Propostas${f?.proposals ? ` (${f.proposals})` : ''}</button>
         <button class="btn btn-sm btn-outline-secondary py-0" data-w="comments"><i class="bi bi-chat-left-text"></i> ${cm.total}${cm.open ? ` <span class="badge bg-warning text-dark">${cm.open}</span>` : ''}</button>
-        <button class="btn btn-sm btn-outline-secondary py-0" data-w="prov" title="Quem criou, corrigiu e validou cada anotação"><i class="bi bi-person-check"></i></button></span></div>`;
+        <button class="btn btn-sm btn-outline-secondary py-0" data-w="prov" title="Quem criou, corrigiu e validou cada anotação"><i class="bi bi-person-check"></i></button></span>
+      ${w?.why?.length ? `<details class="w-100" open data-why><summary class="ai-meta"><i class="bi bi-arrow-repeat"></i> Porque foi escolhida (Active Learning): suspeitas a confirmar</summary><ul class="mb-0 ps-3">${w.why.map(r => `<li>${esc(r.text)}</li>`).join('')}</ul></details>` : ''}</div>`;
     host.onclick = async ev => {
       const b = ev.target.closest('[data-w]');
       if (!b || b.disabled) return;

@@ -623,6 +623,21 @@ Um agente interpreta uma instrução, escreve um plano e executa-o com as ferram
 - **UI**: `assets/aiimage/app/assistant.js` (`#/assistant`).
 - **Não validado**: LangGraph verdadeiro (só um substituto com a mesma API), VLM/GPU reais, MySQL real. A extracção da frase de um filtro pelas regras é simples: rever o plano.
 
+### 4.29 Active Learning e controlo de qualidade (PK schema 29, pacote `pkactive`)
+
+Um **ciclo** escolhe as imagens onde o trabalho humano rende mais, regista porquê, cria as tarefas de revisão e mede os modelos antes e depois. `api/aiimage_active.php` (`al_*`; tabelas `aiimg_al_cycles|items|reasons|evals`), página `app/active-learning.js`. O cálculo corre num servidor (`pkactive.select`, ou `select_embed` no ambiente `pk-ai` quando usa um índice; `pkactive.evaluate` para medir), só com CPU.
+
+- **O conjunto de teste nunca entra** (`ai_al_universe`): é de teste qualquer imagem com `split = test` em **qualquer** versão do dataset. Não é candidata, não conta nas classes, não segue no pedido ao servidor, e os vectores e previsões dela são ignorados pelo pacote. Volta a ser verificado ao importar o resultado e ao criar as tarefas. A **validação** serve só para medir e também nunca é escolhida.
+- **Estratégias** (`AI_AL_STRATEGIES`): `uncertainty`, `disagreement` (dois modelos diferentes), `diversity` (farthest-first sobre os embeddings, a partir do que já foi anotado), `rare_classes`, `outliers` (distância aos vizinhos, z robusto), `label_errors` (modelo confiante ou objectos parecidos contradizem a anotação), `missing_objects` (só em imagens já vistas por alguém). Combinam-se por soma ponderada, máximo ou quotas. Classe geral/específica da ontologia não é conflito. Uma imagem sem motivo nunca é escolhida.
+- **Fontes**: lotes prontos do Grounding DINO e do SAM 3, propostas por decidir já gravadas (contam como previsões, nunca como anotações) e um índice de embeddings com acesso total.
+- **Motivos**: por imagem ou objecto (`ann_uid`, caixa, classe, modelo, confiança…). O servidor devolve só códigos e números; `ai_al_reason_clean` valida-os e `ai_al_text` escreve a frase. Aparecem na página e na barra do Annotation Studio (`why` em `ai_wf_image_info`).
+- **Tarefas**: até duas por ciclo («rever» para imagens já vistas, «anotar» para as outras), por `wf_task_create` com as permissões actuais de quem criou o ciclo e a fila por prioridade. O ciclo nunca altera anotações nem classes.
+- **Medição**: a referência é congelada na criação (`active/<uuid>/eval/truth.jsonl`). Só entram, por imagem, as classes com cobertura declarada; em alternativa, quem cria o ciclo declara que as imagens de validação anotadas estão completas. Antes e depois usam a mesma referência, o mesmo limiar e, por omissão, as mesmas frases; `ai_al_compare` só compara classes medidas nos dois lados. AP em 101 pontos, IoU 0,50 e 0,50–0,95.
+- **Avanço**: `ai_al_sync` no heartbeat (um passo por contacto) e ao abrir a página; mudanças de estado condicionais, por isso nada se repete.
+- **Resultado por estratégia**: das imagens apontadas, quantas foram revistas e em quantas mudaram as anotações.
+- **Limites**: 2000 imagens por ciclo, 100 000 candidatas, 5000 imagens de validação. Só se medem modelos com o pacote Grounding DINO ou SAM 3; o PK ainda não treina modelos, por isso o «depois» exige registar em Models a versão treinada.
+- **Não validado**: MySQL real, datasets grandes, modelos reais e o caminho com numpy de `al_vec.py` (os testes usam Python puro, que só aceita 3000 vectores).
+
 ## 6. Ficheiros no servidor de IA
 
 | Caminho | Conteúdo |
@@ -771,6 +786,8 @@ Custo: leitura de 3–4 ficheiros pequenos de `/proc` + um JSON de ≤ ~7 KB (< 
 | `tests/aiimage/test_sam3.php` | regras puras de `aiimage_sam3.php` (prompts, sanitização das propostas, política explícita, percentis) |
 | `tests/aiimage/test_grounding.py` | pacote `pkgrounding` com o backend de teste (sem torch): frases, limiares, NMS, conversão validada pelo `pk_annotation.py`, cancelamento, adaptador, lote com retoma, manifesto |
 | `tests/aiimage/test_agentic.py` + `agentic_cli.php` | Agentic Labeling de ponta a ponta: motor real ↔ PK real (SQLite), trabalhos com os pacotes reais e backends de teste; permissões, planos hostis, aprovação, retoma, limites, cancelamento, proveniência, dois motores, manifestos aceites pelo Model Registry |
+| `tests/aiimage/test_active.py` (com `agentic_cli.php`) | Active Learning: cada estratégia com contas feitas à mão, AP como no COCO, e o circuito completo com o PK real (SQLite) e os pacotes reais; prova que imagens de teste não são escolhidas, contadas, comparadas nem medidas, mesmo com um servidor que as devolva |
+| `tests/aiimage/ui/active.test.js` | página Active Learning sobre o backend real e motivos no Annotation Studio |
 | `tests/aiimage/test_setup.php` | activação de modelos: manifestos e receitas reais, agente simulado, retoma do envio, falhas, repetir, cancelar, permissões |
 | `tests/aiimage/ui/models.test.js` | página Models: «Enviar pesos e activar» (envio por partes, retoma, licença, andamento; `ms_*` simulado) |
 | `tests/aiimage/ui/assistant.test.js` | página AI Assistant sobre o backend real (o teste faz de motor) |

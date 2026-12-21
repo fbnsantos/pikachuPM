@@ -23,6 +23,7 @@ Arquitectura e contratos: [AIIMAGE_ARCHITECTURE.md](AIIMAGE_ARCHITECTURE.md). Es
 - [x] **Data Explorer** — grelha virtualizada, facetas e filtros no servidor (tags, classes, cobertura, revisão, origem, metadados, versão), selecção, anotações sobrepostas (caixas, caixas orientadas, polígonos, pontos-chave, máscaras), comparação de versões, subconjuntos (agregados), envio para anotação/revisão/lote, semelhança preparada (`pkembed/1`)
 - [x] **Contexto de trabalho comum** — selectores de projecto, dataset, versão e servidor (automático ou indicado) no topo de Datasets, Data Explorer, Annotation Studio, Models, AI Assistant e Training; preservado entre páginas, guardado por utilizador, partilhável pelo URL; validado sempre no PK
 - [x] **Agentic Labeling (AI Assistant)** — instrução → plano aprovado por uma pessoa → DINOv3, Grounding DINO, SAM 3 e VLM pelo Job Manager → propostas por validar com proveniência; motor próprio ou LangGraph, checkpoints, limites, cancelamento. Falta validar num servidor real: LangGraph instalado, VLM em GPU, MySQL.
+- [x] **Active Learning e controlo de qualidade** — sete estratégias combináveis (incerteza, divergência, diversidade, classes raras, outliers, erros de anotação, objectos em falta), motivos por imagem/objecto, tarefas de revisão automáticas, medição antes/depois na validação; o conjunto de teste nunca é usado. Por validar: MySQL real, modelos e datasets reais
 - [x] **Agent Updates** — releases assinadas, teste num servidor, aprovação (normal/urgente), retirar, pausa global e por servidor, "Tentar de novo", histórico por servidor
 - [x] Placeholders "Em desenvolvimento" para os outros módulos
 
@@ -62,7 +63,6 @@ Arquitectura e contratos: [AIIMAGE_ARCHITECTURE.md](AIIMAGE_ARCHITECTURE.md). Es
 | Data Explorer — embeddings | pacote `pkembed` (plugin `pkembed.index`, CLIP/DINOv2 num servidor GPU) para o contrato `pkembed/1` já suportado; pesquisa por texto; filtros por EXIF/GPS | Data Explorer |
 | Annotation Studio — 3.ª versão | revisão (validar/rejeitar) no estúdio; esquema de pontos-chave (nomes, esqueleto) na ontologia; máscara → polígono; ferramentas assistidas por modelos (opcionais, nos servidores remotos) | Annotation Studio |
 | Models | registo de modelos, versões, métricas, pesos | Storage |
-| Active Learning | escolher as imagens mais informativas para anotar | Models, Annotation |
 | Pipelines | Pipeline Builder (barra lateral recolhida) | Training |
 | Training | lançar treinos a partir do PK nos servidores | ver abaixo |
 | Experiments | comparar execuções, hiperparâmetros, métricas | Training |

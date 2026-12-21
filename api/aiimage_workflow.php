@@ -339,6 +339,7 @@ function ai_wf_image_info(PDO $pdo, array $S, string $sha, int $uid, callable $u
             'assignee' => $it['assignee_id'] !== null ? ['id' => (int)$it['assignee_id'], 'name' => $uname((int)$it['assignee_id'])] : null,
             'reviewer' => ($it['reviewer_id'] ?? $it['task_reviewer']) !== null ? ['id' => (int)($it['reviewer_id'] ?? $it['task_reviewer']), 'name' => $uname((int)($it['reviewer_id'] ?? $it['task_reviewer']))] : null,
             'priority' => (int)($it['priority'] ?? $it['task_priority']), 'facts' => $f, 'comments' => $comments,
+            'why' => function_exists('ai_al_why') ? ai_al_why($pdo, $S, $sha, (int)$it['task_id']) : [],
             'submit_block' => ai_wf_submit_block($it['state'], $f),
             'can' => ['submit' => $canSubmit, 'decide' => in_array('review', $caps, true) && $it['state'] === 'review' && !$self,
                       'reopen' => in_array('review', $caps, true) && in_array($it['state'], ['approved', 'rejected'], true), 'comment' => in_array('annotate', $caps, true)]];

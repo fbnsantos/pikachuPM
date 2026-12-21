@@ -23,7 +23,7 @@ $AIIMG_NAV = [
     'INTELLIGENCE' => [
         'models'          => ['Models', 'boxes', ['file' => true, 'desc' => 'Registo de modelos, versões, métricas e pesos.']],
         'assistant'       => ['AI Assistant', 'chat-dots', ['file' => true, 'ctx' => true, 'desc' => 'Agentic Labeling: uma instrução → plano → modelos nos servidores → propostas por validar.']],
-        'active-learning' => ['Active Learning', 'arrow-repeat', ['desc' => 'Selecção das imagens mais informativas para anotar a seguir.']],
+        'active-learning' => ['Active Learning', 'arrow-repeat', ['file' => true, 'ctx' => true, 'desc' => 'Escolher o que anotar ou rever a seguir, com os motivos, e medir os modelos antes e depois de cada ciclo.']],
         'pipelines'       => ['Pipelines', 'diagram-3', ['collapse' => true, 'desc' => 'Pipeline Builder: encadear pré-processamento, treino, avaliação e exportação.']],
         'training'        => ['Training', 'cpu', ['ctx' => true, 'desc' => 'Lançar e acompanhar treinos nos servidores emparelhados.']],
         'experiments'     => ['Experiments', 'graph-up', ['desc' => 'Comparação de execuções, hiperparâmetros e métricas.']],

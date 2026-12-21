@@ -31,7 +31,7 @@
     return j({ok: true});
   };
   const calls = a => S.calls.filter(c => c[0] === a).map(c => c[1]);
-  const file = (n, size = 20) => new File([new Uint8Array(size).fill(n.length)], n);
+  const file = (n, size = 20) => new File([n === 'config.json' ? '{"model_type":"grounding-dino"}' : new Uint8Array(size).fill(n.length)], n);
   const choose = (...f) => { const d = new DataTransfer(); f.forEach(x => d.items.add(x)); const i = $('#msFiles'); i.files = d.files; i.dispatchEvent(new Event('change')); };
   const hex = async f => [...new Uint8Array(await crypto.subtle.digest('SHA-256', await f.arrayBuffer()))].map(x => x.toString(16).padStart(2, '0')).join('');
   const closed = () => until(() => !$('#aiModal.show'));
@@ -53,7 +53,14 @@
     const big = file('model.safetensors', 250000), good = [file('config.json'), file('preprocessor_config.json'), file('tokenizer.json'), big];
     choose(...good, file('README.md'), file('pytorch_model.bin'));
     ok(/4 ficheiros/.test($('#msPick').textContent) && /README\.md, pytorch_model\.bin/.test($('#msPick').textContent), 'ficheiros desnecessários ficam de fora', $('#msPick').textContent);
+    choose(new File(['{"model_type":"chmv2"}'], 'config.json'), file('preprocessor_config.json'), file('tokenizer.json'), big);
+    ok(await until(() => /outro tipo de modelo \(«chmv2»\)/.test($('#msPick').textContent) && /huggingface\.co/.test($('#msPick').textContent)), 'config.json de outro modelo: recusado antes de enviar', $('#msPick').textContent);
+    $('#msLic').checked = true; $('#msGo').click();
+    ok(await until(() => /outro tipo de modelo/.test($('#msMsg').textContent)) && !calls('ms_version').length, 'nada é enviado com o modelo errado');
+    $('#msLic').checked = false;
+    choose(...good, file('README.md'), file('pytorch_model.bin'));
     $('#msGo').click();
+    await until(() => /licença/.test($('#msMsg').textContent));
     ok(/licença/.test($('#msMsg').textContent) && !calls('ms_version').length, 'sem aceitar a licença nada é enviado');
     $('#msLic').checked = true;
 

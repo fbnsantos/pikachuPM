@@ -9,7 +9,7 @@ require __DIR__ . '/../../api/aiimage_media.php';   // inclui ontologias, datase
 require __DIR__ . '/../../api/aiimage_context.php';
 require __DIR__ . '/../../api/aiimage_explorer.php';
 require __DIR__ . '/../../api/aiimage_studio.php';
-foreach (['embeddings', 'models', 'sam3', 'grounding', 'workflow', 'agentic'] as $f) require_once __DIR__ . "/../../api/aiimage_$f.php";
+foreach (['embeddings', 'models', 'sam3', 'grounding', 'workflow', 'active', 'agentic'] as $f) require_once __DIR__ . "/../../api/aiimage_$f.php";
 [, $db, $action, $method, $uid] = $argv + [null, null, '', 'GET', '2'];
 $uid = (int)$uid;
 $pdo = new PDO('sqlite:' . $db, null, null, [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION, PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC]);
@@ -24,7 +24,7 @@ ai_md_schema($pdo);
 ai_cx_schema($pdo);
 ai_ex_schema($pdo);
 ai_as_schema($pdo);
-foreach (['emb', 'mr', 'sam', 'gd', 'wf', 'ag'] as $s) ("ai_{$s}_schema")($pdo);
+foreach (['emb', 'mr', 'sam', 'gd', 'wf', 'ag', 'al'] as $s) ("ai_{$s}_schema")($pdo);
 // servidores emparelhados (só as colunas que o contexto lê): dois online, um offline, um em manutenção
 $pdo->exec("CREATE TABLE IF NOT EXISTS aiimg_servers (id INTEGER PRIMARY KEY, name TEXT, owner_id INT, token_hash TEXT, last_seen TEXT, maintenance INT DEFAULT 0, runtime_json TEXT)");
 $pdo->exec("INSERT OR IGNORE INTO aiimg_servers VALUES (1, 'gpu-lab-01', 1, 'h1', NULL, 0, '{\"plugins\":[{\"id\":\"pkmedia.prepare\"},{\"id\":\"pkio.ds_import\"}]}'),
@@ -140,11 +140,20 @@ try {
     $mdDeps = ['store' => $store, 'job' => fn(array $s) => ['uuid' => $s['uuid'], 'warning' => 'Nenhum servidor emparelhado tem o plugin pkmedia.prepare (página de teste)'],
                'job_status' => fn($u) => 'running', 'lines' => fn() => false, 'setting' => $kv,
                'set_setting' => function ($k, $v) use ($pdo) { $pdo->prepare("REPLACE INTO fake_kv VALUES (?, ?)")->execute([$k, $v]); }, 'encrypt' => fn($v) => 'enc', 'pk_access_key' => 'PKKEY', 'browser_presign' => fn() => null];
+    if (in_array($action, AI_AL_ACTIONS, true)) {   // as tarefas de Active Learning acabam quando o teste grava o resultado (test_al_result)
+        $done = function ($u) use ($pdo) { $st = $pdo->prepare('SELECT 1 FROM fake_kv WHERE k=?'); $st->execute(["done:$u"]); return $st->fetchColumn() ? 'completed' : 'running'; };
+        $body = ai_al_api($pdo, $action, $method, $uid, $uid === 1, $names, $in, $get, ['job_status' => $done] + $mdDeps, fn($u) => ['job_status' => $done] + $mdDeps, fn($u) => $u === 1);
+    } else if ($action === 'test_al_result') {   // {jobs[], files{chave: texto}} — faz de servidor de processamento
+        foreach ($in['files'] ?? [] as $k => $t) ($store['put'])('ai-derived', $k, $t, hash('sha256', $t));
+        foreach ($in['jobs'] ?? [] as $u) $pdo->prepare('REPLACE INTO fake_kv VALUES (?, ?)')->execute(["done:$u", '1']);
+        $body = ['ok' => true, 'request' => isset($in['read']) ? ($store['get'])('ai-derived', $in['read']) : null];
+    } else
     if (in_array($action, AI_AG_ACTIONS, true)) $body = ai_ag_api($pdo, $action, $method, $uid, $uid === 1, $names, $in, $get, $mdDeps, fn($u) => $mdDeps); else
     if ($action === 'test_ag_engine') {   // o teste da interface faz de motor (pkagentic): o protocolo é o verdadeiro
         $j = ai_pj_row($pdo, "SELECT job_uuid, created_by FROM aiimg_ag_runs WHERE uuid=?", [$in['uuid'] ?? '']);
         $body = ai_ag_engine($pdo, $j['job_uuid'], (int)$j['created_by'], false, $names, $in, $mdDeps);
     } else
+    if (in_array($action, AI_WF_ACTIONS, true)) $body = ai_wf_api($pdo, $action, $method, $uid, $uid === 1, $names, $in, $get, $mdDeps); else
     if (in_array($action, AI_AS_ACTIONS, true)) $body = ai_as_api($pdo, $action, $method, $uid, $uid === 1, $names, $in, $get, $mdDeps); else
     if (in_array($action, AI_EX_ACTIONS, true)) $body = ai_ex_api($pdo, $action, $method, $uid, $uid === 1, $names, $in, $get, $mdDeps); else
     if (in_array($action, AI_CX_ACTIONS, true)) $body = ai_cx_api($pdo, $action, $method, $uid, $uid === 1, $in, $get); else

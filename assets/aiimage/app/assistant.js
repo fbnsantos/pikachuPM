@@ -23,6 +23,7 @@
 
   async function render(container, data, params) {
     el = container.appendChild(document.createElement('div'));
+    clearTimeout(timer);   // a mesma página com outros parâmetros não passa por destroy()
     P = params || {}; gen++; logs = []; prov = null; D = null; armed = false;
     el.addEventListener('click', onClick);
     if (P.run) return detail(true);

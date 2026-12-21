@@ -31,6 +31,17 @@
     return {use, skip, errors};
   }
 
+  // O config.json diz que modelo é: apanha aqui um modelo parecido mas incompatível, antes de enviar gigabytes (o PK volta a verificar)
+  const TYPES = {pkdino: /^dinov3_vit$/, pksam3: /^sam3/, pkgrounding: /^(mm-)?grounding-dino$/};
+  async function checkType(files, man) {
+    const re = TYPES[man.entry.package], f = files.find(x => x.name === 'config.json');
+    if (!re || !f || f.size > 1048576) return null;
+    let t;
+    try { t = JSON.parse(await f.text()).model_type; } catch (e) { return 'O config.json não é um JSON válido'; }
+    if (typeof t !== 'string' || re.test(t)) return null;
+    return `Estes ficheiros são de outro tipo de modelo («${t}»)${t === 'chmv2' ? ', que mede a altura de copas a partir do DINOv3' : ''} e não funcionam aqui. Descarrega-os de ${man.source.url || 'a página do modelo certo'}`;
+  }
+
   function dialog(o) {
     const man = o.manifest, lic = man ? man.license : o.license || {}, pkg = man && man.entry.package;
     const srv = (o.servers || []).filter(s => s.can_manage), first = srv.find(s => s.id === o.sel && s.supported) || srv.find(s => s.supported) || srv[0];
@@ -53,7 +64,11 @@
     const boxes = [...mb.querySelectorAll('[data-srv]')];
     const say = (t, bad) => { msg.className = 'small ' + (bad ? 'text-danger' : 'ai-meta'); msg.textContent = t; };
     if (inp) inp.onchange = () => {
-      const p = pick([...inp.files], pkg);
+      const p = pick([...inp.files], pkg), cfg = p.use.find(f => f.name === 'config.json');
+      showPick(p);
+      checkType(p.use, man).then(t => { if (t && [...inp.files].includes(cfg)) { p.errors.unshift(t); showPick(p); } });
+    };
+    const showPick = p => {
       pk.innerHTML = !inp.files.length ? '' : p.errors.length ? `<ul class="text-danger mb-0">${p.errors.map(e => `<li>${esc(e)}</li>`).join('')}</ul>`
         : `<span class="text-success"><i class="bi bi-check-circle"></i> ${p.use.length} ficheiros, ${fmtB(p.use.reduce((n, f) => n + f.size, 0))}</span>${p.skip.length ? ` <span class="ai-meta">· não são precisos: ${esc(p.skip.map(f => f.name).join(', '))}</span>` : ''}`;
     };
@@ -61,6 +76,8 @@
       const ids = boxes.filter(b => b.checked).map(b => +b.dataset.srv), p = man ? pick([...inp.files], pkg) : null;
       if (man && !inp.files.length) return say('Escolhe os ficheiros do modelo.', true);
       if (p && p.errors.length) return say(p.errors[0] + '.', true);
+      const t = p && await checkType(p.use, man);
+      if (t) return say(t + '.', true);
       if (!ids.length) return say('Escolhe pelo menos um servidor.', true);
       if (!licC.checked) return say('Falta aceitar a licença.', true);
       if (sending) return say('Já há um envio a decorrer nesta página.', true);

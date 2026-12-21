@@ -33,6 +33,9 @@ php tests/aiimage/test_grounding.php || rc=1
 echo "== Agentic Labeling (motor real, PK real sobre SQLite, planos, limites, retoma, cancelamento, proveniência) =="
 php -l api/aiimage_agentic.php >/dev/null && php -l tests/aiimage/agentic_cli.php >/dev/null || rc=1
 python3 -I tests/aiimage/test_agentic.py || rc=1
+echo "== Active Learning (estratégias, motivos, exclusão do conjunto de teste, tarefas, medição antes/depois; PK real sobre SQLite) =="
+php -l api/aiimage_active.php >/dev/null || rc=1
+python3 -I tests/aiimage/test_active.py || rc=1
 echo "== Model Registry (manifesto, assinatura, permissões, fila e heartbeat; SQLite) =="
 php tests/aiimage/test_models.php || rc=1
 echo "== activação de modelos (versão, receitas por ordem, espera, falhas, repetir, cancelar; SQLite) =="

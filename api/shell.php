@@ -22,7 +22,7 @@ header('Cache-Control: no-store');
 date_default_timezone_set('Europe/Lisbon');
 
 const SH_ONLINE_SECS   = 45;     // agente considerado online se fez poll há menos de X s
-const SH_AGENT_HOLD    = 20;     // long-poll do agente
+const SH_AGENT_HOLD    = 20;     // long-poll do agente (≥ 1.2 pede até SH_HOLD_MAX com `wait`; ver shell_lib.php)
 const SH_VIEW_HOLD     = 15;     // long-poll do browser
 const SH_VIEWER_GONE   = 90;     // sem leitura do browser → fecha sessão
 const SH_IDLE_SECS     = 7200;   // sessão sem actividade → fecha
@@ -53,7 +53,10 @@ function sh_b64(string $s): string {
 function sh_hash(string $t): string { return hash('sha256', $t); }
 function sh_rand(int $bytes): string { return rtrim(strtr(base64_encode(random_bytes($bytes)), '+/', '-_'), '='); }
 
+require_once __DIR__ . '/shell_lib.php';
 require_once __DIR__ . '/../config.php';
+// actualização automática dos agentes antigos (sem shells abertas). Desligar no config.php: $shell_auto_update = false;
+$SH_AUTO_UPDATE = !isset($shell_auto_update) || (bool)$shell_auto_update;
 try {
     $pdo = new PDO("mysql:host=$db_host;dbname=$db_name;charset=utf8mb4", $db_user, $db_pass, [
         PDO::ATTR_ERRMODE            => PDO::ERRMODE_EXCEPTION,
@@ -90,6 +93,8 @@ foreach ([
     'update_requested' => "TINYINT(1) NOT NULL DEFAULT 0",
     'update_msg'       => "VARCHAR(255) NULL",
     'shared'           => "TINYINT(1) NOT NULL DEFAULT 1",   // 1 = todos os utilizadores do PK podem abrir a shell
+    'update_offered_at'=> "DATETIME NULL",                  // última vez que o agent_poll ofereceu a actualização
+    'agent_stats'      => "TEXT NULL",                      // estatísticas do agente ≥ 1.2 (pedidos/h, CPU, threads…)
 ] as $col => $def) {
     $st = $pdo->prepare("SELECT 1 FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='shell_devices' AND COLUMN_NAME=?");
     $st->execute([$col]);
@@ -110,6 +115,9 @@ $pdo->exec("CREATE TABLE IF NOT EXISTS shell_sessions (
     closed_at DATETIME NULL,
     INDEX idx_dev (device_id, status)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci");
+$st = $pdo->prepare("SELECT 1 FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='shell_sessions' AND COLUMN_NAME='close_sent'");
+$st->execute();
+if (!$st->fetchColumn()) $pdo->exec("ALTER TABLE shell_sessions ADD COLUMN close_sent DATETIME NULL");   // último envio do pedido de fecho ao agente
 $pdo->exec("CREATE TABLE IF NOT EXISTS shell_io (
     id BIGINT AUTO_INCREMENT PRIMARY KEY,
     session_id INT NOT NULL,
@@ -168,6 +176,10 @@ function sh_housekeeping(PDO $pdo): void {
                 WHERE status IN ('pending','open') AND viewer_seen < NOW() - INTERVAL " . SH_VIEWER_GONE . " SECOND");
     $pdo->exec("UPDATE shell_sessions SET status='closing', exit_info=COALESCE(exit_info,'Sessão inactiva')
                 WHERE status IN ('pending','open') AND last_activity < NOW() - INTERVAL " . SH_IDLE_SECS . " SECOND");
+    // fecho pedido há mais de 10 min e o agente nunca confirmou (agente ≤ 1.1 com o PTY preso) → dá-se como fechada;
+    // continua a ir no «close» das respostas, mas sem acordar o long-poll
+    $pdo->exec("UPDATE shell_sessions SET status='closed', closed_at=NOW(), exit_info=COALESCE(exit_info,'O agente não confirmou o fecho')
+                WHERE status='closing' AND close_sent < NOW() - INTERVAL 10 MINUTE");
     // agente offline há muito → sessões dele ficam fechadas
     $pdo->exec("UPDATE shell_sessions s JOIN shell_devices d ON d.id=s.device_id
                 SET s.status='closed', s.closed_at=NOW(), s.exit_info=COALESCE(s.exit_info,'Agente desligado')
@@ -222,7 +234,7 @@ if (str_starts_with($action, 'agent_')) {
     $tok = $_SERVER['HTTP_X_PK_AGENT_TOKEN'] ?? '';
     if ($tok === '' && preg_match('/Bearer\s+(\S+)/', $_SERVER['HTTP_AUTHORIZATION'] ?? ($_SERVER['REDIRECT_HTTP_AUTHORIZATION'] ?? ''), $m)) $tok = $m[1];
     if ($tok === '') sh_err(401, 'Token em falta');
-    $st = $pdo->prepare("SELECT * FROM shell_devices WHERE token_hash=?");
+    $st = $pdo->prepare("SELECT *, TIMESTAMPDIFF(SECOND, update_offered_at, NOW()) AS offered_ago FROM shell_devices WHERE token_hash=?");
     $st->execute([sh_hash($tok)]);
     $dev = $st->fetch();
     if (!$dev) sh_err(401, 'Dispositivo revogado ou desconhecido');
@@ -270,6 +282,7 @@ if (str_starts_with($action, 'agent_')) {
             $pdo->prepare("UPDATE shell_devices SET hostname=?, os_info=?, agent_user=?, agent_version=? WHERE id=?")
                 ->execute([mb_substr((string)$in['hostname'], 0, 255), mb_substr((string)($in['os'] ?? ''), 0, 255),
                            mb_substr((string)($in['user'] ?? ''), 0, 100), $ver, $did]);
+            $dev['agent_version'] = $ver;
             if ($dev['update_requested'] && $ver === sh_latest_version()) {
                 $pdo->prepare("UPDATE shell_devices SET update_requested=0, update_msg=? WHERE id=?")
                     ->execute(['Actualizado para v' . $ver . ' em ' . date('Y-m-d H:i'), $did]);
@@ -281,37 +294,60 @@ if (str_starts_with($action, 'agent_')) {
                 ->execute([mb_substr('Falhou: ' . $in['update_error'], 0, 255), $did]);
             $dev['update_requested'] = 0;
         }
+        if (($stats = sh_clean_stats($in['stats'] ?? null)) !== null) {
+            $pdo->prepare("UPDATE shell_devices SET agent_stats=? WHERE id=?")
+                ->execute([json_encode($stats + ['at' => date('Y-m-d H:i:s')], JSON_UNESCAPED_UNICODE), $did]);
+        }
         sh_housekeeping($pdo);
         $acks = is_array($in['ack'] ?? null) ? $in['ack'] : [];
-        $agentSessions = array_map('intval', is_array($in['sessions'] ?? null) ? $in['sessions'] : []);
+        $agentSessions = array_values(array_filter(array_map('intval', is_array($in['sessions'] ?? null) ? $in['sessions'] : [])));
+        $hold = sh_poll_hold($in);
         // confirma input já recebido
         $delIn = $pdo->prepare("DELETE FROM shell_io WHERE session_id=? AND dir='in' AND id<=?");
         foreach ($acks as $sid => $last) $delIn->execute([(int)$sid, (int)$last]);
 
-        // actualização pedida no PK: só quando o agente não tem shells abertas
-        if ($dev['update_requested'] && !$agentSessions) {
+        // sessões abertas no PK que o agente já não tem (reiniciou / perdeu a resposta) → fechar
+        if ($hold > 0) {
+            $q = $pdo->prepare("SELECT id, TIMESTAMPDIFF(SECOND, last_activity, NOW()) AS idle FROM shell_sessions WHERE device_id=? AND status='open'");
+            $q->execute([$did]);
+            foreach (sh_lost_sessions($q->fetchAll(), $agentSessions) as $sid) {
+                sh_close_session($pdo, $sid, 'Sessão perdida pelo agente (reiniciou?)');
+            }
+        }
+
+        // actualização: pedida no PK ou automática (agente antigo), só quando o agente não tem shells abertas
+        $upd = sh_update_decision($dev, (bool)$agentSessions, sh_latest_version(), $SH_AUTO_UPDATE && $hold > 0);
+        if ($upd['fail'] !== null) {
+            $pdo->prepare("UPDATE shell_devices SET update_requested=0, update_msg=? WHERE id=?")
+                ->execute([mb_substr('Falhou: ' . $upd['fail'], 0, 255), $did]);
+        } elseif ($upd['offer']) {
+            $pdo->prepare("UPDATE shell_devices SET update_requested=1, update_offered_at=NOW()" . ($upd['auto'] ? ", update_msg=?" : "") . " WHERE id=?")
+                ->execute($upd['auto'] ? ['Automática em ' . date('Y-m-d H:i') . ' (v' . ($dev['agent_version'] ?: '?') . ' → v' . sh_latest_version() . ')', $did] : [$did]);
             $script = sh_agent_script($dev, '');
             sh_json(['open' => [], 'input' => [], 'resize' => [], 'close' => [],
                      'update' => ['version' => sh_latest_version(), 'sha256' => hash('sha256', $script)]]);
         }
 
-        @set_time_limit(SH_AGENT_HOLD + 15);
+        @set_time_limit($hold + 15);
         ignore_user_abort(false);
-        $deadline = microtime(true) + (!empty($in['nowait']) ? 0 : SH_AGENT_HOLD);
+        $deadline = microtime(true) + $hold;
+        $tick = sh_poll_tick_us($agentSessions);
         $qOpen  = $pdo->prepare("SELECT id, term_cols, term_rows FROM shell_sessions WHERE device_id=? AND status='pending'");
-        $qClose = $pdo->prepare("SELECT id FROM shell_sessions WHERE device_id=? AND status='closing'");
+        $qClose = $pdo->prepare("SELECT id, TIMESTAMPDIFF(SECOND, close_sent, NOW()) AS sent_ago FROM shell_sessions WHERE device_id=? AND status='closing'");
         $qLive  = $pdo->prepare("SELECT id, status, resize_pending, term_cols, term_rows FROM shell_sessions WHERE device_id=? AND status IN ('open','closing','closed') AND id IN (" . ($agentSessions ? implode(',', $agentSessions) : '0') . ")");
-        $qIn    = $pdo->prepare("SELECT io.id, io.session_id, io.data FROM shell_io io JOIN shell_sessions s ON s.id=io.session_id
-                                 WHERE s.device_id=? AND s.status='open' AND io.dir='in' ORDER BY io.id LIMIT 500");
+        $opened = [];
         do {
             $res = ['open' => [], 'input' => [], 'resize' => [], 'close' => []];
             $qOpen->execute([$did]);
             foreach ($qOpen->fetchAll() as $s) {
                 $res['open'][] = ['sid' => (int)$s['id'], 'cols' => (int)$s['term_cols'], 'rows' => (int)$s['term_rows']];
+                $opened[] = (int)$s['id'];
                 $pdo->prepare("UPDATE shell_sessions SET status='open', last_activity=NOW() WHERE id=?")->execute([$s['id']]);
             }
             $qClose->execute([$did]);
-            foreach ($qClose->fetchAll() as $s) $res['close'][] = (int)$s['id'];
+            $closing = $qClose->fetchAll();
+            foreach ($closing as $s) $res['close'][] = (int)$s['id'];
+            $closeNew = sh_close_wakes($closing);
             $qLive->execute([$did]);
             $seen = [];
             foreach ($qLive->fetchAll() as $s) {
@@ -322,17 +358,25 @@ if (str_starts_with($action, 'agent_')) {
                     $pdo->prepare("UPDATE shell_sessions SET resize_pending=0 WHERE id=?")->execute([$s['id']]);
                 }
             }
-            // sessões que o agente tem abertas mas que a BD já não conhece → fechar
+            // sessões que o agente tem abertas mas que a BD já não conhece → fechar (vão na resposta, mas não
+            // acordam o long-poll: um agente que não as consegue fechar não fica em ciclo)
             foreach ($agentSessions as $sid) if (empty($seen[$sid]) && !in_array($sid, $res['close'])) $res['close'][] = $sid;
-            $qIn->execute([$did]);
-            foreach ($qIn->fetchAll() as $r) {
-                $res['input'][] = ['id' => (int)$r['id'], 'sid' => (int)$r['session_id'], 'data' => base64_encode($r['data'])];
+            $inSids = sh_input_sessions($agentSessions, $opened);
+            if ($inSids) {
+                $qIn = $pdo->query("SELECT io.id, io.session_id, io.data FROM shell_io io JOIN shell_sessions s ON s.id=io.session_id
+                                    WHERE s.device_id=" . $did . " AND s.status='open' AND io.dir='in' AND io.session_id IN (" . implode(',', $inSids) . ")
+                                    ORDER BY io.id LIMIT 500");
+                foreach ($qIn->fetchAll() as $r) {
+                    $res['input'][] = ['id' => (int)$r['id'], 'sid' => (int)$r['session_id'], 'data' => base64_encode($r['data'])];
+                }
             }
-            if ($res['open'] || $res['input'] || $res['resize'] || $res['close']) break;
+            if ($res['open'] || $res['input'] || $res['resize'] || $closeNew) break;
             if (connection_aborted()) exit;
-            usleep(200000);
-            // keep-alive do last_seen durante a espera
+            usleep($tick);
         } while (microtime(true) < $deadline);
+        if ($res['close']) {
+            $pdo->exec("UPDATE shell_sessions SET close_sent=NOW() WHERE device_id=" . $did . " AND status='closing' AND id IN (" . implode(',', array_map('intval', $res['close'])) . ")");
+        }
         $touch->execute([$_SERVER['REMOTE_ADDR'] ?? null, $did]);
         sh_json($res);
     }
@@ -408,6 +452,7 @@ function sh_public(array $d, int $uid, array $names, bool $isAdmin = false): arr
         'update_requested' => (bool)($d['update_requested'] ?? 0), 'update_msg' => $d['update_msg'] ?? null,
         'outdated' => $d['token_hash'] && $d['agent_version'] && version_compare($d['agent_version'], sh_latest_version(), '<'),
         'last_seen' => $d['last_seen'], 'paired_at' => $d['paired_at'], 'created_at' => $d['created_at'],
+        'agent_stats' => !empty($d['agent_stats']) ? json_decode((string)$d['agent_stats'], true) : null,
         'active_sessions' => (int)($d['active_sessions'] ?? 0),
     ] + (($mine || $isAdmin) ? sh_pairing_info($d) : []);
 }
@@ -464,7 +509,7 @@ switch ($action) {
         $d = sh_device($pdo, (int)($in['id'] ?? 0), $uid, $isAdmin);
         if (!$d['token_hash']) sh_err(409, 'O computador ainda não foi emparelhado');
         $cancel = !empty($in['cancel']);
-        $pdo->prepare("UPDATE shell_devices SET update_requested=?, update_msg=? WHERE id=?")
+        $pdo->prepare("UPDATE shell_devices SET update_requested=?, update_msg=?, update_offered_at=NULL WHERE id=?")
             ->execute([$cancel ? 0 : 1, $cancel ? null : 'Pedida em ' . date('Y-m-d H:i') . ' (v' . sh_latest_version() . ')', $d['id']]);
         sh_json(['ok' => true]);
     }

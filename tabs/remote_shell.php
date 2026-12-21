@@ -202,6 +202,10 @@
         <div class="col-sm-6"><div class="rs-meta">Sistema</div><div>${esc(d.os || '—')}</div></div>
         <div class="col-sm-6"><div class="rs-meta">Último IP · agente</div><div>${esc(d.last_ip || '—')} · v${esc(d.agent_version || '?')}
           ${d.outdated ? `<span class="badge bg-warning text-dark">v${esc(LATEST)} disponível</span>` : (d.agent_version === LATEST ? '<span class="badge bg-light text-success border">actual</span>' : '')}</div></div>
+        ${d.agent_stats ? `<div class="col-12"><div class="rs-meta">Tráfego do agente (v1.2+, ${esc(d.agent_stats.at || '')})</div>
+          <div class="small">${esc(d.agent_stats.state || '')} · ${Number(d.agent_stats.req_per_h || 0)} pedidos/h ·
+            ${Number(d.agent_stats.connects || 0)} ligações · ${Number(d.agent_stats.dns || 0)} DNS · CPU ${Number(d.agent_stats.cpu_pct || 0)}% ·
+            ${Number(d.agent_stats.threads || 0)} threads · ${Number(d.agent_stats.errors || 0)} erros</div></div>` : ''}
         ${d.can_manage ? `<div class="col-12">
           <div class="rs-meta">Actualização remota do agente</div>
           <div class="d-flex flex-wrap align-items-center gap-2">

@@ -390,7 +390,7 @@ function ai_sam_api(PDO $pdo, string $action, string $method, int $uid, bool $is
         usort($out, fn($a, $b) => [$a['server'], $a['kind']] <=> [$b['server'], $b['kind']]);
         return ['metrics' => $out];
     }
-    case 'sam_batch_create': {   // {version_id, model_id?, version?, prompts[], server_id?, only_unannotated?, threshold?, max_results?, name?}
+    case 'sam_batch_create': {   // {version_id, model_id?, version?, prompts[] | per_image{sha: prompts[]}, shas?, server_id?, only_unannotated?, threshold?, max_results?, name?}
         $S = ai_md_scope($pdo, $P, $uid, $isAdmin);
         if ($S['kind'] !== 'version' || ai_ex_is_agg($pdo, $S)) ai_pj_fail(422, 'O lote grava propostas numa versão de dataset (não em agregados)');
         ai_md_need($pdo, $S, 'run', $uid, 'sam_batch_create');
@@ -399,7 +399,14 @@ function ai_sam_api(PDO $pdo, string $action, string $method, int $uid, bool $is
         $c = ai_ds_ctx($pdo, $did, $uid, $isAdmin);
         $mid = (string)($P['model_id'] ?? ''); $ver = (string)($P['model_version'] ?? $P['version'] ?? '');
         ai_sam_model($pdo, $mid, $ver);
-        $prompts = ai_sam_clean_prompts($P['prompts'] ?? null, ai_an_classes($c['d']), AI_SAM_BATCH_KINDS);
+        $per = null;   // prompts diferentes por imagem (ex.: as caixas do Grounding DINO de cada uma) → define também o subconjunto
+        if (isset($P['per_image'])) {
+            if (!is_array($P['per_image']) || !$P['per_image'] || count($P['per_image']) > AI_EX_SHAS_MAX) ai_pj_fail(422, 'per_image: 1–' . AI_EX_SHAS_MAX . ' imagens');
+            $per = [];
+            foreach ($P['per_image'] as $sha => $ps) $per[(string)$sha] = ai_sam_clean_prompts($ps, ai_an_classes($c['d']), AI_SAM_BATCH_KINDS);
+            $prompts = [['kind' => 'box', 'per_image' => count($per)]];
+        } else $prompts = ai_sam_clean_prompts($P['prompts'] ?? null, ai_an_classes($c['d']), AI_SAM_BATCH_KINDS);
+        $only = $per ?? (isset($P['shas']) ? array_flip(ai_ex_shas($P['shas'])) : null);
         if (empty($deps['store']['put']) || empty($deps['job'])) ai_pj_fail(409, 'Armazenamento (MinIO) ou Job Manager indisponível');
         $skip = [];
         if (!empty($P['only_unannotated'])) foreach ($pdo->query("SELECT DISTINCT image_sha256 FROM aiimg_annotations WHERE dataset_id=$did AND is_current=1 AND status<>'rejected'")->fetchAll(PDO::FETCH_COLUMN) as $x) $skip[$x] = 1;
@@ -408,9 +415,9 @@ function ai_sam_api(PDO $pdo, string $action, string $method, int $uid, bool $is
         do {
             [$rows, $after] = ai_md_items($pdo, $S, $after, 2000);
             foreach ($rows as $r) {
-                if (isset($shas[$r['sha256']]) || isset($skip[$r['sha256']])) continue;
+                if (isset($shas[$r['sha256']]) || isset($skip[$r['sha256']]) || ($only !== null && !isset($only[$r['sha256']]))) continue;
                 $shas[$r['sha256']] = (int)$r['size'];
-                $items[] = ai_ds_json(['sha256' => $r['sha256'], 'prompts' => $prompts]);
+                $items[] = ai_ds_json(['sha256' => $r['sha256'], 'prompts' => $per[$r['sha256']] ?? $prompts]);
             }
         } while ($after !== null && count($shas) < AI_SAM_MAX_IMAGES);
         if (!$shas) ai_pj_fail(422, 'Âmbito sem imagens para segmentar');

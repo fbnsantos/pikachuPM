@@ -66,7 +66,7 @@ RUN_AS = "__PK_RUN_AS__"
 RELEASE_PUBKEY = "__PK_PUBKEY__"      # chave pública Ed25519 (base64) das releases; fixada no agent.json
 BUNDLE = "__PK_BUNDLE__"              # módulos embebidos (base64 de JSON {nome: base64}); vazio numa release
 
-VERSION = "2.8.0"                     # tem de mudar em cada release (o PK recusa versões repetidas)
+VERSION = "2.8.1"                     # tem de mudar em cada release (o PK recusa versões repetidas)
 REQUIRES_PYTHON = "3.6"
 REQUIRES_PLATFORM = "linux"
 REQUIRES_FREE_MB = 50
@@ -81,7 +81,7 @@ MAX_TRIES = 2                         # arranques falhados da release pendente a
 SERVICE = "pk-aiimage-agent"
 SCRIPT_NAME = "pk_aiimage_agent.py"
 WORKER_NAME = "pk_aiimage_worker.py"
-MODULE_RE = re.compile(r"^(pkagent_[a-z0-9_]+\.py|pk_aiimage_worker\.py)$")
+MODULE_RE = re.compile(r"^(pkagent_[a-z0-9_]+\.py|pk_aiimage_worker\.py|pkmodel\.py)$")
 HOME = CONFIG_DIR = CONFIG_FILE = STATE_FILE = INSTALL_DIR = RELEASES_DIR = CURRENT_LINK = JOBS_DIR = None
 PACKAGES_DIR = DATA_DIR = None
 

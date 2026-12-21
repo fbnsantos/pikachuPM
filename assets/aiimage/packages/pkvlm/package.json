@@ -1,0 +1,18 @@
+{
+  "name": "pkvlm",
+  "version": "1.0.0",
+  "description": "Modelos visão-linguagem locais (transformers) para o Agentic Labeling: escolher imagens por uma pergunta, classificar, verificar candidatas e escrever planos. Não inclui os pesos: ver LICENSE_NOTICE.md.",
+  "requires": {"python": "3.9", "agent": "2.8.0", "min_free_mb": 1000},
+  "models": {
+    "Vlm": {"module": "adapters", "class": "Vlm", "tasks": ["caption"], "description": "Adaptador do Model Runtime: pergunta livre sobre uma imagem"}
+  },
+  "plugins": {
+    "batch": {
+      "module": "vlm_batch", "function": "batch", "kind": "plugin", "runtime": "venv", "venv": {"name": "pk-ai", "create": false},
+      "description": "Perguntas a um VLM local em lote (filter, classify, verify, think), com retoma por fragmentos",
+      "params": {"shard_rows": {"type": "int", "min": 10, "max": 1000, "default": 100, "description": "imagens por fragmento (granularidade da retoma)"}},
+      "resources": {"cpus": 2, "mem_mb": 16384, "gpus": 1, "vram_mb": 6144},
+      "timeout": 86400
+    }
+  }
+}

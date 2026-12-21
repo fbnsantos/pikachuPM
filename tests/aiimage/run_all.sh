@@ -30,6 +30,9 @@ php tests/aiimage/test_sam3.php || rc=1
 echo "== Grounding DINO: frases, limiares, NMS, conversão para anotações, lote (pacote pkgrounding, backend de teste) =="
 python3 -I tests/aiimage/test_grounding.py || rc=1
 php tests/aiimage/test_grounding.php || rc=1
+echo "== Agentic Labeling (motor real, PK real sobre SQLite, planos, limites, retoma, cancelamento, proveniência) =="
+php -l api/aiimage_agentic.php >/dev/null && php -l tests/aiimage/agentic_cli.php >/dev/null || rc=1
+python3 -I tests/aiimage/test_agentic.py || rc=1
 echo "== Model Registry (manifesto, assinatura, permissões, fila e heartbeat; SQLite) =="
 php tests/aiimage/test_models.php || rc=1
 echo "== armazenamento MinIO (chaves, permissões, partes, tickets, URLs assinados) =="

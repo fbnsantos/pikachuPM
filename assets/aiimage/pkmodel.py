@@ -35,7 +35,8 @@ Esquemas de entrada/saída (subconjunto de JSON Schema, validado igual no PK, no
 import re
 
 SCHEMA_TYPES = ("object", "string", "number", "integer", "boolean", "array", "enum", "image", "any")
-TASKS = ("detect", "classify", "segment", "embed", "caption", "ocr", "keypoints", "depth", "track", "text", "other")
+TASKS = ("detect", "classify", "segment", "embed", "caption", "ocr", "keypoints", "depth", "track", "text", "other",
+         "detect_batch", "segment_batch", "session")   # igual a AI_MR_TASKS (api/aiimage_models.php)
 _NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,39}$")
 SHA = re.compile(r"^[0-9a-f]{64}$")
 MAX_DEPTH = 6

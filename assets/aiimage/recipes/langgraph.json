@@ -1,0 +1,59 @@
+{
+  "id": "langgraph",
+  "version": "1.0.0",
+  "title": "LangGraph (motor do Agentic Labeling)",
+  "description": "Ambiente pk-agentic com o LangGraph (licença MIT) para o plugin pkagentic.run_langgraph. Opcional: o motor próprio não precisa de instalar nada.",
+  "requires": {
+    "python": "3.11",
+    "min_free_mb": 400
+  },
+  "depends": [
+    {
+      "recipe": "python-venv",
+      "params": {
+        "venv": "{venv}"
+      }
+    }
+  ],
+  "params": {
+    "venv": {
+      "type": "name",
+      "default": "pk-agentic"
+    }
+  },
+  "privileged": false,
+  "operations": [
+    "pip_install"
+  ],
+  "steps": [
+    {
+      "id": "pip",
+      "title": "LangGraph (motor do Agentic Labeling)",
+      "op": "pip_install",
+      "args": {
+        "venv": "{venv}",
+        "packages": [
+          "langgraph>=1.0,<2"
+        ]
+      }
+    }
+  ],
+  "verify": [
+    {
+      "title": "pacotes",
+      "check": "pip_installed",
+      "args": {
+        "venv": "{venv}",
+        "packages": [
+          "langgraph>=1.0,<2"
+        ]
+      }
+    }
+  ],
+  "recover": {
+    "undo": [
+      "pip_install"
+    ],
+    "auto": false
+  }
+}

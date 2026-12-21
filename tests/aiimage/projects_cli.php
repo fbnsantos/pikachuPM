@@ -9,6 +9,7 @@ require __DIR__ . '/../../api/aiimage_media.php';   // inclui ontologias, datase
 require __DIR__ . '/../../api/aiimage_context.php';
 require __DIR__ . '/../../api/aiimage_explorer.php';
 require __DIR__ . '/../../api/aiimage_studio.php';
+foreach (['embeddings', 'models', 'sam3', 'grounding', 'workflow', 'agentic'] as $f) require_once __DIR__ . "/../../api/aiimage_$f.php";
 [, $db, $action, $method, $uid] = $argv + [null, null, '', 'GET', '2'];
 $uid = (int)$uid;
 $pdo = new PDO('sqlite:' . $db, null, null, [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION, PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC]);
@@ -23,6 +24,7 @@ ai_md_schema($pdo);
 ai_cx_schema($pdo);
 ai_ex_schema($pdo);
 ai_as_schema($pdo);
+foreach (['emb', 'mr', 'sam', 'gd', 'wf', 'ag'] as $s) ("ai_{$s}_schema")($pdo);
 // servidores emparelhados (só as colunas que o contexto lê): dois online, um offline, um em manutenção
 $pdo->exec("CREATE TABLE IF NOT EXISTS aiimg_servers (id INTEGER PRIMARY KEY, name TEXT, owner_id INT, token_hash TEXT, last_seen TEXT, maintenance INT DEFAULT 0, runtime_json TEXT)");
 $pdo->exec("INSERT OR IGNORE INTO aiimg_servers VALUES (1, 'gpu-lab-01', 1, 'h1', NULL, 0, '{\"plugins\":[{\"id\":\"pkmedia.prepare\"},{\"id\":\"pkio.ds_import\"}]}'),
@@ -108,6 +110,12 @@ if ($fresh) {   // dados de exemplo, criados pela própria API
     $an(5, 'cov_set', ['dataset_id' => $d, 'images' => [$sh[0]], 'coverage' => ['status' => 'complete']]);
     $an(5, 'cov_set', ['dataset_id' => $d, 'images' => [$sh[3]], 'coverage' => ['status' => 'empty']]);
 }
+if ($fresh) {   // modelos aprovados para o AI Assistant
+    foreach (['pkgrounding/models/grounding-dino-tiny', 'pksam3/models/sam3', 'pkvlm/models/qwen2.5-vl-7b-instruct'] as $f) {
+        $m = json_decode(file_get_contents(__DIR__ . "/../../assets/aiimage/packages/$f.json"), true);
+        $pdo->prepare("INSERT INTO aiimg_mr_versions (model_id, version, status, manifest, created_at) VALUES (?,?,'approved',?,?)")->execute([$m['id'], $m['version'], json_encode($m), ai_pj_now()]);
+    }
+}
 if ($fresh) {   // derivados de exemplo (Data Explorer): o ui_harness.py gera as imagens; a tarefa "a correr" nunca termina
     $now = ai_pj_now();
     $ins = $pdo->prepare("INSERT INTO aiimg_media (src_sha256, variant, recipe, status, job_uuid, obj_key, sha256, size, ctype, width, height, info_json, error, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)");
@@ -132,6 +140,11 @@ try {
     $mdDeps = ['store' => $store, 'job' => fn(array $s) => ['uuid' => $s['uuid'], 'warning' => 'Nenhum servidor emparelhado tem o plugin pkmedia.prepare (página de teste)'],
                'job_status' => fn($u) => 'running', 'lines' => fn() => false, 'setting' => $kv,
                'set_setting' => function ($k, $v) use ($pdo) { $pdo->prepare("REPLACE INTO fake_kv VALUES (?, ?)")->execute([$k, $v]); }, 'encrypt' => fn($v) => 'enc', 'pk_access_key' => 'PKKEY', 'browser_presign' => fn() => null];
+    if (in_array($action, AI_AG_ACTIONS, true)) $body = ai_ag_api($pdo, $action, $method, $uid, $uid === 1, $names, $in, $get, $mdDeps, fn($u) => $mdDeps); else
+    if ($action === 'test_ag_engine') {   // o teste da interface faz de motor (pkagentic): o protocolo é o verdadeiro
+        $j = ai_pj_row($pdo, "SELECT job_uuid, created_by FROM aiimg_ag_runs WHERE uuid=?", [$in['uuid'] ?? '']);
+        $body = ai_ag_engine($pdo, $j['job_uuid'], (int)$j['created_by'], false, $names, $in, $mdDeps);
+    } else
     if (in_array($action, AI_AS_ACTIONS, true)) $body = ai_as_api($pdo, $action, $method, $uid, $uid === 1, $names, $in, $get, $mdDeps); else
     if (in_array($action, AI_EX_ACTIONS, true)) $body = ai_ex_api($pdo, $action, $method, $uid, $uid === 1, $names, $in, $get, $mdDeps); else
     if (in_array($action, AI_CX_ACTIONS, true)) $body = ai_cx_api($pdo, $action, $method, $uid, $uid === 1, $in, $get); else

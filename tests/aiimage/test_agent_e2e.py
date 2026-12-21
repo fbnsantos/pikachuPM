@@ -45,7 +45,7 @@ os.environ["SK"] = php("-r", "echo base64_encode(sodium_crypto_sign_secretkey(so
 T = tempfile.mkdtemp(prefix="aiimg-e2e-")
 helper = lambda *a, **k: json.loads(php(HERE + "/sign_helper.php", API, *a, **k))
 sign_raw = lambda text: helper("raw", stdin=text)
-AGENT_FILES = sorted(n for n in os.listdir(ASSETS) if n.endswith(".py") and (n.startswith("pkagent_") or n in ("pk_aiimage_agent.py", "pk_aiimage_worker.py")))   # = ai_agent_files() do PHP
+AGENT_FILES = sorted(n for n in os.listdir(ASSETS) if n.endswith(".py") and (n.startswith("pkagent_") or n in ("pk_aiimage_agent.py", "pk_aiimage_worker.py", "pkmodel.py")))   # = ai_agent_files() do PHP
 
 
 def mkrel(ver, patch=None):

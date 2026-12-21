@@ -59,6 +59,7 @@ require_once __DIR__ . '/aiimage_models.php';        // Model Registry: modelos 
 require_once __DIR__ . '/aiimage_sam3.php';          // SAM 3: segmentação assistida (propostas por validar), política explícita, lotes e métricas
 require_once __DIR__ . '/aiimage_grounding.php';     // Grounding DINO: detecção open-vocabulary (propostas por validar, sem política automática), lotes, caixas → SAM 3
 require_once __DIR__ . '/aiimage_workflow.php';      // Workflow colaborativo: tarefas, estados, revisão, propostas, indicadores, publicação
+require_once __DIR__ . '/aiimage_agentic.php';       // Agentic Labeling: planos, ferramentas autorizadas, limites e proveniência (o motor corre nos servidores)
 
 function ai_err(int $code, string $msg): void {
     http_response_code($code);
@@ -627,7 +628,7 @@ try {
 
 // ── Schema ───────────────────────────────────────────────────────
 // Só corre quando AI_SCHEMA muda (sobe-o ao alterar tabelas/colunas abaixo); o normal é uma consulta por pedido.
-const AI_SCHEMA = '26';
+const AI_SCHEMA = '27';
 $aiSchemaOk = false;
 try { $aiSchemaOk = $pdo->query("SELECT v FROM aiimg_settings WHERE k='schema'")->fetchColumn() === AI_SCHEMA; } catch (PDOException $e) {}
 if (!$aiSchemaOk) {
@@ -946,6 +947,7 @@ ai_sam_schema($pdo);  // SAM 3: pedidos, política de validação, lotes (schema
 ai_gd_schema($pdo);   // Grounding DINO: pedidos e lotes (schema 26)
 ai_mr_schema($pdo);   // Model Registry: modelos, versões assinadas, pedidos aos agentes (schema 22)
 ai_wf_schema($pdo);   // Workflow de anotação e revisão: tarefas, itens, eventos, comentários (schema 20)
+ai_ag_schema($pdo);   // Agentic Labeling: execuções, planos, chamadas de ferramentas, registo, proveniência (schema 27)
 $pdo->prepare("REPLACE INTO aiimg_settings (k, v) VALUES ('schema', ?)")->execute([AI_SCHEMA]);
 }
 
@@ -2256,6 +2258,19 @@ if (str_starts_with($action, 'agent_')) {
     [$target, $why] = ai_target($pdo, $s);
 
     // agente 1.0: descarrega o script que lhe foi oferecido (a release alvo, com placeholders preenchidos)
+    // Agentic Labeling: o motor (tarefa pkagentic.*) só pede ao PK passos do plano aprovado. O run_id tem de estar activo neste servidor;
+    // as permissões são as actuais de quem lançou a execução, revistas em cada pedido.
+    if ($action === 'agent_agentic') {
+        $st = $pdo->prepare("SELECT r.server_id, r.status, j.uuid, j.created_by FROM aiimg_job_runs r JOIN aiimg_jobs j ON j.id=r.job_id WHERE r.run_id=?");
+        $st->execute([ai_str($in['run_id'] ?? '', 64)]);
+        $run = $st->fetch();
+        if (!$run || (int)$run['server_id'] !== $sid || !in_array($run['status'], ['assigned', 'running'], true)) ai_err(403, 'Execução desconhecida, de outro servidor ou já terminada');
+        $actUid = (int)$run['created_by'];
+        $actAdmin = ai_st_is_admin($pdo, $actUid);
+        try { ai_json(ai_ag_engine($pdo, $run['uuid'], $actUid, $actAdmin, ai_names($pdo), $in, ai_md_deps($pdo, $actUid, $actAdmin))); }
+        catch (AiPjError $e) { ai_err($e->getCode(), $e->getMessage()); }
+    }
+
     // armazenamento MinIO: o agente (ou o monitor de uma tarefa) pede URLs pré-assinados e o PK verifica/indexa.
     // Permissões: as de quem criou a tarefa (run_id activo neste servidor) ou, sem tarefa, as do dono do servidor.
     if ($action === 'agent_store') {
@@ -2949,6 +2964,18 @@ function ai_job_need_manage(PDO $pdo, array $j, int $uid, bool $isAdmin): void {
     }
     ai_err(403, 'Só quem lançou a tarefa, o dono do servidor ou um administrador pode fazer isto');
 }
+// Cancelar (permissões já verificadas por quem chama): em fila → já; atribuída ou a correr → o agente pára-a no próximo heartbeat
+function ai_job_cancel(PDO $pdo, array $j): array {
+    if (in_array($j['status'], AI_JOB_FINAL, true)) return ['ok' => true, 'status' => $j['status']];
+    if (in_array($j['status'], ['queued', 'interrupted'], true)) {
+        $pdo->prepare("UPDATE aiimg_jobs SET status='cancelled', cancel_requested=1, ended_at=NOW(), error='cancelada', last_run=NULL WHERE id=? AND status=?")
+            ->execute([$j['id'], $j['status']]);
+        if ($j['run_id']) $pdo->prepare("UPDATE aiimg_job_runs SET status='cancelled', ended_at=COALESCE(ended_at, NOW()), detail='cancelada no PK' WHERE run_id=?")->execute([$j['run_id']]);
+        return ['ok' => true, 'status' => 'cancelled'];
+    }
+    $pdo->prepare("UPDATE aiimg_jobs SET cancel_requested=1 WHERE id=?")->execute([$j['id']]);
+    return ['ok' => true, 'status' => $j['status'], 'pending' => true];
+}
 function ai_new_pair_code(PDO $pdo, int $id): void {
     $pdo->prepare("UPDATE aiimg_servers SET pair_code=?, pair_expires=NOW() + INTERVAL " . AI_PAIR_HOURS . " HOUR WHERE id=?")
         ->execute([ai_rand(24), $id]);
@@ -3021,6 +3048,10 @@ function ai_md_deps(PDO $pdo, int $uid, bool $isAdmin): array {
     [$scfg, $secret] = ai_st_load($pdo);
     $deps = ['store' => [], 'job' => fn(array $spec) => ai_job_create($pdo, $spec, $uid, $isAdmin),
              'job_status' => function (string $u) use ($pdo) { $st = $pdo->prepare("SELECT status FROM aiimg_jobs WHERE uuid=?"); $st->execute([$u]); return $st->fetchColumn() ?: null; },
+             'job_cancel' => function (string $u) use ($pdo, $uid) {   // só trabalhos criados pelo próprio utilizador (Agentic Labeling)
+                 $j = ai_pj_row($pdo, "SELECT * FROM aiimg_jobs WHERE uuid=? AND created_by=?", [$u, $uid]);
+                 if ($j) ai_job_cancel($pdo, $j);
+             },
              'setting' => fn(string $k) => ai_setting($pdo, $k), 'set_setting' => fn(string $k, ?string $v) => ai_set_setting($pdo, $k, $v),
              'encrypt' => fn(string $v) => bk_encrypt($v), 'pk_access_key' => $scfg['access_key']];
     if (!$scfg['enabled']) return $deps;
@@ -3156,6 +3187,10 @@ if (in_array($action, AI_EMB_ACTIONS, true)) {
 }
 if (in_array($action, AI_SAM_ACTIONS, true)) {
     try { ai_json(ai_sam_api($pdo, $action, $method, $uid, $isAdmin, ai_names($pdo), $method === 'POST' ? ai_body() : [], $_GET, ai_md_deps($pdo, $uid, $isAdmin))); }
+    catch (AiPjError $e) { ai_err($e->getCode(), $e->getMessage()); }
+}
+if (in_array($action, AI_AG_ACTIONS, true)) {
+    try { ai_json(ai_ag_api($pdo, $action, $method, $uid, $isAdmin, ai_names($pdo), $method === 'POST' ? ai_body() : [], $_GET, ai_md_deps($pdo, $uid, $isAdmin), fn(int $u) => ai_md_deps($pdo, $u, ai_st_is_admin($pdo, $u)))); }
     catch (AiPjError $e) { ai_err($e->getCode(), $e->getMessage()); }
 }
 if (in_array($action, AI_GD_ACTIONS, true)) {
@@ -3798,14 +3833,7 @@ switch ($action) {
         $j = ai_job_row($pdo, (string)($in['uuid'] ?? ''), $uid, $isAdmin);
         ai_job_need_manage($pdo, $j, $uid, $isAdmin);
         if (in_array($j['status'], AI_JOB_FINAL, true)) ai_err(409, 'A tarefa já terminou (' . $j['status'] . ').');
-        if (in_array($j['status'], ['queued', 'interrupted'], true)) {
-            $pdo->prepare("UPDATE aiimg_jobs SET status='cancelled', cancel_requested=1, ended_at=NOW(), error='cancelada', last_run=NULL WHERE id=? AND status=?")
-                ->execute([$j['id'], $j['status']]);
-            if ($j['run_id']) $pdo->prepare("UPDATE aiimg_job_runs SET status='cancelled', ended_at=COALESCE(ended_at, NOW()), detail='cancelada no PK' WHERE run_id=?")->execute([$j['run_id']]);
-            ai_json(['ok' => true, 'status' => 'cancelled']);
-        }
-        $pdo->prepare("UPDATE aiimg_jobs SET cancel_requested=1 WHERE id=?")->execute([$j['id']]);
-        ai_json(['ok' => true, 'status' => $j['status'], 'pending' => true]);
+        ai_json(ai_job_cancel($pdo, $j));
     }
     case 'job_retry':     // nova execução do zero (qualquer servidor compatível, ou o indicado)
     case 'job_recover': { // retoma: a mesma execução se ainda estiver viva, senão uma nova no mesmo servidor com ctx.resume

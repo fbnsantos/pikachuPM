@@ -317,7 +317,7 @@ function ai_gd_api(PDO $pdo, string $action, string $method, int $uid, bool $isA
         usort($out, fn($a, $b) => [$a['server'], $a['kind']] <=> [$b['server'], $b['kind']]);
         return ['metrics' => $out];
     }
-    case 'gd_batch_create': {   // {version_id, model_id, model_version, prompts[], server_id?, only_unannotated?, box_threshold?, text_threshold?, nms_iou?, max_results?, name?}
+    case 'gd_batch_create': {   // {version_id, model_id, model_version, prompts[], server_id?, only_unannotated?, shas?, box_threshold?, text_threshold?, nms_iou?, max_results?, name?}
         $S = ai_md_scope($pdo, $P, $uid, $isAdmin);
         if ($S['kind'] !== 'version' || ai_ex_is_agg($pdo, $S)) ai_pj_fail(422, 'O lote grava propostas numa versão de dataset (não em agregados)');
         ai_md_need($pdo, $S, 'run', $uid, 'gd_batch_create');
@@ -330,12 +330,13 @@ function ai_gd_api(PDO $pdo, string $action, string $method, int $uid, bool $isA
         if (empty($deps['store']['put']) || empty($deps['job'])) ai_pj_fail(409, 'Armazenamento (MinIO) ou Job Manager indisponível');
         $skip = [];
         if (!empty($P['only_unannotated'])) foreach ($pdo->query("SELECT DISTINCT image_sha256 FROM aiimg_annotations WHERE dataset_id=$did AND is_current=1 AND status<>'rejected'")->fetchAll(PDO::FETCH_COLUMN) as $x) $skip[$x] = 1;
+        $only = isset($P['shas']) ? array_flip(ai_ex_shas($P['shas'])) : null;   // subconjunto explícito (sempre dentro da versão)
         $uuid = ai_io_uuid();
         $shas = []; $items = []; $manifest = ''; $after = 0;
         do {
             [$rows, $after] = ai_md_items($pdo, $S, $after, 2000);
             foreach ($rows as $r) {
-                if (isset($shas[$r['sha256']]) || isset($skip[$r['sha256']])) continue;
+                if (isset($shas[$r['sha256']]) || isset($skip[$r['sha256']]) || ($only !== null && !isset($only[$r['sha256']]))) continue;
                 $shas[$r['sha256']] = (int)$r['size'];
                 $items[] = ai_ds_json(['sha256' => $r['sha256']]);
             }

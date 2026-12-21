@@ -1,0 +1,71 @@
+{
+  "id": "vlm-transformers",
+  "version": "1.0.0",
+  "title": "VLM local (transformers)",
+  "description": "Ambiente do pacote pkvlm: transformers com modelos visão-linguagem e Pillow. Para a GPU instala antes a receita PyTorch com CUDA no mesmo ambiente.",
+  "requires": {
+    "python": "3.9",
+    "min_free_mb": 2500
+  },
+  "depends": [
+    {
+      "recipe": "python-venv",
+      "params": {
+        "venv": "{venv}"
+      }
+    },
+    {
+      "recipe": "pillow",
+      "params": {
+        "venv": "{venv}"
+      }
+    },
+    {
+      "recipe": "hf-transformers",
+      "params": {
+        "venv": "{venv}"
+      }
+    }
+  ],
+  "params": {
+    "venv": {
+      "type": "name",
+      "default": "pk-ai"
+    }
+  },
+  "privileged": false,
+  "operations": [
+    "pip_install"
+  ],
+  "steps": [
+    {
+      "id": "pip",
+      "title": "VLM local (transformers)",
+      "op": "pip_install",
+      "args": {
+        "venv": "{venv}",
+        "packages": [
+          "transformers>=4.49,<6"
+        ]
+      }
+    }
+  ],
+  "verify": [
+    {
+      "title": "pacotes",
+      "check": "pip_installed",
+      "args": {
+        "venv": "{venv}",
+        "packages": [
+          "transformers>=4.49,<6"
+        ]
+      }
+    }
+  ],
+  "recover": {
+    "undo": [
+      "pip_install"
+    ],
+    "auto": false
+  }
+}

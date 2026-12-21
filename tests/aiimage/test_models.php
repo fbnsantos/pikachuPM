@@ -22,7 +22,7 @@ $pdo->exec("CREATE TABLE aiimg_servers (id INTEGER PRIMARY KEY, owner_id INT, na
 $rt = json_encode(['features' => ['modelrt']]);
 $pdo->prepare("INSERT INTO aiimg_servers VALUES (1, 2, 'gpu1', 'h', '2026-01-01 00:00:00', ?)")->execute([$rt]);
 $pdo->prepare("INSERT INTO aiimg_servers VALUES (2, 2, 'velho', 'h', '2026-01-01 00:00:00', ?)")->execute([json_encode(['features' => []])]);
-$pdo->exec("INSERT INTO aiimg_projects (id, name, created_at) VALUES (1, 'P', '2026-01-01 00:00:00')");
+$pdo->exec("INSERT INTO aiimg_projects (id, name, owner_id, created_at, updated_at) VALUES (1, 'P', 2, '2026-01-01 00:00:00', '2026-01-01 00:00:00')");
 $pdo->exec("INSERT INTO aiimg_project_members (project_id, user_id, role, added_at) VALUES (1, 4, 'researcher', '2026-01-01 00:00:00')");
 const ADMIN = 1, OWNER = 2, OTHER = 3, RES = 4;
 $names = [1 => 'alice', 2 => 'bruno', 3 => 'carla', 4 => 'dani'];

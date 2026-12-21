@@ -20,7 +20,8 @@ const AI_MR_PRODUCT = 'pk-aiimage-model';
 const AI_MR_OPS = ['install', 'verify', 'update', 'load', 'unload', 'remove', 'infer', 'import', 'policy'];
 const AI_MR_NEEDS_APPROVED = ['install', 'update', 'load', 'infer'];     // não se instala/carrega uma versão retirada ou em rascunho
 const AI_MR_WITH_MANIFEST = ['install', 'verify', 'update', 'load', 'infer', 'policy'];
-const AI_MR_TASKS = ['detect', 'classify', 'segment', 'embed', 'caption', 'ocr', 'keypoints', 'depth', 'track', 'text', 'other'];
+const AI_MR_TASKS = ['detect', 'classify', 'segment', 'embed', 'caption', 'ocr', 'keypoints', 'depth', 'track', 'text', 'other',
+                     'detect_batch', 'segment_batch', 'session'];   // as três últimas: lotes pequenos e controlo de sessão dos adaptadores SAM 3 / Grounding DINO
 const AI_MR_SCHEMA_TYPES = ['object', 'string', 'number', 'integer', 'boolean', 'array', 'enum', 'image', 'any'];
 const AI_MR_SRC_KINDS = ['huggingface', 'github', 'url', 'vendor', 'trained', 'local', 'other'];
 const AI_MR_POLICY_DEFAULT = ['idle_unload_s' => 900, 'keep_loaded' => false, 'max_requests' => 0, 'max_rss_mb' => 0, 'max_consecutive_errors' => 5,

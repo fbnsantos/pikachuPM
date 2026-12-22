@@ -12,7 +12,7 @@
   const STEP = {ok: ['success', 'já feito'], done: ['success', 'feito'], planned: ['info', 'a fazer'], skipped: ['secondary', 'saltado'],
                 blocked: ['danger', 'bloqueado']};
   const OPS = {apt_repo: 'repositório apt', apt_install: 'pacotes apt', systemd_enable: 'activar serviço', service_restart: 'reiniciar serviço',
-               group_add: 'grupo do utilizador', nvidia_ctk_runtime: 'runtime NVIDIA no Docker', venv_create: 'ambiente Python', pip_install: 'pacotes pip'};
+               group_add: 'grupo do utilizador', nvidia_ctk_runtime: 'runtime NVIDIA no Docker', venv_create: 'ambiente Python', pip_install: 'pacotes pip', pk_shell_agent: 'agente da Shell remota'};
   const ACTIVE = ['awaiting', 'queued', 'sent', 'running'];
   const badge = st => { const [c, t] = ST[st] || ['secondary', st]; return `<span class="badge bg-${c}">${esc(t)}</span>`; };
 
@@ -232,7 +232,7 @@
       ${i.error ? `<div class="alert alert-danger small py-1">${esc(i.error)}</div>` : ''}
       ${i.status === 'awaiting' && d.is_admin ? `<div class="alert alert-warning small">
           <div class="fw-semibold mb-1">Confirmação administrativa</div>
-          ${dry ? `<div class="mb-1">Plano do dry-run #${dry.id} (${esc(dry.ended_at)}):</div>${resultHtml(dry.result)}` : `<div>Recuperação: desfaz o que a instalação #${i.recover_of} registou no diário do servidor.</div>`}
+          ${i.rid === 'remote-shell' && i.mode === 'apply' ? `<div>Abre acesso por terminal a este servidor, com o utilizador <b>${esc(s?.agent_user || '?')}</b>, a partir do PK. Quem o pode usar: <b>${i.params?.shared ? 'todos os utilizadores do PK' : 'só o dono do servidor (' + esc(s?.owner || '?') + ')'}</b>.</div>` : dry ? `<div class="mb-1">Plano do dry-run #${dry.id} (${esc(dry.ended_at)}):</div>${resultHtml(dry.result)}` : `<div>Recuperação: desfaz o que a instalação #${i.recover_of} registou no diário do servidor.</div>`}
           <div class="form-check mt-1"><input class="form-check-input" type="checkbox" id="aiConfirm"><label class="form-check-label" for="aiConfirm">
             Revi o plano e autorizo a ${esc(MODE[i.mode])} de <b>${esc(i.rid)} v${esc(i.version)}</b> em <b>${esc(s?.name || '')}</b>${rec?.privileged ? ' (com root)' : ''}.</label></div>
           <div class="mt-2 d-flex gap-2"><button class="btn btn-success btn-sm" data-a="approve" disabled>Aprovar</button>

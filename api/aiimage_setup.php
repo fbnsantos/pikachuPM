@@ -115,7 +115,7 @@ function ai_su_step(PDO $pdo, array $srv, array $s, array &$x, array $S): ?strin
         $rec = ($S['recipe'])($x['rid']);
         if (!$rec) throw new AiPjError("A receita {$x['rid']} deixou de estar publicada", 409);
         $def = (json_decode($rec['manifest'], true) ?: [])['recipe'] ?? [];
-        if (!empty($def['privileged'])) throw new AiPjError("A receita {$x['rid']} precisa de aprovação em Installations", 409);
+        if (!empty($def['privileged']) || in_array('pk_shell_agent', (array)($def['operations'] ?? []), true)) throw new AiPjError("A receita {$x['rid']} precisa de aprovação em Installations", 409);
         $want = ai_su_params($def, $x['params']);
         $same = fn($i) => ai_su_params($def, json_decode((string)$i['params_json'], true) ?: []) === $want;
         if (empty($x['iid'])) {   // já instalada (à mão ou por outro modelo) com esta versão e este ambiente?

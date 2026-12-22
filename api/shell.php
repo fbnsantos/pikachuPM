@@ -148,12 +148,7 @@ function sh_latest_version(): string {
 function sh_agent_script(array $dev, string $pairCode): string {
     $tpl = @file_get_contents(SH_TEMPLATE);
     if ($tpl === false) sh_err(500, 'Template do agente em falta');
-    return strtr($tpl, [
-        '__PK_API_URL__'   => sh_base_url(),
-        '__PK_PAIR_CODE__' => $pairCode,
-        '__PK_DEVICE__'    => preg_replace('/[^\w .\-]/u', '', $dev['name']),
-        '__PK_RUN_AS__'    => (string)($dev['run_as'] ?? ''),
-    ]);
+    return sh_fill_script($tpl, sh_base_url(), $pairCode, $dev['name'], (string)($dev['run_as'] ?? ''));
 }
 
 function sh_valid_user(?string $u): ?string {

@@ -59,6 +59,7 @@ require_once __DIR__ . '/aiimage_models.php';        // Model Registry: modelos 
 require_once __DIR__ . '/aiimage_setup.php';         // Activação de modelos: pacote, receitas, aprovação e instalação encadeadas
 require_once __DIR__ . '/aiimage_sam3.php';          // SAM 3: segmentação assistida (propostas por validar), política explícita, lotes e métricas
 require_once __DIR__ . '/aiimage_grounding.php';     // Grounding DINO: detecção open-vocabulary (propostas por validar, sem política automática), lotes, caixas → SAM 3
+require_once __DIR__ . '/aiimage_shell.php';         // Shell remota instalada pelo Installation Manager (com aprovação)
 require_once __DIR__ . '/aiimage_workflow.php';      // Workflow colaborativo: tarefas, estados, revisão, propostas, indicadores, publicação
 require_once __DIR__ . '/aiimage_training.php';
 require_once __DIR__ . '/aiimage_pipelines.php';        // Pipelines: documentos versionados, motor de execução, disparos automáticos e proveniência
@@ -533,8 +534,8 @@ function ai_compat_problem(array $req, ?array $metrics, ?string $agentVersion): 
 const AI_RECIPE_PRODUCT = 'pk-aiimage-recipe';
 const AI_RECIPE_ID = '/^[a-z][a-z0-9\-]{1,39}$/';
 const AI_RECIPE_OPS = ['apt_repo' => true, 'apt_install' => true, 'systemd_enable' => true, 'service_restart' => true, 'group_add' => true,
-                       'nvidia_ctk_runtime' => true, 'venv_create' => false, 'pip_install' => false];   // nome → privilegiada
-const AI_RECIPE_CHECKS = ['dpkg_installed', 'dpkg_absent', 'command', 'service_active', 'group_member', 'docker_runtime', 'venv_ok', 'pip_installed', 'python_probe'];
+                       'nvidia_ctk_runtime' => true, 'venv_create' => false, 'pip_install' => false, 'pk_shell_agent' => false];   // nome → privilegiada
+const AI_RECIPE_CHECKS = ['dpkg_installed', 'dpkg_absent', 'command', 'service_active', 'group_member', 'docker_runtime', 'venv_ok', 'pip_installed', 'python_probe', 'shell_agent_active'];
 const AI_RECIPE_MODES = ['dry_run', 'apply', 'verify', 'recover'];
 // nunca: drivers NVIDIA, kernel (o agente volta a filtrar e simula a transacção apt antes de instalar)
 const AI_FORBIDDEN_APT = '/^(linux-(image|headers|modules|generic|signed|kernel|firmware|lowlatency|hwe)|nvidia-(driver|dkms|kernel|headless|utils|compute-utils|firmware|fabricmanager|settings|prime|[0-9])|libnvidia-(gl|compute|extra|decode|encode|fbc|cfg|common|ifr)|cuda-drivers|xserver-xorg-video-nvidia|firmware-nvidia|dkms$)/';
@@ -635,7 +636,7 @@ try {
 
 // ── Schema ───────────────────────────────────────────────────────
 // Só corre quando AI_SCHEMA muda (sobe-o ao alterar tabelas/colunas abaixo); o normal é uma consulta por pedido.
-const AI_SCHEMA = '35';
+const AI_SCHEMA = '36';
 $aiSchemaOk = false;
 try { $aiSchemaOk = $pdo->query("SELECT v FROM aiimg_settings WHERE k='schema'")->fetchColumn() === AI_SCHEMA; } catch (PDOException $e) {}
 if (!$aiSchemaOk) {
@@ -840,7 +841,7 @@ foreach ([   // escalonador (schema 8)
     if (!$st->fetchColumn()) $pdo->exec("ALTER TABLE aiimg_jobs ADD COLUMN `$col` $def");
 }
 foreach (['aiimg_jobs' => ['log_ack' => 'BIGINT NULL', 'log_total' => 'BIGINT NULL', 'err_log' => 'MEDIUMTEXT NULL', 'err_ack' => 'BIGINT NULL', 'err_total' => 'BIGINT NULL'],
-          'aiimg_installs' => ['log_ack' => 'BIGINT NULL', 'log_total' => 'BIGINT NULL']] as $tbl => $cols)   // registos incrementais (schema 9)
+          'aiimg_installs' => ['log_ack' => 'BIGINT NULL', 'log_total' => 'BIGINT NULL', 'shell_device_id' => 'INT NULL']] as $tbl => $cols)   // registos incrementais (schema 9)
     foreach ($cols as $col => $def) {
         $st = $pdo->prepare("SELECT 1 FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=? AND COLUMN_NAME=?");
         $st->execute([$tbl, $col]);
@@ -1305,7 +1306,7 @@ const AI_JOB_RUN = '/^[0-9a-f]{32}$/';
 const AI_JOB_REF_KINDS = ['s3', 'path', 'model', 'dataset', 'job', 'url'];
 const AI_JOB_TAG = '/^[\w.\-]{1,30}$/u';
 // colunas lidas pela API (top-level: uma const só existe depois de a execução passar por ela — os pedidos agent_* saem antes do fim do ficheiro)
-const AI_INSTALL_COLS = "id, server_id, rid, version, mode, params_json, status, requested_by, requested_at, approved_by, approved_at, dry_run_id, recover_of,
+const AI_INSTALL_COLS = "id, shell_device_id, server_id, rid, version, mode, params_json, status, requested_by, requested_at, approved_by, approved_at, dry_run_id, recover_of,
                          sent_at, started_at, ended_at, progress_json, error";
 const AI_JOB_COLS = 'id, uuid, type, name, params_json, priority, req_json, pin_server_id, server_id, status, run_id, last_run, recover_of, cancel_requested,
                      timeout_s, inputs_json, outputs_json, max_attempts, auto_recover, attempts, failures, progress_json, error, exit_code, created_by,
@@ -2443,7 +2444,7 @@ if (str_starts_with($action, 'agent_')) {
     // Installation Manager: relatórios das operações e o próximo pedido aprovado (um de cada vez por servidor)
     if (in_array('recipes', $feat, true) && empty($in['status_only'])) {
         $res['install_ack'] = [];
-        $get = $pdo->prepare("SELECT id, status, mode, rid, version, log_ack FROM aiimg_installs WHERE id=? AND server_id=?");
+        $get = $pdo->prepare("SELECT id, status, mode, rid, version, log_ack, server_id, recover_of, shell_device_id FROM aiimg_installs WHERE id=? AND server_id=?");
         foreach (array_slice(is_array($in['installs'] ?? null) ? $in['installs'] : [], 0, 20) as $r) {
             if (!is_array($r) || !($iid = (int)($r['id'] ?? 0))) continue;
             $get->execute([$iid, $sid]);
@@ -2469,6 +2470,7 @@ if (str_starts_with($action, 'agent_')) {
                 ->execute([$st, $pg ? json_encode($pg, JSON_UNESCAPED_UNICODE) : null, $log, $result, $err, $fin ? 1 : 0, $iid]);
             if ($fin) {
                 $res['install_ack'][] = $iid;
+                try { ai_shell_finish($pdo, $row, $st === 'done'); } catch (Throwable $e) { error_log('aiimage shell: ' . $e->getMessage()); }
                 $lbl = ['dry_run' => 'dry-run', 'apply' => 'instalação', 'verify' => 'verificação', 'recover' => 'recuperação'][$row['mode']];
                 ai_history($pdo, $sid, $st === 'done' ? 'install' : 'installfail', $row['version'], null,
                            ai_str("{$row['rid']} ($lbl): " . ($st === 'done' ? 'ok' : $err), 255));
@@ -2494,6 +2496,10 @@ if (str_starts_with($action, 'agent_')) {
                 $res['installs'] = [['id' => (int)$o['id'], 'mode' => $o['mode'], 'recipe' => $o['manifest'], 'signature' => $o['signature'], 'deps' => $deps,
                                      'params' => $o['params_json'] ? (json_decode($o['params_json'], true) ?: (object)[]) : (object)[],
                                      'recover_of' => $o['recover_of'] ? (int)$o['recover_of'] : null]];
+                try {
+                    $sh = ai_shell_offer($pdo, $o, (array)($rm['recipe'] ?? []), $s, dirname(ai_base_url()) . '/shell.php', 'ai_sign', fn(int $u) => ai_st_is_admin($pdo, $u));
+                    if ($sh) $res['installs'][0]['shell'] = $sh;
+                } catch (Throwable $e) { error_log('aiimage shell: ' . $e->getMessage()); }
                 $pdo->prepare("UPDATE aiimg_installs SET status='sent', sent_at=NOW() WHERE id=?")->execute([$o['id']]);
             }
         }
@@ -2805,7 +2811,7 @@ function ai_install_public(array $i, array $names): array {
             'requested_by' => $names[(int)$i['requested_by']] ?? '', 'requested_at' => $i['requested_at'],
             'approved_by' => $i['approved_by'] ? ($names[(int)$i['approved_by']] ?? '') : null, 'approved_at' => $i['approved_at'],
             'dry_run_id' => $i['dry_run_id'] ? (int)$i['dry_run_id'] : null, 'recover_of' => $i['recover_of'] ? (int)$i['recover_of'] : null,
-            'sent_at' => $i['sent_at'], 'started_at' => $i['started_at'], 'ended_at' => $i['ended_at'],
+            'shell_device_id' => !empty($i['shell_device_id']) ? (int)$i['shell_device_id'] : null, 'sent_at' => $i['sent_at'], 'started_at' => $i['started_at'], 'ended_at' => $i['ended_at'],
             'progress' => $i['progress_json'] ? json_decode($i['progress_json'], true) : null, 'error' => $i['error']];
 }
 // Estado de cada receita em cada servidor: a última verificação/instalação/recuperação terminada
@@ -3660,12 +3666,15 @@ switch ($action) {
         $r = (json_decode($rec['manifest'], true) ?: [])['recipe'] ?? [];
         [$params, $perr] = ai_recipe_params($r, $in['params'] ?? []);
         if ($perr) ai_err(400, $perr);
+        $isShell = ai_shell_recipe($r);
+        if ($isShell && version_compare((string)$s['agent_version'], (string)($r['requires']['agent'] ?? '0'), '<'))
+            ai_err(409, 'O agente deste servidor (' . ($s['agent_version'] ?: '?') . ") tem de ser actualizado para {$r['requires']['agent']} ou superior em Agent Updates.");
         $pj = json_encode((object)$params, JSON_UNESCAPED_UNICODE);
         $st = $pdo->prepare("SELECT id FROM aiimg_installs WHERE server_id=? AND rid=? AND status IN ('awaiting','queued','sent','running')");
         $st->execute([$s['id'], $rec['rid']]);
         if ($st->fetchColumn()) ai_err(409, 'Já há uma operação desta receita pendente ou em curso neste servidor.');
         $dry = null; $of = null;
-        if ($mode === 'apply') {   // exige um dry-run bem sucedido da mesma versão e parâmetros, nas últimas 24 h
+        if ($mode === 'apply' && !$isShell) {   // (a shell é um passo só, que se verifica a si próprio e não mexe no sistema) exige um dry-run bem sucedido da mesma versão e parâmetros, nas últimas 24 h
             $st = $pdo->prepare("SELECT id FROM aiimg_installs WHERE server_id=? AND recipe_id=? AND mode='dry_run' AND status='done' AND params_json=?
                                  AND ended_at > NOW() - INTERVAL 24 HOUR ORDER BY id DESC LIMIT 1");
             $st->execute([$s['id'], $rec['id'], $pj]);
@@ -3698,7 +3707,7 @@ switch ($action) {
         }
         $rec = ai_recipe_latest($pdo, $i['rid']);
         if (!$rec || (int)$rec['id'] !== (int)$i['recipe_id']) ai_err(409, 'A receita foi actualizada ou retirada desde o pedido: faz um dry-run novo.');
-        if ($i['mode'] === 'apply') {
+        if ($i['mode'] === 'apply' && !ai_shell_recipe((json_decode($rec['manifest'], true) ?: [])['recipe'] ?? [])) {
             $st = $pdo->prepare("SELECT 1 FROM aiimg_installs WHERE id=? AND status='done' AND ended_at > NOW() - INTERVAL 24 HOUR");
             $st->execute([$i['dry_run_id']]);
             if (!$st->fetchColumn()) ai_err(409, 'O dry-run deste pedido tem mais de 24 h: faz um novo.');

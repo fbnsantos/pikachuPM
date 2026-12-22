@@ -31,6 +31,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.request
 
@@ -40,6 +41,8 @@ import pk_aiimage_agent as boot   # noqa: E402
 import pkagent_tasks              # noqa: E402
 
 PRODUCT = "pk-aiimage-recipe"
+SHELL_PRODUCT = "pk-shell-agent"   # instalador da Shell remota, assinado pelo PK para uma instalação concreta
+SHELL_UNIT = "pk-shell-agent"
 MODES = ("dry_run", "apply", "verify", "recover")
 NAME = re.compile(r"^[a-z][a-z0-9_\-]{0,39}$")
 RID = re.compile(r"^[a-z][a-z0-9\-]{1,39}$")
@@ -76,7 +79,8 @@ CHECKS = {}
 OPDOC = {"apt_repo": "adicionar um repositório apt conhecido", "apt_install": "instalar pacotes apt (nunca drivers/kernel)",
          "systemd_enable": "activar e arrancar um serviço conhecido", "service_restart": "reiniciar um serviço conhecido",
          "group_add": "juntar o utilizador do agente a um grupo conhecido", "nvidia_ctk_runtime": "configurar o runtime NVIDIA no Docker",
-         "venv_create": "criar um ambiente virtual Python em data/envs", "pip_install": "instalar pacotes pip num ambiente do PK"}
+         "venv_create": "criar um ambiente virtual Python em data/envs", "pip_install": "instalar pacotes pip num ambiente do PK",
+         "pk_shell_agent": "instalar o agente da Shell remota (assinado pelo PK, com aprovação de um administrador)"}
 
 
 class RecipeError(Exception):
@@ -116,7 +120,8 @@ def _args_ok(op, a):
             "pip_install": {"venv", "packages", "index", "upgrade"},
             "dpkg_installed": {"packages"}, "dpkg_absent": {"packages"}, "command": {"tool", "min_version"}, "service_active": {"unit"},
             "group_member": {"group"}, "docker_runtime": {"name"}, "venv_ok": {"venv"}, "pip_installed": {"venv", "packages"},
-            "python_probe": {"venv", "probe", "expect"}}[op]
+            "python_probe": {"venv", "probe", "expect"},
+            "pk_shell_agent": set(), "shell_agent_active": set()}[op]
     if not isinstance(a, dict) or set(a) - keys:
         raise RecipeError("%s: argumentos não permitidos: %s" % (op, sorted(set(a or {}) - keys)))
 
@@ -328,6 +333,7 @@ class Ctx:
         self.root = os.geteuid() == 0
         self.vals = {}
         self.gpu_cuda = None
+        self.shell = None       # {api_url, name, script} da Shell remota (só numa instalação aprovada)
 
     def log(self, msg):
         print(time.strftime("%H:%M:%S"), msg, flush=True)
@@ -342,6 +348,9 @@ class Ctx:
             argv = ["sudo", "-n"] + argv
         env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8", "HOME": boot.HOME or "/tmp",
                "DEBIAN_FRONTEND": "noninteractive", "PIP_DISABLE_PIP_VERSION_CHECK": "1", "PYTHONDONTWRITEBYTECODE": "1"}
+        rt = os.environ.get("XDG_RUNTIME_DIR") or "/run/user/%d" % os.getuid()
+        if os.path.isdir(rt):   # systemctl --user
+            env["XDG_RUNTIME_DIR"] = rt
         for k, v in os.environ.items():   # só para os testes (ferramentas simuladas)
             if k == "PK_AIIMAGE_SYSROOT" or k.startswith("PK_AIIMAGE_TEST_"):
                 env[k] = v
@@ -836,6 +845,62 @@ class PipInstall(Op):
         return "desinstalados: %s" % ", ".join(p) if p else "nada instalado por esta instalação"
 
 
+@op("pk_shell_agent", False)
+class PkShellAgent(Op):
+    """Instala o agente da Shell remota (assets/shell/pk_shell_agent.py). O script e o código de emparelhamento vêm do PK
+    num texto assinado e ligado a esta instalação (ver receive); não há argumentos: a receita não escolhe o que corre."""
+    NAME = "pk_shell_agent"
+
+    @staticmethod
+    def config():
+        return os.path.join(boot.HOME, ".config", "pk-shell", "agent.json")
+
+    @staticmethod
+    def script():
+        return os.path.join(boot.HOME, ".local", "share", "pk-shell", "pk_shell_agent.py")
+
+    def check(self):
+        act = lambda *u: (self.ctx.try_run(["systemctl"] + list(u) + ["is-active", SHELL_UNIT], timeout=20) or "").strip() == "active"   # noqa: E731
+        if os.path.isfile(sysroot("/etc/systemd/system/%s.service" % SHELL_UNIT)) and act():
+            return True, "serviço de sistema %s activo" % SHELL_UNIT
+        if os.path.isfile(self.config()) and act("--user"):
+            return True, "serviço %s activo (utilizador %s)" % (SHELL_UNIT, agent_user())
+        return False, "o serviço %s não está activo" % SHELL_UNIT
+
+    def plan(self):
+        if self.ctx.root:
+            raise RecipeError("o agente do AI Image corre como root e a shell ficaria com root: instala-a à mão com sudo … --install --user <utilizador>")
+        if self.ctx.try_run(["systemctl", "--user", "show-environment"], timeout=20) is None:
+            raise RecipeError("não há systemd de utilizador para %s: corre uma vez no servidor «sudo loginctl enable-linger %s» e tenta de novo"
+                              % (agent_user(), agent_user()))
+        return "instalar o serviço %s com o utilizador %s (sem sudo) e emparelhá-lo com o PK" % (SHELL_UNIT, agent_user())
+
+    def apply(self):
+        sh = self.ctx.shell
+        if not sh:
+            raise RecipeError("o PK não enviou o instalador da shell (só o envia numa instalação aprovada por um administrador)")
+        compile(sh["script"], "pk_shell_agent.py", "exec")
+        if not os.path.exists(self.config()):   # só se desfaz o que não existia
+            self.ctx.journal.append({"op": "pk_shell_agent"})
+            save_rec(self.ctx.iid, {"journal": self.ctx.journal}, "journal.json")
+        d = tempfile.mkdtemp(prefix=".shell-", dir=installs_dir())   # 0700: o script leva o código de emparelhamento (uso único)
+        try:
+            p = os.path.join(d, "pk_shell_agent.py")
+            with open(p, "w", encoding="utf-8") as f:
+                f.write(sh["script"])
+            self.ctx.run([sys.executable, p, "--install"], timeout=180)
+        finally:
+            shutil.rmtree(d, ignore_errors=True)
+        if "Linger=yes" not in (self.ctx.try_run(["loginctl", "show-user", agent_user(), "-p", "Linger"], timeout=20) or ""):
+            self.ctx.notes.append("para a shell ficar ligada depois de um reinício sem ninguém entrar no servidor, corre uma vez: sudo loginctl enable-linger %s" % agent_user())
+
+    def undo(self, rec):
+        if not os.path.isfile(self.script()):
+            return "nada a remover"
+        self.ctx.run([sys.executable, self.script(), "--uninstall"], timeout=120)
+        return "agente da Shell remota removido"
+
+
 # ══════════ verificações ══════════
 def check(name):
     def deco(fn):
@@ -874,6 +939,11 @@ def _c_command(ctx, a):
 def _c_service(ctx, a):
     en, ac = unit_state(ctx, a["unit"])
     return ac == "active", "%s: %s, %s" % (a["unit"], en or "?", ac or "?")
+
+
+@check("shell_agent_active")
+def _c_shell(ctx, a):
+    return PkShellAgent(ctx, a).check()
 
 
 @check("group_member")
@@ -981,26 +1051,40 @@ def load_rec(iid, ext="json"):
         return None
 
 
-def save_rec(iid, data, ext="json"):
+def save_rec(iid, data, ext="json", mode=0o644):
     os.makedirs(installs_dir(), mode=0o700, exist_ok=True)
     tmp = rec_path(iid, ext) + ".tmp"
-    with open(tmp, "w") as f:
+    with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode), "w") as f:
         json.dump(data, f)
     os.replace(tmp, rec_path(iid, ext))
 
 
-def verify_signed(text, sig, pubkey):
+def signed_json(text, sig, pubkey, what):
     import pkagent_updates
     try:
         ok = pkagent_updates.ed25519_verify(base64.b64decode(pubkey), text.encode(), base64.b64decode(sig))
     except Exception:
         ok = False
     if not ok:
-        raise RecipeError("assinatura da receita inválida")
-    m = json.loads(text)
+        raise RecipeError("assinatura %s inválida" % what)
+    return json.loads(text)
+
+
+def verify_signed(text, sig, pubkey):
+    m = signed_json(text, sig, pubkey, "da receita")
     if m.get("product") != PRODUCT or not isinstance(m.get("recipe"), dict):
         raise RecipeError("não é uma receita do PK")
     return m["recipe"]
+
+
+def shell_payload(o, r, iid, pubkey):
+    """Instalador da Shell remota enviado com uma instalação aprovada: assinado e ligado a este pedido (não serve noutro)."""
+    if o.get("mode") != "apply" or "pk_shell_agent" not in r["operations"] or not o.get("shell"):
+        return None
+    m = signed_json(o["shell"].get("manifest", ""), o["shell"].get("signature", ""), pubkey, "do instalador da shell")
+    if m.get("product") != SHELL_PRODUCT or m.get("install_id") != iid or not isinstance(m.get("script"), str):
+        raise RecipeError("o instalador da shell não é deste pedido")
+    return {"script": m["script"]}
 
 
 def running():
@@ -1029,7 +1113,12 @@ def receive(offers, pubkey):
                 dr = verify_signed(d.get("recipe", ""), d.get("signature", ""), pubkey)
                 if validate(dr):
                     raise RecipeError("dependência %s inválida" % dr.get("id"))
+                if "pk_shell_agent" in dr["operations"]:
+                    raise RecipeError("a Shell remota não se instala como dependência: tem de ser pedida e aprovada à parte")
                 deps.append(dr)
+            sh = shell_payload(o, r, iid, pubkey)
+            if sh:
+                save_rec(iid, sh, "shell.json", 0o600)   # apagado quando a operação começa
             rec.update(recipe=r["id"], version=r["version"])
             save_rec(iid, {"recipe": r, "deps": deps, "params": o.get("params") or {}, "mode": o["mode"],
                            "recover_of": o.get("recover_of")}, "req.json")
@@ -1120,6 +1209,9 @@ def execute(iid):
     r = req["recipe"]
     import pkagent_gpu
     ctx = Ctx(iid, mode, mode == "dry_run")
+    ctx.shell = load_rec(iid, "shell.json")
+    if ctx.shell:
+        os.remove(rec_path(iid, "shell.json"))
     drv = pkagent_gpu.Gpu().driver() if pkagent_gpu.Gpu().static() else {}
     ctx.gpu_cuda = drv.get("cuda")
     res = {"ok": False, "mode": mode, "recipe": r["id"], "version": r["version"], "requirements": [], "deps": [], "steps": [], "verify": [],

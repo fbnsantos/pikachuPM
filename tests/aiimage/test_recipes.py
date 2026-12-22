@@ -137,7 +137,7 @@ ok(R.pick_cuda("12.4") == "cu124" and R.pick_cuda("12.9") == "cu128" and R.pick_
 N = [0]
 
 
-def run(rid, mode, params=None, recover_of=None, tamper=False, recipe=None, timeout=90):
+def run(rid, mode, params=None, recover_of=None, tamper=False, recipe=None, timeout=90, shell=None):
     N[0] += 1
     iid = N[0]
     p = recipe or PUB[rid]
@@ -145,7 +145,7 @@ def run(rid, mode, params=None, recover_of=None, tamper=False, recipe=None, time
     deps = [{"recipe": PUB[d["recipe"]]["manifest"], "signature": PUB[d["recipe"]]["signature"]}
             for d in (json.loads(p["manifest"])["recipe"].get("depends") or [])]
     R.receive([{"id": iid, "mode": mode, "recipe": man, "signature": p["signature"], "deps": deps, "params": params or {},
-                "recover_of": recover_of}], PUBKEY)
+                "recover_of": recover_of, **({"shell": shell} if shell else {})}], PUBKEY)
     t0 = time.time()
     while time.time() - t0 < timeout:
         e = [x for x in R.report() if x["id"] == iid]
@@ -307,6 +307,70 @@ x = run("minio-sdk", "apply")
 ok(x["ok"], "nova tentativa depois da falha instala")
 x = run("python-venv", "apply", params={"venv": "../x"})
 ok(x["_status"] == "failed" and "inválido" in (x.get("error") or ""), "parâmetro com '../' recusado na execução")
+
+# ── Shell remota: instalador assinado e ligado ao pedido, com o agente real (PK simulado) ──
+import threading                    # noqa: E402
+from http.server import BaseHTTPRequestHandler, HTTPServer   # noqa: E402
+PAIRS = []
+
+
+class FakePK(BaseHTTPRequestHandler):
+    def do_POST(self):
+        b = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        good = b.get("code") == "cod-unico" and not PAIRS
+        PAIRS.append(b)
+        out = json.dumps({"token": "pkd_x", "device_id": 5, "name": "srv"} if good else {"error": "Código inválido"}).encode()
+        self.send_response(200 if good else 404)
+        self.send_header("Content-Length", str(len(out)))
+        self.end_headers()
+        self.wfile.write(out)
+
+    def log_message(self, *a):
+        pass
+
+
+web = HTTPServer(("127.0.0.1", 0), FakePK)
+threading.Thread(target=web.serve_forever, daemon=True).start()
+SRC = open(os.path.join(REPO, "assets", "shell", "pk_shell_agent.py"), encoding="utf-8").read()
+FILLED = SRC.replace("__PK_API_URL__", "http://127.0.0.1:%d/api/shell.php" % web.server_port).replace("__PK_PAIR_CODE__", "cod-unico").replace("__PK_DEVICE__", "srv").replace("__PK_RUN_AS__", "")
+
+
+def bundle(iid, script=None):
+    j = json.loads(php(HERE + "/sign_helper.php", API, "raw", stdin=json.dumps({"product": "pk-shell-agent", "install_id": iid, "script": script or FILLED})))
+    return {"manifest": j["manifest"], "signature": j["signature"]}
+
+
+SHCFG, SHPY = T + "/home/.config/pk-shell/agent.json", T + "/home/.local/share/pk-shell/pk_shell_agent.py"
+x = run("remote-shell", "dry_run")
+ok(x["ok"] and x["would_change"] == ["shell"], "shell: dry-run diz o que faria (%s)" % (x.get("error") or "ok"))
+os.environ["PK_AIIMAGE_TEST_NO_USER_BUS"] = "1"
+x = run("remote-shell", "apply", shell=bundle(N[0] + 1))
+del os.environ["PK_AIIMAGE_TEST_NO_USER_BUS"]
+ok(x["_status"] == "failed" and "enable-linger" in (x.get("error") or "") and not PAIRS, "shell: sem systemd de utilizador diz o que correr e não emparelha")
+x = run("remote-shell", "apply")
+ok(x["_status"] == "failed" and "aprovada" in (x.get("error") or ""), "shell: sem instalador do PK (não aprovada) não instala")
+b = bundle(N[0] + 1)
+b["manifest"] = b["manifest"].replace("srv", "xrv")
+x = run("remote-shell", "apply", shell=b)
+ok(x["_status"] == "failed" and "assinatura" in (x.get("error") or ""), "shell: instalador alterado → recusado")
+x = run("remote-shell", "apply", shell=bundle(9999))
+ok(x["_status"] == "failed" and "deste pedido" in (x.get("error") or "") and not PAIRS, "shell: instalador de outro pedido → recusado")
+x = run("remote-shell", "apply", recipe=custom("python-venv", lambda r: r.update(id="traz-shell", depends=[{"recipe": "remote-shell", "params": {}}])))
+ok(x["_status"] == "failed" and "dependência" in (x.get("error") or ""), "shell: não se instala como dependência de outra receita")
+x = run("remote-shell", "apply", shell=bundle(N[0] + 1))
+ok(x["ok"] and x["changed"] and len(PAIRS) == 1 and os.path.isfile(SHPY) and json.load(open(SHCFG))["token"] == "pkd_x",
+   "shell: instalada, emparelhada e com o serviço activo (%s)" % (x.get("error") or x["verify"][0]["detail"]))
+sid = x["_id"]
+ok("cod-unico" not in x["_log"] and "cod-unico" not in json.dumps(x) and not [f for f in os.listdir(R.installs_dir()) if "shell" in f],
+   "shell: o código não fica no registo nem em ficheiros temporários")
+ok(not any(c[0] == "sudo" and "pk-shell" in " ".join(c) for c in state()["calls"]), "shell: não usa sudo")
+x = run("remote-shell", "apply", shell=bundle(N[0] + 1))
+ok(x["ok"] and not x["changed"] and len(PAIRS) == 1, "shell: já instalada → não volta a emparelhar")
+x = run("remote-shell", "recover", recover_of=sid)
+ok(x["ok"] and not os.path.exists(SHPY) and not os.path.exists(SHCFG) and not state()["user_units"], "shell: recuperação remove serviço, token e ficheiros (%s)" % (x.get("error") or "ok"))
+x = run("remote-shell", "apply", shell=bundle(N[0] + 1))
+ok(x["_status"] == "failed" and not os.path.exists(SHCFG), "shell: código já usado → falha sem deixar nada")
+web.shutdown()
 
 # nunca shell, nunca drivers/kernel nas chamadas feitas
 calls = state().get("calls", [])

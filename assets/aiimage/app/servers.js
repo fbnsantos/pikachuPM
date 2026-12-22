@@ -234,29 +234,79 @@
     </div>`;
   }
   // ── Shell: é a da página Shell remota (api/shell.php), com o agente, as permissões e o histórico dela. O agente do AI Image não executa comandos. ──
-  // A ligação entre os dois é o nome da máquina, que não é único: mostra-se sempre utilizador, IP e dono antes de abrir.
+  // Instala-se pelo Installation Manager (receita remote-shell, aprovada por um administrador) ou à mão.
+  // Sem uma instalação feita por aqui, a ligação entre os dois é o nome da máquina, que não é único: mostra-se sempre utilizador, IP e dono antes de abrir.
   const shellLib = () => window.PKShell ? Promise.resolve() : new Promise((ok, ko) => {
     const x = document.createElement('script'); x.src = 'assets/shell/pk_shell_term.js?v=' + (window.AIIMG_CFG?.shell_v || 1);
     x.onload = ok; x.onerror = () => ko(new Error('Não foi possível carregar o terminal')); document.head.appendChild(x);
   });
+  const SH_RID = 'remote-shell', SH_MIN = '2.9.0';
+  const older = (a, b) => { const x = String(a || '0').split('.').map(Number), y = b.split('.').map(Number); for (let i = 0; i < 3; i++) if ((x[i] || 0) !== (y[i] || 0)) return (x[i] || 0) < (y[i] || 0); return false; };
+  function installHtml(s, ops) {
+    const d = A.data, i = ops[0], link = '<a href="#/installations" data-bs-dismiss="modal">Installations</a>';
+    if (i && i.status === 'awaiting') return `<div class="mt-1"><span class="badge bg-warning text-dark">aguarda aprovação</span> pedido por ${esc(i.requested_by)}${i.params?.shared ? ', para todos os utilizadores do PK' : ''}.
+      ${d.is_admin ? `<button class="btn btn-sm btn-success" data-sh="approve" data-id="${i.id}">Aprovar e instalar</button>` : 'Um administrador do PK tem de o aprovar.'} <button class="btn btn-sm btn-link" data-sh="cancel" data-id="${i.id}">Cancelar</button></div>`;
+    if (i && ['queued', 'sent', 'running'].includes(i.status)) return `<div class="mt-1"><span class="spinner-border spinner-border-sm"></span> A instalar a shell… <span class="ai-meta">${esc(i.progress?.msg || 'à espera do servidor')}</span></div>`;
+    const err = i && i.status === 'failed' ? `<div class="text-danger mt-1">A última operação da shell falhou: ${esc(i.error || '')} <span class="ai-meta">(registo em ${link})</span></div>` : '';
+    if (older(s.agent_version, SH_MIN)) return err + `<div class="mt-1">Para a instalar daqui, actualiza primeiro o agente deste servidor para a versão ${SH_MIN} em <a href="#/updates" data-bs-dismiss="modal">Agent Updates</a> (tem a ${esc(s.agent_version || '?')}).</div>`;
+    if (!d.is_admin && !(d.recipes || []).some(x => x.rid === SH_RID && x.status === 'active')) return err + `<div class="mt-1">Para a instalar daqui, um administrador tem de publicar primeiro a receita «Shell remota» em ${link}.</div>`;
+    return err + `<div class="d-flex flex-wrap align-items-center gap-2 mt-1"><button class="btn btn-sm btn-primary" data-sh="install"><i class="bi bi-download"></i> Instalar shell</button>
+      <label><input type="checkbox" id="aiShAll"> todos os utilizadores do PK podem abri-la</label></div>
+      <div class="ai-meta">O agente do AI Image instala-a com o utilizador ${esc(s.agent_user || '?')}, sem sudo. ${d.is_admin ? '' : 'Precisa da aprovação de um administrador do PK.'}</div><div id="aiShMsg"></div>`;
+  }
+  async function installClick(s, b, box, again) {
+    const a = b.dataset.sh, who = all => all ? 'Todos os utilizadores do PK a podem abrir.' : `Fica privada do dono do servidor (${s.owner}).`;
+    const ask = all => confirm(`Instalar uma shell remota em ${s.name}, com o utilizador ${s.agent_user || '?'}?\n${who(all)}`);
+    b.disabled = true;
+    try {
+      if (a === 'cancel') await A.api('install_cancel', {id: +b.dataset.id});
+      if (a === 'approve') {
+        if (!ask((A.data.installs || []).find(i => i.id === +b.dataset.id)?.params?.shared)) { b.disabled = false; return; }
+        await A.api('install_approve', {id: +b.dataset.id, confirm: true});
+      }
+      if (a === 'install') {
+        const shared = box.querySelector('#aiShAll').checked;
+        if (A.data.is_admin) {
+          if (!ask(shared)) { b.disabled = false; return; }
+          if ((A.data.disk_recipes || []).some(x => x.rid === SH_RID && x.is_new && x.valid)) await A.api('recipe_publish', {rid: SH_RID});
+        }
+        const j = await A.api('install_create', {server_id: s.id, rid: SH_RID, mode: 'apply', params: {shared}});
+        if (A.data.is_admin) await A.api('install_approve', {id: j.id, confirm: true});   // o administrador acabou de confirmar
+      }
+      await A.refresh();
+      again();
+    } catch (e) {
+      try { await A.refresh(); } catch (x) {}
+      if (!box.isConnected) return;
+      await again();
+      const m = box.querySelector('#aiShMsg') || box.appendChild(document.createElement('div'));
+      m.innerHTML = `<span class="text-danger">${esc(e.message)}</span>`;
+    }
+  }
   async function loadShell(s) {
     const box = document.getElementById('aiShell');
     const put = h => { if (box.isConnected) box.innerHTML = h; };
-    const again = () => { if (box.isConnected) loadShell(s); };
+    const again = async () => { if (box.isConnected) await loadShell(A.server(s.id) || s); };
     let r;
     try { await shellLib(); r = await PKShell.api('devices'); } catch (e) { put(`<span class="text-danger">${esc(e.message)}</span>`); return; }
     if (!box.isConnected) return;
     const host = String(s.hostname || '').toLowerCase();
-    const L = r.devices.filter(d => d.paired && host && String(d.hostname || '').toLowerCase() === host).sort((a, b) => b.online - a.online || (b.last_ip === s.last_ip) - (a.last_ip === s.last_ip));
+    const ops = (A.data.installs || []).filter(i => i.server_id === s.id && i.rid === 'remote-shell');
+    const own = new Set(ops.map(i => i.shell_device_id).filter(Boolean));
+    const L = r.devices.filter(d => d.paired && (own.has(d.id) || (host && String(d.hostname || '').toLowerCase() === host))).sort((a, b) => b.online - a.online || (b.last_ip === s.last_ip) - (a.last_ip === s.last_ip));
     put(L.map(d => `<div class="d-flex flex-wrap align-items-center gap-2 mb-1"><span class="ai-dot ${d.online ? 'on' : 'off'}"></span>
         <span><b>${esc(d.agent_user || '?')}@${esc(d.hostname)}</b> <span class="ai-meta">${esc(d.name)} · dono ${esc(d.owner)} · IP ${esc(d.last_ip || '?')}${d.online ? '' : ' · offline'}</span>
           ${d.last_ip && s.last_ip && d.last_ip !== s.last_ip ? '<span class="text-warning">IP diferente do deste servidor: confirma que é a mesma máquina</span>' : ''}</span>
         ${d.can_shell ? `<button class="btn btn-sm btn-dark ms-auto" data-shell="${d.id}" ${d.online ? '' : 'disabled'}><i class="bi bi-terminal"></i> Abrir shell</button>` : '<span class="ai-meta ms-auto">privada: só o dono a abre</span>'}</div>`).join('')
-      || `<div>Esta máquina ainda não tem o agente da Shell remota, ou é privado de outra pessoa. É um agente à parte do AI Image, por isso instala-se uma vez no servidor.</div>
-        ${s.can_manage ? `<form id="aiShNew" class="d-flex flex-wrap align-items-center gap-2 mt-1"><input class="form-control form-control-sm w-auto" name="run_as" maxlength="32" value="${esc(s.agent_user || '')}" title="Utilizador Linux com que a shell corre" autocapitalize="off" spellcheck="false">
-          <label><input type="checkbox" name="shared"> todos os utilizadores do PK podem abri-la</label><button class="btn btn-sm btn-outline-primary">Preparar instalação</button></form><div id="aiShCmd"></div>`
+      || `<div>Esta máquina ainda não tem o agente da Shell remota, ou é privado de outra pessoa.</div>
+        ${s.can_manage ? installHtml(s, ops) + `<details class="mt-2" id="aiShMan"><summary class="ai-meta">Instalar à mão (outro utilizador Linux, ou servidor onde a instalação automática não dá)</summary><form id="aiShNew" class="d-flex flex-wrap align-items-center gap-2 mt-1"><input class="form-control form-control-sm w-auto" name="run_as" maxlength="32" value="${esc(s.agent_user || '')}" title="Utilizador Linux com que a shell corre" autocapitalize="off" spellcheck="false">
+          <label><input type="checkbox" name="shared"> todos os utilizadores do PK podem abri-la</label><button class="btn btn-sm btn-outline-primary">Preparar instalação</button></form><div id="aiShCmd"></div></details>`
         : '<div class="ai-meta">Pede ao dono do servidor que o instale.</div>'}`);
-    box.onclick = ev => {
+    const busy = !L.length && ops.find(i => ['awaiting', 'queued', 'sent', 'running'].includes(i.status));
+    if (busy) setTimeout(async () => { if (box.isConnected && !box.querySelector('details[open]')) { try { await A.refresh(); } catch (e) {} } again(); }, busy.status === 'awaiting' ? 15000 : 4000);
+    box.onclick = async ev => {
+      const act = ev.target.closest('[data-sh]');
+      if (act) return installClick(s, act, box, again);
       const b = ev.target.closest('[data-shell]');
       if (!b) return;
       ev.stopPropagation();

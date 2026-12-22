@@ -115,6 +115,22 @@ def main():
             else:
                 print("dpkg-query: no packages found matching %s" % p, file=sys.stderr)
                 rc = 1
+        elif name == "systemctl" and argv[0] == "--user":   # serviços do utilizador: a unidade existe se o ficheiro existir
+            cmd, unit = argv[1], argv[-1]
+            uu = s.setdefault("user_units", {})
+            there = os.path.exists(os.path.expanduser("~/.config/systemd/user/%s.service" % unit))
+            if os.environ.get("PK_AIIMAGE_TEST_NO_USER_BUS"):
+                print("Failed to connect to bus: No medium found", file=sys.stderr)
+                rc = 1
+            elif cmd == "is-active":
+                print(uu.get(unit, "inactive"))
+                rc = 0 if uu.get(unit) == "active" else 3
+            elif cmd in ("start", "restart", "enable"):
+                rc = 0 if there else 5
+                if there:
+                    uu[unit] = "active"
+            elif cmd == "disable":
+                uu.pop(unit, None)
         elif name == "systemctl":
             cmd, unit = argv[0], argv[-1]
             u = s.setdefault("units", {}).get(unit)

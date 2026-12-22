@@ -1,0 +1,17 @@
+{
+  "id": "remote-shell",
+  "version": "1.0.0",
+  "title": "Shell remota",
+  "description": "Instala o agente da página Shell remota como serviço do utilizador que corre o agente do AI Image, já emparelhado com o PK. A shell fica privada do dono do servidor, excepto com o parâmetro shared. Precisa da aprovação de um administrador.",
+  "requires": {"python": "3.6", "agent": "2.9.0", "commands": ["systemctl"], "min_free_mb": 20},
+  "params": {"shared": {"type": "bool", "default": false}},
+  "privileged": false,
+  "operations": ["pk_shell_agent"],
+  "steps": [
+    {"id": "shell", "title": "Agente da Shell remota", "op": "pk_shell_agent", "args": {}}
+  ],
+  "verify": [
+    {"title": "serviço da Shell remota activo", "check": "shell_agent_active", "args": {}}
+  ],
+  "recover": {"undo": ["pk_shell_agent"], "auto": true, "notes": "Remove o serviço, o token e os ficheiros, só se foram criados por esta instalação."}
+}

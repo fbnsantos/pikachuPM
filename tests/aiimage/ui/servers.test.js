@@ -56,10 +56,43 @@
     ok(await until(() => /--install --user ana/.test(document.querySelector('#aiShCmd').textContent)), 'mostra o comando de instalação');
     const c = S.calls.find(x => x[0] === 'create');
     ok(c && c[1].name === srv.name && c[1].shared === false, 'computador criado como privado', JSON.stringify(c));
+    // instalar pelo agente do AI Image: agente antigo → actualizar; depois pedir, aprovar e acompanhar
+    const D = A.data, fresh = async () => { document.querySelector('#aiShAgain')?.click(); A.closeModal(); await until(() => !document.querySelector('#aiModal.show')); await open(); await until(() => document.querySelector('#aiShMan')); };
+    const sh = () => document.querySelector('#aiShell');
+    ok(/actualiza primeiro o agente/.test(sh().textContent) && !sh().querySelector('[data-sh]'), 'agente antigo: pede a actualização em vez de instalar', sh().textContent);
+    const ops = [], api = A.api, refresh = A.refresh, posts = [];
+    A.refresh = async () => { D.installs = ops.map(o => Object.assign({}, o)).concat((D.installs || []).filter(i => i.rid !== 'remote-shell')); return D; };
+    A.api = async (a, b, p) => {
+      if (!['recipe_publish', 'install_create', 'install_approve', 'install_cancel'].includes(a)) return api(a, b, p);
+      posts.push([a, b]);
+      if (a === 'install_create') { ops.unshift({id: 90 + ops.length, server_id: b.server_id, rid: b.rid, mode: b.mode, params: b.params, status: 'awaiting', requested_by: 'ana'}); return {ok: true, id: ops[0].id, status: 'awaiting'}; }
+      if (a === 'install_approve') ops[0].status = 'queued';
+      if (a === 'install_cancel') ops[0].status = 'cancelled';
+      return {ok: true};
+    };
+    const srv0 = {v: srv.agent_version, adm: D.is_admin};
+    srv.agent_version = '2.9.0'; D.is_admin = false;
+    await fresh();
+    sh().querySelector('[data-sh="install"]').click();
+    ok(await until(() => /aguarda aprovação/.test(sh().textContent)) && posts.map(p => p[0]).join() === 'install_create' && posts[0][1].params.shared === false && !sh().querySelector('[data-sh="approve"]'), 'dono: o pedido fica à espera de um administrador', JSON.stringify(posts));
+    D.is_admin = true;
+    await fresh();
+    sh().querySelector('[data-sh="approve"]').click();
+    ok(await until(() => /A instalar a shell/.test(sh().textContent)) && posts[1][0] === 'install_approve' && posts[1][1].confirm === true, 'administrador aprova nos detalhes do servidor', JSON.stringify(posts));
+    ops[0].status = 'failed'; ops[0].error = 'sem systemd';
+    ok(await until(() => /falhou: sem systemd/.test(sh().textContent)), 'uma falha aparece, com nova tentativa', sh().textContent);
+    posts.length = 0; D.disk_recipes = [{rid: 'remote-shell', is_new: true, valid: true}];
+    sh().querySelector('#aiShAll').checked = true; sh().querySelector('[data-sh="install"]').click();
+    ok(await until(() => posts.length === 3) && posts.map(p => p[0]).join() === 'recipe_publish,install_create,install_approve' && posts[1][1].params.shared === true, 'administrador: publica a receita, pede e aprova de uma vez', JSON.stringify(posts));
+    S.devices = [dev({id: 77, name: srv.name, hostname: 'nome-que-mudou', last_ip: srv.last_ip})]; ops[0].status = 'done'; ops[0].shell_device_id = 77;
+    ok(await until(() => sh().querySelector('[data-shell="77"]')), 'instalada: aparece «Abrir shell», mesmo que o nome da máquina mude', sh().textContent);
+    A.api = api; A.refresh = refresh; srv.agent_version = srv0.v; D.is_admin = srv0.adm; D.installs = D.installs.filter(i => i.rid !== 'remote-shell'); D.disk_recipes = [];
+    S.devices = [];
+    await fresh();
     // já preparado antes: não cria outro
     S.devices = [dev({id: 9, name: srv.name, mine: true, paired: false})]; S.calls = [];
-    document.querySelector('#aiShAgain').click();
-    const f2 = await until(() => { const x = document.querySelector('#aiShNew'); return x && x !== f && x; });
+    A.closeModal(); await until(() => !document.querySelector('#aiModal.show')); await open();
+    const f2 = await until(() => { const x = document.querySelector('#aiShNew'); return x && x !== f && x.isConnected && x; });
     f2.querySelector('button').click();
     ok(await until(() => S.calls.some(x => x[0] === 'repair')) && !S.calls.some(x => x[0] === 'create'), 'voltar a preparar reutiliza o computador por emparelhar', JSON.stringify(S.calls));
     A.closeModal();

@@ -8,6 +8,17 @@ const SH_LOST_GRACE    = 10;    // s depois de abrir/actividade antes de dar uma
 const SH_UPDATE_CHECK  = 120;   // s depois de oferecer uma actualização: se o agente continuar antigo, falhou
 const SH_AUTO_RETRY    = 21600; // s (6 h) entre ofertas automáticas de actualização ao mesmo agente
 
+// Script do agente (assets/shell/pk_shell_agent.py) personalizado: instalador (com código) ou actualização (código vazio).
+// Usado por api/shell.php e pelo AI Image (receita remote-shell), para os dois instalarem exactamente o mesmo.
+function sh_fill_script(string $tpl, string $apiUrl, string $pairCode, string $name, string $runAs = ''): string {
+    return strtr($tpl, [
+        '__PK_API_URL__'   => $apiUrl,
+        '__PK_PAIR_CODE__' => $pairCode,
+        '__PK_DEVICE__'    => preg_replace('/[^\w .\-]/u', '', $name),
+        '__PK_RUN_AS__'    => $runAs,
+    ]);
+}
+
 // Segundos que o pedido agent_poll fica à espera (0 = responde já, ex. --status).
 function sh_poll_hold(array $in): int {
     if (!empty($in['nowait'])) return 0;

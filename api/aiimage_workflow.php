@@ -522,7 +522,8 @@ function ai_wf_api(PDO $pdo, string $action, string $method, int $uid, bool $isA
     case 'wf_assignees': {   // ?version_id → quem pode ser escolhido (membros do projecto com anotar/rever)
         $S = ai_md_scope($pdo, ['version_id' => (int)($P['version_id'] ?? 0)], $uid, $isAdmin);
         $pid = (int)$S['project_id'];
-        $ids = [(int)ai_pj_row($pdo, "SELECT owner_id FROM aiimg_projects WHERE id=?", [$pid])['owner_id']];
+        $pj = ai_pj_row($pdo, "SELECT owner_id, public_role FROM aiimg_projects WHERE id=?", [$pid]);
+        $ids = array_merge([(int)$pj['owner_id']], ai_pj_is_public($pj) ? array_keys($names) : []);   // público: qualquer utilizador do PK
         $st = $pdo->prepare("SELECT user_id FROM aiimg_project_members WHERE project_id=?");
         $st->execute([$pid]);
         $ids = array_values(array_unique(array_merge($ids, array_map('intval', $st->fetchAll(PDO::FETCH_COLUMN)))));

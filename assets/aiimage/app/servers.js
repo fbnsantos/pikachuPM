@@ -233,6 +233,52 @@
       <div class="ai-meta mt-2">Requisitos: Linux com Python 3.6+ (sem pacotes extra; GPUs NVIDIA lidas pela NVML ou <code>nvidia-smi</code>). Só faz pedidos HTTPS ao PK.</div>
     </div>`;
   }
+  // ── Shell: é a da página Shell remota (api/shell.php), com o agente, as permissões e o histórico dela. O agente do AI Image não executa comandos. ──
+  // A ligação entre os dois é o nome da máquina, que não é único: mostra-se sempre utilizador, IP e dono antes de abrir.
+  const shellLib = () => window.PKShell ? Promise.resolve() : new Promise((ok, ko) => {
+    const x = document.createElement('script'); x.src = 'assets/shell/pk_shell_term.js?v=' + (window.AIIMG_CFG?.shell_v || 1);
+    x.onload = ok; x.onerror = () => ko(new Error('Não foi possível carregar o terminal')); document.head.appendChild(x);
+  });
+  async function loadShell(s) {
+    const box = document.getElementById('aiShell');
+    const put = h => { if (box.isConnected) box.innerHTML = h; };
+    const again = () => { if (box.isConnected) loadShell(s); };
+    let r;
+    try { await shellLib(); r = await PKShell.api('devices'); } catch (e) { put(`<span class="text-danger">${esc(e.message)}</span>`); return; }
+    if (!box.isConnected) return;
+    const host = String(s.hostname || '').toLowerCase();
+    const L = r.devices.filter(d => d.paired && host && String(d.hostname || '').toLowerCase() === host).sort((a, b) => b.online - a.online || (b.last_ip === s.last_ip) - (a.last_ip === s.last_ip));
+    put(L.map(d => `<div class="d-flex flex-wrap align-items-center gap-2 mb-1"><span class="ai-dot ${d.online ? 'on' : 'off'}"></span>
+        <span><b>${esc(d.agent_user || '?')}@${esc(d.hostname)}</b> <span class="ai-meta">${esc(d.name)} · dono ${esc(d.owner)} · IP ${esc(d.last_ip || '?')}${d.online ? '' : ' · offline'}</span>
+          ${d.last_ip && s.last_ip && d.last_ip !== s.last_ip ? '<span class="text-warning">IP diferente do deste servidor: confirma que é a mesma máquina</span>' : ''}</span>
+        ${d.can_shell ? `<button class="btn btn-sm btn-dark ms-auto" data-shell="${d.id}" ${d.online ? '' : 'disabled'}><i class="bi bi-terminal"></i> Abrir shell</button>` : '<span class="ai-meta ms-auto">privada: só o dono a abre</span>'}</div>`).join('')
+      || `<div>Esta máquina ainda não tem o agente da Shell remota, ou é privado de outra pessoa. É um agente à parte do AI Image, por isso instala-se uma vez no servidor.</div>
+        ${s.can_manage ? `<form id="aiShNew" class="d-flex flex-wrap align-items-center gap-2 mt-1"><input class="form-control form-control-sm w-auto" name="run_as" maxlength="32" value="${esc(s.agent_user || '')}" title="Utilizador Linux com que a shell corre" autocapitalize="off" spellcheck="false">
+          <label><input type="checkbox" name="shared"> todos os utilizadores do PK podem abri-la</label><button class="btn btn-sm btn-outline-primary">Preparar instalação</button></form><div id="aiShCmd"></div>`
+        : '<div class="ai-meta">Pede ao dono do servidor que o instale.</div>'}`);
+    box.onclick = ev => {
+      const b = ev.target.closest('[data-shell]');
+      if (!b) return;
+      ev.stopPropagation();
+      A.closeModal();   // o modal prende o foco do teclado
+      PKShell.open(L.find(d => d.id === +b.dataset.shell));
+    };
+    const f = box.querySelector('#aiShNew');
+    if (f) f.onsubmit = async ev => {
+      ev.preventDefault();
+      const out = box.querySelector('#aiShCmd'), btn = f.querySelector('button');
+      btn.disabled = true;
+      try {
+        const old = r.devices.find(d => !d.paired && d.mine && d.name === s.name), v = {name: s.name, notes: old?.notes || 'Servidor do AI Image', run_as: f.run_as.value, shared: f.shared.checked};
+        if (old) await PKShell.api('update', Object.assign({id: old.id}, v));   // já preparado antes e por instalar: código novo, sem criar outro
+        const d = (await PKShell.api(old ? 'repair' : 'create', old ? {id: old.id} : v)).device;
+        out.innerHTML = `${A.cmdBlock('Corre isto uma vez no servidor' + (d.run_as ? ', com um utilizador que tenha sudo' : ''), d.cmd_install)}
+          <div class="ai-meta mt-1">O código serve uma vez, até ${esc(d.pair_expires)}. O computador fica também na página <a href="index.php?tab=remote_shell">Shell remota</a>, onde se muda ou revoga o acesso.</div>
+          <button type="button" class="btn btn-sm btn-link p-0" id="aiShAgain">Já instalei: procurar de novo</button>`;
+        out.querySelector('#aiShAgain').onclick = again;
+      } catch (e) { btn.disabled = false; out.innerHTML = `<span class="text-danger">${esc(e.message)}</span>`; }
+    };
+  }
   function openDetails(id) {
     const s = A.server(id);
     if (!s) return;
@@ -254,6 +300,7 @@
       ${s.online ? availHtml(s, true) || '<div class="ai-meta">Sem métricas.</div>' : '<div class="ai-meta">Offline.</div>'}
       ${superHtml(s)}
       <hr>` : ''}
+      ${s.paired ? '<h6><i class="bi bi-terminal"></i> Shell</h6><div id="aiShell" class="small mb-3"><span class="ai-meta">A procurar…</span></div>' : ''}
       <h6>Manutenção</h6>
       <form id="aiMaintForm" class="mb-3">
         <div class="form-check form-switch"><input class="form-check-input" type="checkbox" name="on" id="aiMaintOn" ${s.maintenance ? 'checked' : ''} ${dis}>
@@ -281,7 +328,7 @@
       </div>
       <div class="ai-meta mt-2">Para desinstalar no servidor: <code>python3 ~/.local/share/pk-aiimage/pk_aiimage_agent.py --uninstall</code> (com <code>sudo … --user NOME</code> se foi instalado como serviço de sistema).</div>` : ''}`);
     body.onclick = onClick;
-    if (s.paired) loadCharts(s.id);
+    if (s.paired) { loadCharts(s.id); loadShell(s); }
     const f = body.querySelector('#aiEditForm');
     f.addEventListener('submit', async ev => {
       ev.preventDefault();

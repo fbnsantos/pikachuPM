@@ -122,7 +122,7 @@
     el.innerHTML = `${back}
       <h4 class="d-flex align-items-center gap-2 mt-1"><i class="bi bi-images"></i> ${esc(c.name)} <span class="badge bg-light text-dark border">colecção de originais</span>
         <span class="ms-auto d-flex gap-2">${ed ? `<button class="btn btn-sm btn-outline-secondary" data-act="editColl"><i class="bi bi-pencil"></i> Editar</button>
-          <button class="btn btn-sm btn-primary" data-act="import"><i class="bi bi-box-arrow-in-down"></i> Importar originais</button>` : ''}</span></h4>
+          <button class="btn btn-sm btn-primary" data-act="import"><i class="bi bi-box-arrow-in-down"></i> Importar originais</button>` : ''}${c.can_delete ? ' <button class="btn btn-sm btn-outline-danger" data-act="delColl"><i class="bi bi-trash"></i> Apagar colecção</button>' : ''}</span></h4>
       <div class="ai-meta mb-1">Projecto <b>${esc(c.project)}</b> · ${esc(ov.modalities[c.modality] || c.modality)} · criada por ${esc(c.created_by)} ${esc(A.ago(c.created_at))}
         ${data.dates.from ? ` · aquisição de ${esc(data.dates.from)} a ${esc(data.dates.to)}` : ''}</div>
       ${c.description ? `<div class="small mb-1" style="white-space:pre-wrap">${esc(c.description)}</div>` : ''}${prov ? `<div class="small mb-2">${prov}</div>` : ''}
@@ -588,6 +588,21 @@
       catch (e) { body.querySelector('#dsXMsg').textContent = e.message; }
     };
   }
+  async function delCollForm() {
+    const c = data.collection;
+    let u;
+    try { u = await A.api('collection_delete', {id: c.id, check: true}); } catch (e) { return msg(e.message); }
+    const body = A.modal('Apagar colecção', u.blocks.length ? `<div class="small">A colecção <b>${esc(c.name)}</b> não se pode apagar:</div><ul class="small mb-0" id="dsBlk">${u.blocks.map(b => `<li>${esc(b)}</li>`).join('')}</ul>`
+      : `<div class="small mb-2">Apaga a colecção <b>${esc(c.name)}</b> e a lista das suas ${u.items} imagens. Os ficheiros no MinIO e as anotações já gravadas ficam.</div>
+      ${u.drafts.length ? `<div class="alert alert-warning small py-2" id="dsDrf">As imagens saem também das versões de trabalho de ${u.drafts.map(d => `<b>${esc(d.name)}</b> (${d.items})`).join(', ')}, e perde-se o split que lá tinham.</div>` : ''}
+      <input class="form-control form-control-sm mb-2" id="dsConf" placeholder="escreve o nome para confirmar" autocomplete="off">
+      <button class="btn btn-danger btn-sm" data-a="go">Apagar</button> <span class="small text-danger" id="dsDMsg"></span>`, 'sm');
+    body.onclick = async ev => {
+      if (!ev.target.closest('[data-a="go"]')) return;
+      try { await A.api('collection_delete', {id: c.id, confirm: body.querySelector('#dsConf').value}); A.closeModal(); A.go('datasets', {list: 1}); }
+      catch (e) { body.querySelector('#dsDMsg').textContent = e.message; }
+    };
+  }
   function delDsForm() {
     const d = ds.dataset;
     const body = A.modal('Apagar dataset', `<div class="small mb-2">Apaga o dataset <b>${esc(d.name)}</b> e a versão de trabalho. As imagens e as colecções ficam (nada é apagado no MinIO).
@@ -967,6 +982,7 @@
         return;
       case 'editDs': return dsForm(ds.dataset);
       case 'delDs': return delDsForm();
+      case 'delColl': return delCollForm();
       case 'newDraft': case 'draftFrom':
         try { const r = await post('ds_draft_create', {dataset_id: ds.dataset.id, from_version_id: b.dataset.act === 'draftFrom' ? v.id : 0}); view.v = r.id; filt = {}; page = 0; A.go('datasets', {id: ds.dataset.id, v: r.id}); } catch (e) {}
         return;

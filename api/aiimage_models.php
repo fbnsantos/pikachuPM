@@ -328,7 +328,9 @@ function ai_mr_can_infer(PDO $pdo, array $s, int $uid, bool $isAdmin): bool {
     if ($isAdmin || (int)$s['owner_id'] === $uid) return true;
     $st = $pdo->prepare("SELECT COUNT(*) FROM aiimg_project_members WHERE user_id=? AND role IN ('manager','researcher')");
     $st->execute([$uid]);
-    return (int)$st->fetchColumn() > 0;
+    if ((int)$st->fetchColumn() > 0) return true;
+    // num projecto público de outra pessoa também se é investigador (o próprio não conta: ninguém ganha acesso por tornar público o seu)
+    return $uid > 0 && ai_pj_row($pdo, "SELECT id FROM aiimg_projects WHERE public_role='researcher' AND status='active' AND owner_id<>? LIMIT 1", [$uid]) !== null;
 }
 function ai_mr_cmd_public(array $c, array $names, bool $withResult): array {
     return ['id' => (int)$c['id'], 'server_id' => (int)$c['server_id'], 'model_id' => $c['model_id'], 'version' => $c['version'], 'op' => $c['op'], 'status' => $c['status'],

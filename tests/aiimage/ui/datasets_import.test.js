@@ -90,11 +90,32 @@
     // ── Manual (Projects) actualizado ──
     await sleep(400);
     location.hash = '#/projects';
-    const mbtn = await until(() => document.querySelector('[data-act="manual"]'), 10000);
+    const A2 = window.AIIMG, mbtn = await until(() => document.querySelector('[data-act="manual"]'), 10000);
     mbtn.click();
     const mt = await until(() => [...document.querySelectorAll('.modal')].map(m => m.textContent).find(t => t.includes('Manual')));
     ok(mt && mt.includes('Do teu computador') && mt.includes('uma importação por pasta') && mt.includes('_Manifest.csv') && mt.includes('pontos-chave') && mt.includes('pincel'),
        'Manual: ZIP pelo browser, várias pastas S3 e as ferramentas novas do estúdio');
+    // ── projecto público: criar, ver o distintivo e ser visto por quem não é colaborador ──
+    A2.closeModal(); await sleep(300);
+    document.querySelector('[data-act="new"]').click();
+    const pf = await until(() => document.querySelector('#pjForm'));
+    ok(pf && !pf.public.checked, 'novo projecto: opção Público, desligada por omissão');
+    pf.name.value = 'Aberto a todos'; pf.public.checked = true;
+    document.querySelector('[data-a="save"]').click();
+    ok(await until(() => /Aberto a todos/.test(document.querySelector('h4.mb-0')?.textContent) && document.querySelector('.bi-globe')), 'criado e marcado como público');
+    // ── apagar uma colecção: pede o nome e diz o que implica ──
+    const pid = (await A2.api('projects')).projects.find(p => p.name === 'Aberto a todos').id;
+    const cid = (await A2.api('collection_save', {project_id: pid, name: 'Errada'})).id;
+    location.hash = '#/datasets?collection=' + cid;
+    (await until(() => document.querySelector('[data-act="delColl"]'))).click();
+    const cf = await until(() => document.querySelector('.modal.show #dsConf'));
+    document.querySelector('[data-a="go"]').click();
+    ok(await until(() => /Escreve o nome/.test(document.querySelector('#dsDMsg').textContent)), 'apagar colecção: sem o nome não apaga');
+    cf.value = 'Errada'; document.querySelector('[data-a="go"]').click();
+    ok(await until(() => location.hash.includes('list')) && !(await A2.api('ds_overview')).collections.some(c => c.id === cid), 'colecção apagada e volta à lista');
+    window.__uid = 6;   // sofia: não é colaboradora
+    const seen = (await A2.api('projects')).projects.find(p => p.name === 'Aberto a todos');
+    ok(seen && seen.role === 'researcher' && seen.public, 'quem não é colaborador vê-o como investigador', JSON.stringify(seen));
   } catch (e) { R.push({ok: false, name: 'excepção no teste', detail: String(e && e.stack || e)}); }
   finish();
 })();

@@ -130,5 +130,5 @@ $aiCoreV = @filemtime($aiDir . 'core.js') ?: 1;
   </div>
 </div>
 
-<script>window.AIIMG_CFG = <?= json_encode(['modules' => $aiMods, 'base' => 'assets/aiimage/app/'], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_HEX_TAG) ?>;</script>
+<script>window.AIIMG_CFG = <?= json_encode(['modules' => $aiMods, 'base' => 'assets/aiimage/app/', 'shell_v' => @filemtime(__DIR__ . '/../assets/shell/pk_shell_term.js') ?: 1], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_HEX_TAG) ?>;</script>
 <script src="assets/aiimage/app/core.js?v=<?= $aiCoreV ?>"></script>

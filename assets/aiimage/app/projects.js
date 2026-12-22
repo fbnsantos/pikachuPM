@@ -14,7 +14,7 @@
     'member.remove': 'retirou um colaborador', 'perms.update': 'alterou as permissões', 'asset.create': 'registou', 'asset.update': 'alterou', 'asset.share': 'partilhou com outro projecto',
     'asset.share_in': 'recebeu uma partilha', 'asset.unshare': 'retirou uma partilha', 'asset.delete': 'apagou o registo', 'denied': 'pedido recusado', 'store.perms': 'alterou as permissões do Storage',
     'collection.create': 'criou a colecção', 'collection.update': 'alterou a colecção', 'collection.import': 'importou originais para a colecção', 'collection.meta': 'alterou o agrupamento na colecção',
-    'collection.remove': 'retirou imagens da colecção', 'dataset.create': 'criou o dataset', 'dataset.update': 'alterou o dataset', 'dataset.draft': 'criou uma versão de trabalho de',
+    'collection.remove': 'retirou imagens da colecção', 'collection.delete': 'apagou a colecção', 'dataset.create': 'criou o dataset', 'dataset.update': 'alterou o dataset', 'dataset.draft': 'criou uma versão de trabalho de',
     'dataset.discard': 'descartou a versão de trabalho de', 'dataset.add': 'acrescentou imagens a', 'dataset.remove': 'retirou imagens de', 'dataset.split': 'mudou splits em',
     'dataset.autosplit': 'dividiu automaticamente', 'dataset.publish': 'publicou uma versão de', 'dataset.delete': 'apagou o dataset',
     'annotation.put': 'gravou anotações em', 'annotation.review': 'reviu anotações de',
@@ -23,6 +23,7 @@
     'coverage.set': 'marcou a cobertura das anotações em', 'aggregate.create': 'criou o dataset agregado', 'aggregate.add': 'acrescentou uma origem a', 'aggregate.remove': 'retirou uma origem de'};
   const can = c => !!cur && cur.project.caps.includes(c);
   const roleBadge = (r, label) => `<span class="badge bg-${ROLE_BADGE[r] || 'secondary'}">${esc(label || meta?.role_labels?.[r] || r)}</span>`;
+  const pubBadge = p => p.public ? ' <span class="badge bg-info text-dark" title="Todos os membros do PK são investigadores neste projecto"><i class="bi bi-globe"></i> público</span>' : '';
   const fmtB = b => b == null ? '' : b < 1048576 ? (b / 1024).toFixed(1) + ' KB' : b < 1073741824 ? (b / 1048576).toFixed(1) + ' MB' : A.gb(b);
 
   async function ensureMeta() { if (!meta) meta = await A.api('projects'); return meta; }
@@ -47,7 +48,7 @@
       <div class="alert alert-light border small py-2 mb-3"><b>Antes (uma vez, administrador):</b> um servidor emparelhado e online (<a href="#/servers">Servers</a>), o MinIO ligado (<a href="#/storage">Storage</a>)
         e o pacote <b>pkio</b> instalado nesse servidor (<a href="#/updates">Agent Updates → Pacotes</a>; o <b>pkmedia</b> também, para as miniaturas).
         Para usar uma ligação S3 externa, uma ligação no menu <b>S3</b> do PK com o bucket onde estão as imagens.</div>
-      ${step(1, 'Criar o projecto', `<b>Novo projecto</b> (nesta página) e, no separador <b>Colaboradores</b>, quem vai anotar com o papel <b>annotator</b> (ou superior). As permissões são verificadas no servidor.`)}
+      ${step(1, 'Criar o projecto', `<b>Novo projecto</b> (nesta página) e, no separador <b>Colaboradores</b>, quem vai anotar com o papel <b>annotator</b> (ou superior). Se ligares <b>Público</b>, todos os membros do PK entram como investigadores e não precisas de os acrescentar. As permissões são verificadas no servidor.`)}
       ${step(2, 'Criar o dataset e as classes', `<a href="#/datasets">Datasets</a> → <b>Novo dataset</b>: escolhe o projecto, dá-lhe um nome e escreve as classes em
         <b>Ontologia — uma classe por linha</b> (ex.: <code>folha sã</code>, <code>míldio</code>). Atributos por classe (oclusão, etc.) editam-se em <a href="#/ontologies">Ontologies</a>.`)}
       ${step(3, 'Levar as imagens do computador para fora dele — escolhe um caminho', `
@@ -92,7 +93,7 @@
           <button class="btn btn-sm btn-primary" data-act="new"><i class="bi bi-plus-lg"></i> Novo projecto</button></span></h4>
       <div class="ai-meta mb-3">Cada projecto agrupa datasets, modelos, pipelines e experiências e define quem colabora e com que papel.
         Datasets e modelos podem ser partilhados com outros projectos sem copiar ficheiros: é o mesmo registo, a apontar para os mesmos objectos no MinIO.
-        Só vês os projectos de que és proprietário ou colaborador${meta.is_admin ? ' (como administrador vês todos)' : ''}.</div>
+        Só vês os projectos públicos e aqueles de que és proprietário ou colaborador${meta.is_admin ? ' (como administrador vês todos)' : ''}.</div>
       <div class="d-flex flex-wrap gap-3 mb-2 align-items-center">
         <input id="pjQ" class="form-control form-control-sm" style="max-width:320px" placeholder="procurar nome, etiqueta ou proprietário" value="${esc(filt.q)}">
         <div class="form-check form-switch small mb-0"><input class="form-check-input" type="checkbox" id="pjArch"${filt.archived ? ' checked' : ''}><label class="form-check-label" for="pjArch">mostrar arquivados</label></div>
@@ -114,12 +115,12 @@
         ${kinds.map(k => `<th class="text-end" title="${esc(meta.kinds[k].label)}"><i class="bi bi-${KIND_ICON[k]}"></i></th>`).join('')}
         <th class="text-end" title="Colaboradores (com o proprietário)"><i class="bi bi-people"></i></th><th>Actualizado</th></tr></thead>
       <tbody>${rows.map(p => `<tr role="button" data-open="${p.id}" class="${p.status === 'archived' ? 'opacity-75' : ''}">
-        <td><b>${esc(p.name)}</b>${p.status === 'archived' ? ' <span class="badge bg-light text-dark border">arquivado</span>' : ''}
+        <td><b>${esc(p.name)}</b>${pubBadge(p)}${p.status === 'archived' ? ' <span class="badge bg-light text-dark border">arquivado</span>' : ''}
           ${p.description ? `<div class="ai-meta text-truncate" style="max-width:340px">${esc(p.description.split('\n')[0])}</div>` : ''}</td>
         <td style="max-width:220px">${p.tags.map(t => `<span class="badge bg-light text-dark border me-1">${esc(t)}</span>`).join('')}</td>
         <td>${esc(p.owner)}</td><td>${roleBadge(p.role, p.role_label)}</td>
         ${kinds.map(k => `<td class="text-end">${p.counts[k] || '<span class="ai-meta">0</span>'}</td>`).join('')}
-        <td class="text-end">${p.counts.members}</td><td class="ai-meta">${esc(A.ago(p.updated_at))}</td></tr>`).join('')}</tbody></table></div>`
+        <td class="text-end">${p.public ? 'todos' : p.counts.members}</td><td class="ai-meta">${esc(A.ago(p.updated_at))}</td></tr>`).join('')}</tbody></table></div>`
       : `<div class="ai-meta">Nenhum projecto corresponde${!filt.archived && hidden ? ` (há ${hidden} arquivado(s) escondido(s))` : ''}.</div>`;
   }
 
@@ -145,7 +146,7 @@
       <a href="#/projects" class="small"><i class="bi bi-arrow-left"></i> Projects</a>
       <div class="d-flex flex-wrap align-items-center gap-2 mt-1">
         <h4 class="mb-0"><i class="bi bi-folder2-open"></i> ${esc(p.name)}</h4>
-        ${arch ? '<span class="badge bg-light text-dark border">arquivado</span>' : ''} ${roleBadge(p.role, p.role_label)}
+        ${arch ? '<span class="badge bg-light text-dark border">arquivado</span>' : ''}${pubBadge(p)} ${roleBadge(p.role, p.role_label)}
         <span class="ms-auto d-flex flex-wrap gap-2">
           ${can('edit_meta') ? '<button class="btn btn-sm btn-outline-primary" data-act="edit"><i class="bi bi-pencil"></i> Editar</button>' : ''}
           ${can('archive') ? `<button class="btn btn-sm btn-outline-secondary" data-act="archive">${arch ? '<i class="bi bi-arrow-counterclockwise"></i> Reactivar' : '<i class="bi bi-archive"></i> Arquivar'}</button>` : ''}
@@ -230,7 +231,7 @@
     const body = A.modal(`Partilhar ${KIND_ONE[a.kind]} ${a.name}`, targets.length ? `
       <div class="small mb-2">O projecto escolhido passa a ver este ${KIND_ONE[a.kind]} (o mesmo registo e os mesmos ficheiros no MinIO, sem cópias).
         Só se altera aqui, no projecto de origem; quem gere o projecto de destino pode retirar a partilha.</div>
-      <select class="form-select form-select-sm mb-2" id="pjTarget">${targets.map(t => `<option value="${t.id}">${esc(t.name)}</option>`).join('')}</select>
+      <select class="form-select form-select-sm mb-2" id="pjTarget">${targets.map(t => `<option value="${t.id}">${esc(t.name)}${t.public ? ' (público: todos os membros do PK)' : ''}</option>`).join('')}</select>
       <button class="btn btn-primary btn-sm" data-a="share">Partilhar</button> <span class="small text-danger" id="pjFormMsg"></span>`
       : '<div class="ai-meta">Não há projectos onde possas acrescentar referências (precisas de ser proprietário, gestor ou investigador do projecto de destino).</div>', 'sm');
     body.onclick = async ev => {
@@ -248,7 +249,7 @@
     const free = cur.users.filter(u => !taken.has(u.id));
     const roleSel = (m) => `<select class="form-select form-select-sm d-inline-block w-auto" data-member="${m.user_id}">${Object.entries(meta.roles).map(([r, l]) =>
       `<option value="${r}"${r === m.role ? ' selected' : ''}>${esc(l)}</option>`).join('')}</select>`;
-    return `<div class="table-responsive"><table class="table table-sm align-middle small"><thead><tr><th>Utilizador</th><th>Papel</th><th>Desde</th><th></th></tr></thead><tbody>
+    return `${p.public ? '<div class="alert alert-info small py-2"><i class="bi bi-globe"></i> Projecto público: todos os membros do PK são aqui pelo menos <b>investigadores</b>. Na lista ficam o proprietário e quem foi acrescentado; só o papel de gestor dá mais do que isso.</div>' : ''}<div class="table-responsive"><table class="table table-sm align-middle small"><thead><tr><th>Utilizador</th><th>Papel</th><th>Desde</th><th></th></tr></thead><tbody>
       <tr><td><b>${esc(p.owner)}</b></td><td>${roleBadge('owner')}</td><td class="ai-meta">${esc(p.created_at)}</td><td></td></tr>
       ${cur.members.map(m => `<tr><td>${esc(m.user)}${m.user_id === cur.me ? ' <span class="ai-meta">(tu)</span>' : ''}</td><td>${mm && !mine(m) ? roleSel(m) : roleBadge(m.role, m.role_label)}</td>
         <td class="ai-meta">${esc(m.added_at)}${m.added_by ? ' · por ' + esc(m.added_by) : ''}</td>
@@ -294,7 +295,7 @@
     if (e.action.startsWith('member.')) return `${d.user || ''} ${d.role ? '· ' + (meta.role_labels[d.role] || d.role) : ''}${d.from ? (meta.role_labels[d.from] || d.from) + ' → ' + (meta.role_labels[d.to] || d.to) : ''}`;
     if (e.action === 'project.owner') return `${d.from} → ${d.to}`;
     if (e.action === 'perms.update') return (d.changes || []).join(', ');
-    if (e.action === 'project.update') return Object.keys(d).join(', ');
+    if (e.action === 'project.update') return Object.keys(d).map(k => k === 'public' ? (d.public[1] ? 'tornado público' : 'tornado privado') : k).join(', ');
     if (e.action.startsWith('asset.')) return `${KIND_ONE[d.kind] || ''} ${d.name || ''}${d.version ? ' ' + d.version : ''}${d.to_project ? ' → ' + d.to_project : ''}${d.from_project ? ' ← ' + d.from_project : ''}${typeof d.location === 'string' ? ' · ' + d.location : ''}`;
     if (e.action === 'dataset.publish') return `${d.name} v${d.version} · ${d.items} imagens${d.leakage_accepted ? ' · fugas aceites' : ''}`;
     if (e.action === 'annotation.put') return `${d.name} · ${d.saved} anotação(ões) em ${d.images} imagem(ns)${d.categories ? ' · ' + Object.entries(d.categories).map(([k, v]) => v + ' ' + ({human: 'humana(s)', proposal: 'proposta(s)', corrected: 'corrigida(s)', rejected: 'rejeitada(s)', validated: 'validada(s)'}[k] || k)).join(', ') : ''}`;
@@ -341,6 +342,9 @@
         <div class="col-12"><label class="form-label small mb-0">Descrição</label><textarea class="form-control form-control-sm" name="description" rows="4" maxlength="4000">${esc(p?.description || '')}</textarea></div>
         <div class="col-12"><label class="form-label small mb-0">Etiquetas</label><input class="form-control form-control-sm" name="tags" value="${esc((p?.tags || []).join(', '))}" placeholder="separadas por vírgulas, ex.: visão, agricultura">
           <div class="ai-meta">até 20; letras, números, espaço e _ . + # -</div></div>
+        <div class="col-12"><div class="form-check form-switch small mb-0"><input class="form-check-input" type="checkbox" name="public" id="pjPublic"${p?.public ? ' checked' : ''}>
+          <label class="form-check-label" for="pjPublic"><b>Público</b>: todos os membros do PK entram como investigadores</label></div>
+          <div class="ai-meta">Vêem tudo o que está no projecto, anotam, revêem, acrescentam e alteram datasets e lançam tarefas. Não gerem colaboradores nem apagam o projecto. O proprietário ou um gestor pode mudar isto depois.</div></div>
         ${p ? '' : '<div class="col-12 ai-meta">Ficas como proprietário: depois acrescentas colaboradores e escolhes o papel de cada um.</div>'}
         <div class="col-12 d-flex gap-2 align-items-center"><button class="btn btn-primary btn-sm" data-a="save">${p ? 'Guardar' : 'Criar'}</button><span class="small text-danger" id="pjFormMsg"></span></div>
       </form>`, 'sm');
@@ -348,7 +352,7 @@
       if (!ev.target.closest('[data-a="save"]')) return;
       const f = body.querySelector('#pjForm');
       try {
-        const r = await A.api('project_save', {id: p?.id || 0, name: f.name.value, description: f.description.value, tags: f.tags.value});
+        const r = await A.api('project_save', {id: p?.id || 0, name: f.name.value, description: f.description.value, tags: f.tags.value, public: f.public.checked});
         A.closeModal(); meta = null;
         if (p) reload(); else A.go('projects', {id: r.id});
       } catch (e) { body.querySelector('#pjFormMsg').textContent = e.message; }

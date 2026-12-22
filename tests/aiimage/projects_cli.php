@@ -19,6 +19,8 @@ $fresh = !$pdo->query("SELECT name FROM sqlite_master WHERE name='aiimg_projects
 ai_pj_schema($pdo);
 ai_ds_schema($pdo);
 ai_an_schema($pdo);
+ai_io_schema($pdo);
+$pdo->exec("CREATE TABLE IF NOT EXISTS aiimg_jobs (uuid TEXT, status TEXT)");
 ai_on_schema($pdo);
 ai_md_schema($pdo);
 ai_cx_schema($pdo);

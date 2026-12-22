@@ -195,5 +195,27 @@ $p1 = call(OUT, 'project_audit', [], ['id' => $P2])[1];
 $p2 = call(OUT, 'project_audit', [], ['id' => $P2, 'before' => end($p1['entries'])['id']])[1];
 ok(count($p1['entries']) === 100 && $p1['more'] && $p2['entries'] && $p2['entries'][0]['id'] < end($p1['entries'])['id'], 'histórico paginado (100 de cada vez)');
 
+// ── projecto público: todos os utilizadores do PK como investigadores ──
+[$c, $r] = call(OWNER, 'project_save', ['name' => 'Aberto', 'public' => true]);
+$PP = $r['id'];
+$role = fn(int $u) => call($u, 'project_get', [], ['id' => $PP])[1]['project']['role'] ?? null;
+$g = call(OUT, 'project_get', [], ['id' => $PP])[1];
+ok($c === 200 && $g['project']['public'] === true && $g['project']['role'] === 'researcher' && $g['project']['caps'] === AI_PJ_DEFAULT_PERMS['researcher'] && $g['members'] === [] && $g['users'] === [],
+   'público: quem não é colaborador entra como investigador, sem linha de membro');
+ok(in_array('Aberto', array_column(call(OUT, 'projects')[1]['projects'], 'name'), true) && $role(OWNER) === 'owner' && $role(ADMIN) === 'admin' && ai_pj_ctx_or_null($pdo, $PP, 0, false) === null, 'público: aparece na lista de todos; dono e admin mantêm o papel; sem utilizador não entra');
+ok(call(OUT, 'project_save', ['id' => $PP, 'name' => 'Aberto', 'public' => false])[0] === 403 && call(OUT, 'project_member', ['id' => $PP, 'user_id' => ANN, 'role' => 'manager'])[0] === 403
+   && call(OUT, 'project_archive', ['id' => $PP, 'archived' => true])[0] === 403 && call(OUT, 'project_delete', ['id' => $PP])[0] === 403, 'público: o investigador não gere, não arquiva nem apaga');
+call(OWNER, 'project_member', ['id' => $PP, 'user_id' => VIEW, 'role' => 'viewer']); call(OWNER, 'project_member', ['id' => $PP, 'user_id' => MGR, 'role' => 'manager']);
+ok($role(VIEW) === 'researcher' && $role(MGR) === 'manager', 'público: papel inferior sobe a investigador, gestor mantém-se');
+ok(call(OWNER, 'project_save', ['id' => $PP, 'name' => 'Aberto', 'public' => 1])[0] === 422 && call(OWNER, 'project_save', ['id' => $PP, 'name' => 'Aberto'])[1]['changed'] === [] && $role(OUT) === 'researcher', 'editar sem indicar o modo não o muda; valor inválido → 422');
+call(OWNER, 'project_perms', ['id' => $PP, 'perms' => ['researcher' => ['run' => false]]]);
+ok(!in_array('run', call(OUT, 'project_get', [], ['id' => $PP])[1]['project']['caps'], true), 'público: valem as permissões do projecto para investigador');
+call(OWNER, 'project_archive', ['id' => $PP, 'archived' => true]);
+ok(call(OUT, 'project_get', [], ['id' => $PP])[1]['project']['caps'] === ['view'], 'público arquivado: só ver');
+call(OWNER, 'project_archive', ['id' => $PP, 'archived' => false]);
+ok(call(MGR, 'project_save', ['id' => $PP, 'name' => 'Aberto', 'public' => false])[1]['changed'] === ['public'] && $role(OUT) === null && $role(VIEW) === 'viewer' && call(OUT, 'project_get', [], ['id' => $PP])[0] === 404
+   && count(audits($PP, 'project.update')) === 1, 'gestor volta a privado: só ficam os colaboradores, com o papel que tinham; fica no histórico');
+ok(call(OWNER, 'project_save', ['name' => 'Por omissão'])[0] === 200 && call(OUT, 'projects')[1]['projects'] && !in_array('Por omissão', array_column(call(OUT, 'projects')[1]['projects'], 'name'), true), 'por omissão um projecto novo é privado');
+
 echo $fails ? "$fails falha(s)\n" : "Tudo ok\n";
 exit($fails ? 1 : 0);

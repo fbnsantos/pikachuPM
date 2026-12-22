@@ -205,5 +205,13 @@ ok($c === 409 && str_contains(json_encode($r), 'revis'), 'publicar sem a revisã
 $before = $n("SELECT COUNT(*) FROM aiimg_ds_versions WHERE dataset_id=$D AND status='published'");
 ok($before === 0, 'nenhuma versão publicada ainda');
 
+// projecto público: qualquer utilizador do PK pode ser escolhido para uma tarefa
+$asg = fn() => array_column(call(MGR, 'wf_assignees', [], $VQ)[1]['users'], 'role', 'name');
+$a0 = $asg();
+$pdo->exec("UPDATE aiimg_projects SET public_role='researcher'");
+$a1 = $asg();
+$pdo->exec("UPDATE aiimg_projects SET public_role=NULL");
+ok(!isset($a0['gil']) && ($a1['gil'] ?? '') === 'researcher' && count($a1) === count($names), 'tarefas: num projecto público a lista de pessoas tem todos os utilizadores do PK');
+
 echo $fails ? "\n$fails FALHA(S)\n" : "\nTudo ok\n";
 exit($fails ? 1 : 0);

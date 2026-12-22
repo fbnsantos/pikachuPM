@@ -266,6 +266,24 @@ ok(call(MGR, 'dataset_delete', ['id' => $D2, 'confirm' => 'x'])[0] === 422, 'con
 $items0 = $n("SELECT COUNT(*) FROM aiimg_items");
 ok(call(MGR, 'dataset_delete', ['id' => $D2, 'confirm' => 'Videiras'])[0] === 200 && $n("SELECT COUNT(*) FROM aiimg_datasets WHERE id=$D2") === 0
    && $n("SELECT COUNT(*) FROM aiimg_ds_members WHERE version_id=$V4") === 0 && $n("SELECT COUNT(*) FROM aiimg_items") === $items0, 'apagar dataset sem publicações: só registos (imagens e colecções ficam)');
+// colecções: só registos, nunca as de versões publicadas
+[$c, $r] = call(MGR, 'collection_delete', ['id' => $C1, 'confirm' => $pdo->query("SELECT name FROM aiimg_collections WHERE id=$C1")->fetchColumn()]);
+ok($c === 409 && str_contains($r, 'publicadas') && str_contains($r, 'Cachos') && $n("SELECT COUNT(*) FROM aiimg_collections WHERE id=$C1") === 1, 'colecção com imagens em versões publicadas não se apaga (diz quais)');
+[, $r] = call(MGR, 'collection_save', ['project_id' => $P1, 'name' => 'Para apagar']);
+$CX = $r['id'];
+$pdo->exec("INSERT INTO aiimg_items (collection_id, sha256, size, name, created_at) VALUES ($CX, '" . str_repeat('ab', 32) . "', 10, 'x.jpg', '2026-01-01 00:00:00')");
+$dv = (int)$pdo->query("SELECT id FROM aiimg_ds_versions WHERE dataset_id=$D1 AND status='draft'")->fetchColumn();
+$m0 = $n("SELECT COUNT(*) FROM aiimg_ds_members WHERE version_id=$dv");
+call(MGR, 'ds_members_add', ['version_id' => $dv, 'filter' => ['collection_id' => $CX]]);
+ok(call(RES, 'collection_delete', ['id' => $CX, 'confirm' => 'Para apagar'])[0] === 403 && call(OUT, 'collection_delete', ['id' => $CX, 'check' => true])[0] === 404
+   && !call(RES, 'collection_get', [], ['id' => $CX])[1]['collection']['can_delete'], 'colecção: o investigador não apaga; de fora nem a vê');
+[$c, $r] = call(MGR, 'collection_delete', ['id' => $CX, 'check' => true]);
+ok($c === 200 && $r === ['blocks' => [], 'drafts' => [['name' => '«Cachos»', 'items' => 1]], 'items' => 1] && $n("SELECT COUNT(*) FROM aiimg_items WHERE collection_id=$CX") === 1, 'colecção: ver o que implica não apaga nada');
+ok(call(MGR, 'collection_delete', ['id' => $CX, 'confirm' => 'x'])[0] === 422, 'colecção: confirmação pelo nome');
+$files = count($S3);
+ok(call(MGR, 'collection_delete', ['id' => $CX, 'confirm' => 'Para apagar'])[0] === 200 && $n("SELECT COUNT(*) FROM aiimg_collections WHERE id=$CX") === 0 && $n("SELECT COUNT(*) FROM aiimg_items") === $items0
+   && $n("SELECT COUNT(*) FROM aiimg_ds_members WHERE version_id=$dv") === $m0 && count($S3) === $files && $n("SELECT COUNT(*) FROM aiimg_audit WHERE action='collection.delete'") === 1,
+   'colecção apagada: saem os registos e as entradas da versão de trabalho; ficheiros intactos; fica no histórico');
 call(OWNER, 'project_archive', ['id' => $P1, 'archived' => true]);
 ok(call(MGR, 'ds_split_set', ['version_id' => (int)$pdo->query("SELECT id FROM aiimg_ds_versions WHERE dataset_id=$D1 AND status='draft'")->fetchColumn(), 'to' => 'val'])[0] === 403
    && call(MGR, 'collection_save', ['id' => $C1, 'name' => 'x'])[0] === 403 && call(VIEW, 'dataset_get', [], ['id' => $D1])[0] === 200, 'projecto arquivado: só leitura');

@@ -635,7 +635,7 @@ try {
 
 // ── Schema ───────────────────────────────────────────────────────
 // Só corre quando AI_SCHEMA muda (sobe-o ao alterar tabelas/colunas abaixo); o normal é uma consulta por pedido.
-const AI_SCHEMA = '34';
+const AI_SCHEMA = '35';
 $aiSchemaOk = false;
 try { $aiSchemaOk = $pdo->query("SELECT v FROM aiimg_settings WHERE k='schema'")->fetchColumn() === AI_SCHEMA; } catch (PDOException $e) {}
 if (!$aiSchemaOk) {
@@ -940,7 +940,7 @@ $pdo->exec("CREATE TABLE IF NOT EXISTS aiimg_store_perms (
     updated_at DATETIME NOT NULL,
     PRIMARY KEY (user_id, bucket)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci");
-ai_pj_schema($pdo);   // Projects (schema 11): projectos, membros, registos de datasets/modelos/…, referências, auditoria
+ai_pj_schema($pdo);   // Projects (schema 11): projectos, membros, registos de datasets/modelos/…, referências, auditoria; projecto público (schema 35)
 ai_ds_schema($pdo);   // Dataset Manager (schema 12): colecções, itens, datasets, versões, membros (splits)
 ai_io_schema($pdo);   // importações/exportações (schema 14)
 ai_an_schema($pdo);   // anotações (schema 13): revisões no formato pk-aiimage-annotation 1.x, dimensões das imagens

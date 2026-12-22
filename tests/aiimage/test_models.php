@@ -80,6 +80,11 @@ fails(fn() => call(RES, 'mr_cmd', ['server_id' => 1, 'op' => 'load', 'model_id' 
 
 // ── heartbeat ──
 $s = $pdo->query("SELECT * FROM aiimg_servers WHERE id=1")->fetch();
+$pub = fn($r, $o = 2, $st = 'active') => $pdo->prepare("UPDATE aiimg_projects SET public_role=?, owner_id=?, status=? WHERE id=1")->execute([$r, $o, $st]);
+$pub('researcher'); $i1 = ai_mr_can_infer($pdo, $s, OTHER, false);
+$pub('researcher', OTHER); $i2 = ai_mr_can_infer($pdo, $s, OTHER, false);
+$pub('researcher', 2, 'archived'); $i3 = ai_mr_can_infer($pdo, $s, OTHER, false);
+$pub(null); ok($i1 && !$i2 && !$i3 && !ai_mr_can_infer($pdo, $s, OTHER, false), 'projecto público de outra pessoa dá inferência; o próprio, um arquivado ou um privado não');
 $res = ['interval' => 30];
 ai_mr_poll($pdo, $s, ['models' => [], 'cmds' => [], 'gpus' => [], 'budget_mb' => null, 'docker' => false], $res);
 ok(count($res['model_cmds']) === 2 && $res['model_cmds'][0]['op'] === 'install' && isset($res['model_cmds'][0]['signature']) && $res['interval'] === 5, 'o heartbeat entrega os pedidos com o manifesto assinado e acelera');

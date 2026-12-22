@@ -12,6 +12,9 @@
 //   • Cada papel dá um conjunto de capacidades (AI_PJ_DEFAULT_PERMS). Os gestores podem ajustar, por projecto, só as
 //     capacidades de AI_PJ_TUNABLE para investigador/anotador/consulta (aiimg_projects.perms_json guarda as
 //     diferenças). Gerir membros/permissões, apagar e transferir nunca se dão a esses papéis.
+//   • Projecto público (aiimg_projects.public_role = 'researcher'): qualquer utilizador do PK tem pelo menos o papel de
+//     investigador, sem linha em aiimg_project_members; quem tiver um papel superior mantém-no. Só quem gere
+//     colaboradores o liga ou desliga (ou quem cria o projecto).
 //   • Tudo é verificado aqui, no servidor (ai_pj_need); a interface só esconde botões. Quem não pertence a um
 //     projecto recebe 404 (não fica a saber que existe). As recusas ficam no histórico (acção "denied").
 //   • Datasets, modelos, pipelines e experiências são registos (aiimg_assets) que apontam para objectos/prefixos do
@@ -119,10 +122,12 @@ function ai_pj_perms_input($in): array {
     }
     return [$ov, null];
 }
+function ai_pj_is_public(array $p): bool { return ($p['public_role'] ?? null) === 'researcher'; }
 // Papel efectivo de um utilizador num projecto (null = não pertence)
 function ai_pj_role(array $p, int $uid, bool $isAdmin, ?string $member): ?string {
     if ($isAdmin) return 'admin';
     if ($uid && (int)$p['owner_id'] === $uid) return 'owner';
+    if ($uid > 0 && ai_pj_is_public($p) && $member !== 'manager') return 'researcher';
     return $member !== null && isset(AI_PJ_ROLES[$member]) ? $member : null;
 }
 function ai_pj_caps(?string $role, array $matrix, bool $archived): array {
@@ -157,7 +162,7 @@ function ai_pj_schema(PDO $pdo): void {
     if ($pdo->getAttribute(PDO::ATTR_DRIVER_NAME) === 'sqlite') {   // testes
         foreach ([
             "CREATE TABLE IF NOT EXISTS aiimg_projects (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE COLLATE NOCASE, description TEXT NULL,
-                owner_id INT NOT NULL, tags_json TEXT NULL, perms_json TEXT NULL, status TEXT NOT NULL DEFAULT 'active', created_by INT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL)",
+                owner_id INT NOT NULL, tags_json TEXT NULL, perms_json TEXT NULL, public_role TEXT NULL, status TEXT NOT NULL DEFAULT 'active', created_by INT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL)",
             "CREATE TABLE IF NOT EXISTS aiimg_project_members (project_id INT NOT NULL, user_id INT NOT NULL, role TEXT NOT NULL, added_by INT NULL, added_at TEXT NOT NULL, PRIMARY KEY (project_id, user_id))",
             "CREATE TABLE IF NOT EXISTS aiimg_assets (id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, name TEXT NOT NULL, version TEXT NOT NULL DEFAULT '', description TEXT NULL,
                 bucket TEXT NULL, okey TEXT NULL, sha256 TEXT NULL, size INT NULL, home_project_id INT NOT NULL, created_by INT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
@@ -172,7 +177,10 @@ function ai_pj_schema(PDO $pdo): void {
         id INT AUTO_INCREMENT PRIMARY KEY, name VARCHAR(100) NOT NULL, description TEXT NULL, owner_id INT NOT NULL,
         tags_json TEXT NULL, perms_json TEXT NULL, status ENUM('active','archived') NOT NULL DEFAULT 'active',
         created_by INT NULL, created_at DATETIME NOT NULL, updated_at DATETIME NOT NULL,
+        public_role VARCHAR(20) NULL,
         UNIQUE KEY uk_name (name), INDEX idx_owner (owner_id)) $o");
+    if (!$pdo->query("SELECT 1 FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='aiimg_projects' AND COLUMN_NAME='public_role'")->fetchColumn())   // schema 35
+        $pdo->exec("ALTER TABLE aiimg_projects ADD COLUMN public_role VARCHAR(20) NULL");
     $pdo->exec("CREATE TABLE IF NOT EXISTS aiimg_project_members (
         project_id INT NOT NULL, user_id INT NOT NULL, role ENUM('manager','researcher','annotator','viewer') NOT NULL,
         added_by INT NULL, added_at DATETIME NOT NULL, PRIMARY KEY (project_id, user_id), INDEX idx_user (user_id)) $o");
@@ -236,7 +244,7 @@ function ai_pj_visible(PDO $pdo, int $uid, bool $isAdmin): array {
 }
 function ai_pj_public(array $p, string $role, array $caps, callable $uname): array {
     return ['id' => (int)$p['id'], 'name' => $p['name'], 'description' => (string)$p['description'], 'owner_id' => (int)$p['owner_id'],
-            'owner' => $uname($p['owner_id']), 'tags' => json_decode((string)$p['tags_json'], true) ?: [], 'status' => $p['status'],
+            'owner' => $uname($p['owner_id']), 'tags' => json_decode((string)$p['tags_json'], true) ?: [], 'status' => $p['status'], 'public' => ai_pj_is_public($p),
             'role' => $role, 'role_label' => AI_PJ_ROLE_LABELS[$role], 'caps' => $caps, 'created_at' => $p['created_at'], 'updated_at' => $p['updated_at']];
 }
 function ai_pj_audit_public(array $r, callable $uname, array $pnames, bool $isAdmin): array {
@@ -310,7 +318,7 @@ function ai_pj_api(PDO $pdo, string $action, string $method, int $uid, bool $isA
         }, $rows);
         $targets = [];
         if ($canShare) foreach (ai_pj_visible($pdo, $uid, $isAdmin) as $id => [$p, $role])
-            if ($id !== $pid && in_array('edit_refs', ai_pj_caps($role, ai_pj_perms($p['perms_json']), $p['status'] === 'archived'), true)) $targets[] = ['id' => $id, 'name' => $p['name']];
+            if ($id !== $pid && in_array('edit_refs', ai_pj_caps($role, ai_pj_perms($p['perms_json']), $p['status'] === 'archived'), true)) $targets[] = ['id' => $id, 'name' => $p['name'], 'public' => ai_pj_is_public($p)];
         $users = [];
         if (ai_pj_can($c, 'manage_members') || ai_pj_can($c, 'transfer')) {
             foreach ($names as $id => $n) $users[] = ['id' => (int)$id, 'name' => $n];
@@ -328,13 +336,17 @@ function ai_pj_api(PDO $pdo, string $action, string $method, int $uid, bool $isA
         $pid = (int)($in['id'] ?? 0);
         $c = $pid ? ai_pj_ctx($pdo, $pid, $uid, $isAdmin) : null;
         if ($c) ai_pj_need($pdo, $c, 'edit_meta', $uid, 'project_save');
+        if (isset($in['public']) && !is_bool($in['public'])) ai_pj_fail(422, 'public: true ou false');
+        $was = $c && ai_pj_is_public($c['p']);
+        $pub = $in['public'] ?? $was;   // omitido = não muda (novo: privado)
+        if ($c && $pub !== $was) ai_pj_need($pdo, $c, 'manage_members', $uid, 'project_save');
         if (ai_pj_row($pdo, "SELECT id FROM aiimg_projects WHERE LOWER(name)=LOWER(?) AND id<>?", [$name, $pid])) ai_pj_fail(409, 'Já existe um projecto com esse nome');
         $tj = $tags ? json_encode($tags, JSON_UNESCAPED_UNICODE) : null;
         if (!$c) {
-            $pdo->prepare("INSERT INTO aiimg_projects (name, description, owner_id, tags_json, perms_json, status, created_by, created_at, updated_at) VALUES (?,?,?,?,NULL,'active',?,?,?)")
-                ->execute([$name, $desc, $uid, $tj, $uid, $now, $now]);
+            $pdo->prepare("INSERT INTO aiimg_projects (name, description, owner_id, tags_json, perms_json, public_role, status, created_by, created_at, updated_at) VALUES (?,?,?,?,NULL,?,'active',?,?,?)")
+                ->execute([$name, $desc, $uid, $tj, $pub ? 'researcher' : null, $uid, $now, $now]);
             $pid = (int)$pdo->lastInsertId();
-            ai_pj_audit($pdo, $uid, $pid, 'project.create', "project:$pid", ['name' => $name, 'tags' => $tags]);
+            ai_pj_audit($pdo, $uid, $pid, 'project.create', "project:$pid", ['name' => $name, 'tags' => $tags, 'public' => $pub]);
             return ['ok' => true, 'id' => $pid];
         }
         $old = $c['p'];
@@ -342,8 +354,9 @@ function ai_pj_api(PDO $pdo, string $action, string $method, int $uid, bool $isA
         if ($old['name'] !== $name) $chg['name'] = [$old['name'], $name];
         if ((string)$old['description'] !== $desc) $chg['description'] = true;
         if ((json_decode((string)$old['tags_json'], true) ?: []) !== $tags) $chg['tags'] = [json_decode((string)$old['tags_json'], true) ?: [], $tags];
+        if ($pub !== $was) $chg['public'] = [$was, $pub];
         if ($chg) {
-            $pdo->prepare("UPDATE aiimg_projects SET name=?, description=?, tags_json=?, updated_at=? WHERE id=?")->execute([$name, $desc, $tj, $now, $pid]);
+            $pdo->prepare("UPDATE aiimg_projects SET name=?, description=?, tags_json=?, public_role=?, updated_at=? WHERE id=?")->execute([$name, $desc, $tj, $pub ? 'researcher' : null, $now, $pid]);
             ai_pj_audit($pdo, $uid, $pid, 'project.update', "project:$pid", $chg);
         }
         return ['ok' => true, 'id' => $pid, 'changed' => array_keys($chg)];

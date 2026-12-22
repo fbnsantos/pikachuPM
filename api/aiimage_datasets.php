@@ -34,7 +34,7 @@ const AI_DS_GROUPS = ['campaign' => 'campanha', 'site' => 'local', 'acq_date' =>
 const AI_DS_PROV = ['source' => 'origem', 'license' => 'licença', 'acquired_by' => 'adquirido por', 'method' => 'método de aquisição', 'url' => 'URL', 'citation' => 'citação', 'notes' => 'notas'];
 const AI_DS_IMPORT_MAX = 20000;
 const AI_DS_PAGE = 100;
-const AI_DS_ACTIONS = ['ds_overview', 'collection_get', 'collection_save', 'collection_import', 'collection_items_meta', 'collection_items_remove',
+const AI_DS_ACTIONS = ['ds_overview', 'collection_get', 'collection_save', 'collection_import', 'collection_items_meta', 'collection_items_remove', 'collection_delete',
                        'dataset_get', 'dataset_save', 'dataset_delete', 'ds_draft_create', 'ds_draft_discard', 'ds_version_get', 'ds_members_add',
                        'ds_members_remove', 'ds_split_set', 'ds_split_auto', 'ds_publish', 'ds_verify', 'ds_manifest'];
 const AI_DS_GET = ['ds_overview', 'collection_get', 'dataset_get', 'ds_version_get', 'ds_manifest'];
@@ -351,6 +351,30 @@ function ai_ds_coll_ctx(PDO $pdo, int $cid, int $uid, bool $isAdmin): array {
     if (!$p) ai_pj_fail(404, 'Colecção não encontrada');
     return ['c' => $c, 'p' => $p];
 }
+/** O que impede apagar uma colecção e em que versões de trabalho estão as imagens dela.
+ *  Devolve ['blocks' => [motivos], 'drafts' => [[nome, imagens]], 'items' => n]. Datasets que a pessoa não vê aparecem sem nome. */
+function ai_ds_coll_usage(PDO $pdo, int $cid, int $uid, bool $isAdmin): array {
+    $q = function (string $sql, array $a) use ($pdo): array { $st = $pdo->prepare($sql); $st->execute($a); return $st->fetchAll(PDO::FETCH_ASSOC); };
+    $name = function (int $did) use ($pdo, $uid, $isAdmin): string {
+        try { return '«' . ai_ds_ctx($pdo, $did, $uid, $isAdmin)['d']['name'] . '»'; } catch (AiPjError $e) { return 'um dataset de outro projecto'; }
+    };
+    $blocks = $drafts = $pub = [];
+    foreach ($q("SELECT v.dataset_id, v.number, v.status, COUNT(*) AS n FROM aiimg_items i JOIN aiimg_ds_members m ON m.item_id=i.id JOIN aiimg_ds_versions v ON v.id=m.version_id
+                 WHERE i.collection_id=? GROUP BY v.id, v.dataset_id, v.number, v.status ORDER BY v.dataset_id, v.number", [$cid]) as $r) {
+        if ($r['status'] === 'published') $pub[(int)$r['dataset_id']][] = 'v' . $r['number'];
+        else $drafts[] = ['name' => $name((int)$r['dataset_id']), 'items' => (int)$r['n']];
+    }
+    foreach ($pub as $did => $vs) $blocks[] = 'há imagens em versões publicadas de ' . $name($did) . ' (' . implode(', ', $vs) . '), que são imutáveis';
+    if (function_exists('ai_agg_is')) foreach ($q("SELECT DISTINCT v.dataset_id FROM aiimg_agg_members g JOIN aiimg_ds_versions v ON v.id=g.version_id
+                 WHERE v.status='draft' AND (g.src_collection_id=? OR g.item_id IN (SELECT id FROM aiimg_items WHERE collection_id=?))", [$cid, $cid]) as $r)
+        $blocks[] = 'é usada na versão de trabalho do agregado ' . $name((int)$r['dataset_id']) . ': retira lá a origem primeiro';
+    if (function_exists('ai_io_schema') && $q("SELECT o.id FROM aiimg_io o LEFT JOIN aiimg_jobs j ON j.uuid=o.job_uuid
+                 WHERE o.kind='import' AND o.collection_id=? AND (o.status='applying' OR (o.status='created' AND j.status IN ('queued','assigned','running'))) LIMIT 1", [$cid]))
+        $blocks[] = 'há uma importação a decorrer ou por acabar de aplicar para esta colecção';
+    if (function_exists('ai_pl_schema')) foreach ($q("SELECT t.config_json, p.name FROM aiimg_pl_triggers t JOIN aiimg_pipelines p ON p.id=t.pipeline_id WHERE t.kind='data' AND t.enabled=1", []) as $r)
+        if ((int)(json_decode($r['config_json'], true)['collection_id'] ?? 0) === $cid) $blocks[] = 'um disparo activo de um pipeline espera por imagens desta colecção: desliga-o primeiro';
+    return ['blocks' => array_values(array_unique($blocks)), 'drafts' => $drafts, 'items' => (int)$q("SELECT COUNT(*) AS n FROM aiimg_items WHERE collection_id=?", [$cid])[0]['n']];
+}
 // Dataset + acesso: projecto de origem (todas as capacidades do papel) ou projecto com que foi partilhado (só ver)
 function ai_ds_ctx(PDO $pdo, int $did, int $uid, bool $isAdmin): array {
     $d = $did > 0 ? ai_pj_row($pdo, "SELECT * FROM aiimg_datasets WHERE id=?", [$did]) : null;
@@ -543,7 +567,7 @@ function ai_ds_api(PDO $pdo, string $action, string $method, int $uid, bool $isA
         $dr = ai_pj_row($pdo, "SELECT MIN(acq_date) AS a, MAX(acq_date) AS b FROM aiimg_items WHERE collection_id=?", [(int)$c['id']]);
         return ['collection' => ['id' => (int)$c['id'], 'name' => $c['name'], 'description' => (string)$c['description'], 'modality' => $c['modality'],
                     'provenance' => json_decode((string)$c['provenance_json'], true) ?: (object)[], 'project_id' => (int)$c['project_id'], 'project' => $cc['p']['p']['name'],
-                    'can_edit' => ai_pj_can($cc['p'], 'edit_refs'), 'created_by' => $c['created_by'] === null ? '' : $uname($c['created_by']), 'created_at' => $c['created_at']],
+                    'can_edit' => ai_pj_can($cc['p'], 'edit_refs'), 'can_delete' => ai_pj_can($cc['p'], 'edit_meta'), 'created_by' => $c['created_by'] === null ? '' : $uname($c['created_by']), 'created_at' => $c['created_at']],
                 'total' => (int)$total, 'bytes' => (int)$bytes, 'page' => $page, 'page_size' => AI_DS_PAGE,
                 'items' => array_map(fn($r) => ai_ds_item_public($r) + ['datasets' => $use[(int)$r['id']]['datasets'] ?? 0, 'locked' => $use[(int)$r['id']]['locked'] ?? false], $items),
                 'facets' => $all, 'dates' => ['from' => $dr['a'] ?? null, 'to' => $dr['b'] ?? null]];
@@ -642,6 +666,26 @@ function ai_ds_api(PDO $pdo, string $action, string $method, int $uid, bool $isA
         ai_pj_audit($pdo, $uid, $cc['p']['id'], 'collection.remove', "collection:{$cc['c']['id']}", ['name' => $cc['c']['name'], 'items' => count($ids), 'locked' => $locked, 'files' => 'ficheiros no MinIO intactos']);
         $pdo->commit();
         return ['ok' => true, 'removed' => count($ids), 'locked' => $locked];
+    }
+    case 'collection_delete': {   // {id, check: true} → o que implica; {id, confirm: nome} → apaga só registos: os ficheiros no MinIO e as anotações ficam
+        $cc = ai_ds_coll_ctx($pdo, (int)($in['id'] ?? 0), $uid, $isAdmin);
+        ai_pj_need($pdo, $cc['p'], 'edit_meta', $uid, 'collection_delete');
+        $cid = (int)$cc['c']['id'];
+        if (!empty($in['check'])) return ai_ds_coll_usage($pdo, $cid, $uid, $isAdmin);
+        if ((string)($in['confirm'] ?? '') !== $cc['c']['name']) ai_pj_fail(422, 'Escreve o nome da colecção para confirmar');
+        $pdo->beginTransaction();
+        try {
+            $u = ai_ds_coll_usage($pdo, $cid, $uid, $isAdmin);
+            if ($u['blocks']) ai_pj_fail(409, 'Não se pode apagar: ' . implode('; ', $u['blocks']));
+            $pdo->prepare("DELETE FROM aiimg_ds_members WHERE item_id IN (SELECT id FROM aiimg_items WHERE collection_id=?)")->execute([$cid]);   // só versões de trabalho (as publicadas impedem acima)
+            $pdo->prepare("DELETE FROM aiimg_items WHERE collection_id=?")->execute([$cid]);
+            if (function_exists('ai_ex_schema')) $pdo->prepare("DELETE FROM aiimg_ex_tags WHERE owner_kind='collection' AND owner_id=?")->execute([$cid]);
+            if (function_exists('ai_io_schema')) $pdo->prepare("UPDATE aiimg_io SET collection_name=COALESCE(collection_name, ?), collection_id=NULL WHERE collection_id=?")->execute([$cc['c']['name'], $cid]);   // o relatório fica; uma importação por aplicar cria a colecção de novo
+            $pdo->prepare("DELETE FROM aiimg_collections WHERE id=?")->execute([$cid]);
+            ai_pj_audit($pdo, $uid, $cc['p']['id'], 'collection.delete', "collection:$cid", ['name' => $cc['c']['name'], 'items' => $u['items'], 'drafts' => count($u['drafts']), 'files' => 'ficheiros no MinIO intactos']);
+            $pdo->commit();
+        } catch (Throwable $e) { if ($pdo->inTransaction()) $pdo->rollBack(); throw $e; }
+        return ['ok' => true, 'items' => $u['items']];
     }
     case 'dataset_save': {
         $did = (int)($in['id'] ?? 0);

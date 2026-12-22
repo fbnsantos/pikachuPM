@@ -287,6 +287,8 @@
       ${fld('mqtt', 'allow_anonymous', 'Permitir clientes anónimos (sem utilizador)', 'bool', {help: 'Os anónimos só acedem aos tópicos com regra "Anónimos" em Acessos.'})}
       <div class="col-12"><h6 class="mt-2 mb-0">TLS (opcional)</h6></div>
       <div class="col-12">${certBox()}</div>
+      ${fld('mqtt', 'port_tls', `Cifrar a porta MQTT principal (${esc(D.server.mqtt.port)}) com TLS`, 'bool', {help: 'Precisa de certificado. Esta porta deixa de aceitar ligações sem cifra: os clientes passam a usar <code>mqtts://</code> na mesma porta, com o nome que está no certificado.'})}
+      ${fld('mqtt', 'ws_tls', `Cifrar a porta WebSockets (${esc(D.server.mqtt.ws_port)}) com TLS`, 'bool', {help: 'Precisa de certificado. Os clientes passam a usar <code>wss://</code> na mesma porta; é o que os browsers exigem em páginas https (ex: ShellMQ).'})}
       ${fld('mqtt', 'tls_port', 'Porta MQTT/TLS (mqtts)', 'number', {col: 'col-sm-3', help: '0 = desligado (ex: 8883)'})}
       ${fld('mqtt', 'wss_port', 'Porta WebSockets/TLS (wss)', 'number', {col: 'col-sm-3', help: '0 = desligado (ex: 8084). Necessária para browsers em páginas https (ex: ShellMQ).'})}
       ${fld('mqtt', 'cafile', 'cafile', 'text', {col: 'col-sm-6', help: 'Só para exigir certificados de cliente; normalmente vazio.'})}
@@ -321,7 +323,7 @@
         ${a ? `<button type="button" class="btn btn-sm btn-outline-secondary" data-act="acme-renew" ${D.server.online ? '' : 'disabled'} title="certbot renew (só renova se faltarem menos de 30 dias)"><i class="bi bi-arrow-repeat"></i> Renovar</button>` : ''}
         <button type="button" class="btn btn-sm btn-outline-secondary" data-act="acme-off" title="Deixar de usar o Let's Encrypt"><i class="bi bi-x-lg"></i></button>
       </div>
-      ${!m.tls_port && !m.wss_port ? '<div class="small text-warning-emphasis mt-1">Nenhuma porta TLS activa — define a porta mqtts e/ou wss abaixo.</div>' : ''}
+      ${!m.tls_port && !m.wss_port && !m.port_tls && !m.ws_tls ? '<div class="small text-warning-emphasis mt-1">Nenhuma porta TLS activa — cifra a porta MQTT ou define a porta mqtts e/ou wss.</div>' : ''}
       <div id="bkOut" class="mt-2"></div></div>`;
   }
   function acmeForm() {
@@ -372,7 +374,7 @@
         <button type="button" class="btn btn-sm btn-outline-primary" data-act="cert-upload"><i class="bi bi-arrow-repeat"></i> Actualizar</button>
         <button type="button" class="btn btn-sm btn-outline-secondary" data-act="cert-del" title="O PK deixa de gerir o certificado (os ficheiros ficam no servidor)"><i class="bi bi-x-lg"></i></button>
       </div>
-      ${!m.tls_port && !m.wss_port ? '<div class="small text-warning-emphasis mt-1">Nenhuma porta TLS activa — define a porta mqtts e/ou wss abaixo.</div>' : ''}</div>`;
+      ${!m.tls_port && !m.wss_port && !m.port_tls && !m.ws_tls ? '<div class="small text-warning-emphasis mt-1">Nenhuma porta TLS activa — cifra a porta MQTT ou define a porta mqtts e/ou wss.</div>' : ''}</div>`;
   }
   function certForm() {
     const c = D.server.cert;
@@ -505,6 +507,9 @@
     document.querySelectorAll('#bkPane [data-sec]').forEach(el => {
       cfg[el.dataset.sec][el.dataset.k] = el.type === 'checkbox' ? el.checked : el.type === 'number' ? +el.value : el.value;
     });
+    const m = cfg.mqtt;
+    const enc = [m.port_tls && !s.mqtt.port_tls && `${m.port} (mqtts://)`, m.ws_enabled && m.ws_tls && !s.mqtt.ws_tls && `${m.ws_port} (wss://)`].filter(Boolean);
+    if (m.enabled && enc.length && !confirm(`Cifrar ${enc.length > 1 ? 'as portas' : 'a porta'} ${enc.join(' e ')}? Depois de aplicar, os clientes que ligam sem TLS deixam de conseguir ligar até serem reconfigurados.`)) return;
     try { await api('save_server', Object.assign({id: s.id}, cfg)); await openServer(s.id, true); flash('Guardado. Falta aplicar no servidor.'); } catch (e) { toastErr(e); }
   }
   function flash(t) {

@@ -16,10 +16,13 @@ try/finally para gravar um checkpoint — o SIGKILL chega ao fim do período de 
 O progresso vai para o stdout em linhas "##pk-progress {json}" (o monitor do trabalho lê-as); o resultado (dict JSON)
 fica em result_path.
 """
+import atexit
 import json
 import os
+import shutil
 import signal
 import sys
+import tempfile
 import time
 import traceback
 
@@ -129,6 +132,26 @@ def _write_result(path, result):
     os.replace(tmp, path)
 
 
+def _short_sockets():
+    """O multiprocessing cria sockets AF_UNIX em TMPDIR/pymp-XXXXXXXX/listener-XXXXXXXX (mais 32 caracteres) e o Linux só
+    aceita 107: com a pasta de trabalho em TMPDIR, o DataLoader do PyTorch falhava com "AF_UNIX path too long" e o treino
+    ficava parado. Só a pasta dos sockets passa para um sítio curto e privado (0700); os outros temporários ficam onde estavam."""
+    if len(os.fsencode(tempfile.gettempdir())) + 32 <= 100:
+        return
+    for base in ("/tmp", "/var/tmp", "/dev/shm"):
+        try:
+            d = tempfile.mkdtemp(prefix="pkmp-", dir=base)
+            break
+        except OSError:
+            continue
+    else:
+        return
+    pid = os.getpid()
+    atexit.register(lambda: os.getpid() == pid and shutil.rmtree(d, ignore_errors=True))
+    import multiprocessing.process as mp
+    mp.current_process()._config["tempdir"] = d   # é aqui que multiprocessing.util.get_temp_dir() a procura; os filhos herdam-na
+
+
 def main(spec_path):
     with open(spec_path) as f:
         spec = json.load(f)
@@ -141,6 +164,7 @@ def main(spec_path):
         ctx.stopping = True
         raise SystemExit(143)
     signal.signal(signal.SIGTERM, on_term)
+    _short_sockets()
     import importlib
     fn = getattr(importlib.import_module(spec["module"]), spec["function"])
     ctx.log("plugin %s (pacote %s %s, %s, %s)" % (spec.get("plugin"), spec.get("package"), spec.get("package_version"),

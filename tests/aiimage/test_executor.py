@@ -328,6 +328,31 @@ def main():
             ok(True, "sem Docker → recusado: %s" % e)
         print("(Docker indisponível aqui: execução real em contentor não testada)")
 
+    # ── sockets do multiprocessing com uma pasta de trabalho comprida (DataLoader do PyTorch) ──
+    d = os.path.join(T, "sock")
+    pk, wd = os.path.join(d, "pkg"), os.path.join(d, "w" * max(1, 77 - len(d) - 1))
+    os.makedirs(pk)
+    os.makedirs(wd)
+    with open(os.path.join(pk, "pksock.py"), "w") as f:
+        f.write("import multiprocessing as mp, os, stat, tempfile\n"
+                "from multiprocessing import resource_sharer, util\n"
+                "def child(q, fd):\n    q.put([util.get_temp_dir(), os.read(fd.detach(), 2).decode()])\n"
+                "def run(p, ctx):\n    out = {}\n    for m in ('fork', 'spawn'):\n        c = mp.get_context(m)\n        q = c.Queue()\n"
+                "        r, w = os.pipe()\n        os.write(w, b'ok')\n        k = c.Process(target=child, args=(q, resource_sharer.DupFd(r)))\n"
+                "        k.start()\n        out[m] = q.get(timeout=30)\n        k.join()\n"
+                "    t = util.get_temp_dir()\n    return dict(out, dir=t, mode=stat.S_IMODE(os.stat(t).st_mode), tmp=tempfile.gettempdir())\n")
+    with open(os.path.join(d, "s.json"), "w") as f:
+        json.dump({"module": "pksock", "function": "run", "package_dir": pk, "workdir": wd, "result_path": os.path.join(d, "r.json"), "params": {}}, f)
+    r = subprocess.run([sys.executable, "-I", os.path.join(A, "pkagent_runner.py"), os.path.join(d, "s.json")], env=dict(os.environ, TMPDIR=wd),
+                       stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True, timeout=120)
+    ok(r.returncode == 0, "sockets: o plugin corre com uma pasta de %d caracteres %s" % (len(wd), r.stdout[-300:] if r.returncode else ""))
+    if r.returncode == 0:
+        with open(os.path.join(d, "r.json")) as f:
+            res = json.load(f)
+        ok(len(wd) + 32 > 107 and res["dir"].startswith("/tmp/pkmp-") and res["mode"] == 0o700, "sockets numa pasta curta e privada: %s" % res["dir"])
+        ok(res["fork"] == res["spawn"] == [res["dir"], "ok"], "descritores passam entre processos (fork e spawn)")
+        ok(res["tmp"] == wd and not os.path.exists(res["dir"]), "os outros temporários ficam na pasta de trabalho e a dos sockets é apagada")
+
     # ── manutenção ──
     with boot.state_tx() as st_:
         st_["maintenance"] = {"on": True, "note": "teste"}

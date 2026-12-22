@@ -24,7 +24,7 @@ function bk_rand(int $bytes): string { return rtrim(strtr(base64_encode(random_b
 
 // ── Defaults e helpers de configuração ──────────────────────────
 function bk_mqtt_defaults(): array {
-    return ['enabled' => true, 'port' => 1883, 'bind' => '', 'ws_enabled' => true, 'ws_port' => 9001,
+    return ['enabled' => true, 'port' => 1883, 'port_tls' => false, 'bind' => '', 'ws_enabled' => true, 'ws_port' => 9001, 'ws_tls' => false,
             'allow_anonymous' => false, 'tls_port' => 0, 'wss_port' => 0, 'certfile' => '', 'keyfile' => '', 'cafile' => '',
             'conf_dir' => '/etc/mosquitto', 'service' => 'mosquitto', 'extra' => '',
             // Let's Encrypt pelo agente (certbot): domínios separados por espaço/vírgula; vazio = desligado
@@ -229,6 +229,21 @@ function bk_cert_paths(array $m): array {
     return [$m['certfile'] !== '' ? $m['certfile'] : "$dir/certs/server.crt", $m['keyfile'] !== '' ? $m['keyfile'] : "$dir/certs/server.key"];
 }
 
+// Motivo para não aceitar a cifra das portas MQTT (port_tls) e WebSockets (ws_tls), ou null. $hasCert = há certificado carregado no PK.
+function bk_mqtt_tls_error(array $m, bool $hasCert): ?string {
+    if (!$m['enabled']) return null;
+    $on = [];
+    if ($m['port_tls']) $on[] = ['port', 'tls_port', 'MQTT', '1883', '8883'];
+    if ($m['ws_enabled'] && $m['ws_tls']) $on[] = ['ws_port', 'wss_port', 'WebSockets', '9001', '8084'];
+    foreach ($on as [$k, $kt, $n, $def, $alt]) {
+        if (!$m[$k]) return "Define a porta $n (normalmente $def)";
+        if ($m[$kt] === $m[$k]) return "A porta {$m[$k]} já fica cifrada: põe a porta $n/TLS a 0 ou usa outra (ex: $alt)";
+        if (!$hasCert && !bk_acme_domains($m['acme_domains']) && ($m['certfile'] === '' || $m['keyfile'] === ''))
+            return "Para cifrar a porta {$m[$k]} é preciso um certificado: gera-o com o Let's Encrypt ou carrega um em MQTT → TLS";
+    }
+    return null;
+}
+
 // Nome/IP pelo qual os clientes chegam ao TURN (para os URLs turn:)
 function bk_turn_host(array $t, array $srv): string {
     if ($t['realm'] !== '') return $t['realm'];
@@ -298,12 +313,17 @@ function bk_bundle(PDO $pdo, array $srv): array {
         $c = $stamp . "per_listener_settings false\n";
         $c .= "allow_anonymous " . ($m['allow_anonymous'] ? 'true' : 'false') . "\n";
         $c .= "password_file $dir/pk_passwd\nacl_file $dir/pk_acl\n\n";
-        $c .= "listener {$m['port']}" . ($m['bind'] !== '' ? " {$m['bind']}" : '') . "\nprotocol mqtt\n\n";
-        if ($m['ws_enabled']) $c .= "listener {$m['ws_port']}" . ($m['bind'] !== '' ? " {$m['bind']}" : '') . "\nprotocol websockets\n\n";
         // TLS: com certificado carregado no PK os caminhos por omissão são <pasta>/certs/server.crt|key
         [$certfile, $keyfile] = $hasCert || $acmeDomains ? bk_cert_paths($m) : [$m['certfile'], $m['keyfile']];
-        if ($certfile && $keyfile) {
-            $tls = "certfile $certfile\nkeyfile $keyfile\n" . ($m['cafile'] ? "cafile {$m['cafile']}\n" : '');
+        $tls = $certfile && $keyfile ? "certfile $certfile\nkeyfile $keyfile\n" . ($m['cafile'] ? "cafile {$m['cafile']}\n" : '') : '';
+        // port_tls/ws_tls: a porta só existe cifrada; sem certificado não se abre (nunca volta a texto simples)
+        $main = [[$m['port'], 'mqtt', $m['port_tls']]];
+        if ($m['ws_enabled']) $main[] = [$m['ws_port'], 'websockets', $m['ws_tls']];
+        foreach ($main as [$port, $proto, $enc]) {
+            if ($enc && $tls === '') $c .= "# porta $port pedida com TLS mas sem certificado: não aberta\n\n";
+            else $c .= "listener $port" . ($m['bind'] !== '' ? " {$m['bind']}" : '') . "\nprotocol $proto\n" . ($enc ? $tls : '') . "\n";
+        }
+        if ($tls !== '') {
             if ($m['tls_port']) $c .= "listener {$m['tls_port']}" . ($m['bind'] !== '' ? " {$m['bind']}" : '') . "\nprotocol mqtt\n$tls\n";
             if ($m['wss_port']) $c .= "listener {$m['wss_port']}" . ($m['bind'] !== '' ? " {$m['bind']}" : '') . "\nprotocol websockets\n$tls\n";
         }

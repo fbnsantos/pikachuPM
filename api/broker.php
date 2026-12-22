@@ -367,6 +367,7 @@ switch ($action) {
         $name = trim((string)($in['name'] ?? $s['name']));
         if ($name === '') bk_err(400, 'Nome vazio');
         $mq = isset($in['mqtt']) ? json_encode(bk_clean_cfg((array)$in['mqtt'], bk_mqtt_defaults())) : $s['mqtt_json'];
+        if (isset($in['mqtt']) && ($e = bk_mqtt_tls_error(bk_cfg($mq, bk_mqtt_defaults()), !empty($s['cert_pem']) && !empty($s['cert_key_enc'])))) bk_err(400, $e);
         $wr = isset($in['webrtc']) ? json_encode(bk_clean_cfg((array)$in['webrtc'], bk_webrtc_defaults())) : $s['webrtc_json'];
         $tn = $s['turn_json'] ?? null;
         if (isset($in['turn'])) {
@@ -384,6 +385,7 @@ switch ($action) {
     }
     case 'apply': {
         $s = bk_server($pdo, (int)($in['id'] ?? 0), $uid, $isAdmin);
+        if ($e = bk_mqtt_tls_error(bk_cfg($s['mqtt_json'], bk_mqtt_defaults()), !empty($s['cert_pem']) && !empty($s['cert_key_enc']))) bk_err(409, $e);
         $pdo->prepare("UPDATE broker_servers SET config_rev=config_rev+1, dirty=0 WHERE id=?")->execute([$s['id']]);
         bk_json(['ok' => true, 'rev' => (int)$s['config_rev'] + 1]);
     }
@@ -443,7 +445,7 @@ switch ($action) {
         $m = bk_cfg($s['mqtt_json'], bk_mqtt_defaults());
         [$m['certfile'], $m['keyfile']] = bk_cert_paths($m);
         $note = '';
-        if (!$m['tls_port'] && !$m['wss_port']) { $m['tls_port'] = 8883; $note = ' Activada a porta MQTT/TLS 8883.'; }
+        if (!$m['tls_port'] && !$m['wss_port'] && !$m['port_tls'] && !$m['ws_tls']) { $m['tls_port'] = 8883; $note = ' Activada a porta MQTT/TLS 8883.'; }
         $m['acme_domains'] = '';   // certificado carregado substitui o Let's Encrypt
         $pdo->prepare("UPDATE broker_servers SET cert_pem=?, cert_key_enc=?, cert_set_at=NOW(), mqtt_json=?, dirty=1 WHERE id=?")
             ->execute([$cert, $enc, json_encode($m), $s['id']]);
@@ -472,7 +474,7 @@ switch ($action) {
                               'acme_webroot' => $method === 'webroot' ? $webroot : '', 'acme_staging' => !empty($in['staging'])]);
         [$m['certfile'], $m['keyfile']] = bk_cert_paths($m);
         $note = '';
-        if (!$m['tls_port'] && !$m['wss_port']) { $m['tls_port'] = 8883; $note = ' Activada a porta MQTT/TLS 8883.'; }
+        if (!$m['tls_port'] && !$m['wss_port'] && !$m['port_tls'] && !$m['ws_tls']) { $m['tls_port'] = 8883; $note = ' Activada a porta MQTT/TLS 8883.'; }
         $pdo->prepare("UPDATE broker_servers SET mqtt_json=?, cert_pem=NULL, cert_key_enc=NULL, cert_set_at=NULL, dirty=1 WHERE id=?")->execute([json_encode($m), $s['id']]);
         bk_json(['ok' => true, 'msg' => 'Guardado. Carrega em "Aplicar configuração": o agente pede o certificado e instala-o.' . $note]);
     }

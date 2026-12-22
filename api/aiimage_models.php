@@ -42,6 +42,7 @@ function ai_mr_schema(PDO $pdo): void {
                 sent_at TEXT NULL, updated_at TEXT NULL, ended_at TEXT NULL)",
             "CREATE INDEX IF NOT EXISTS idx_mr_cmds ON aiimg_mr_cmds (server_id, status, id)",
             "CREATE TABLE IF NOT EXISTS aiimg_mr_server (server_id INTEGER PRIMARY KEY, vram_budget_mb INT NULL, updated_by INT NULL, updated_at TEXT NULL)",
+            "CREATE TABLE IF NOT EXISTS aiimg_mr_fast (server_id INTEGER PRIMARY KEY, until_ts INT NOT NULL)",
         ] as $q) $pdo->exec($q);
         return;
     }
@@ -56,6 +57,7 @@ function ai_mr_schema(PDO $pdo): void {
         error VARCHAR(800) NULL, requested_by INT NULL, created_at DATETIME NOT NULL, sent_at DATETIME NULL, updated_at DATETIME NULL, ended_at DATETIME NULL,
         INDEX idx_srv (server_id, status, id)) $o");
     $pdo->exec("CREATE TABLE IF NOT EXISTS aiimg_mr_server (server_id INT NOT NULL PRIMARY KEY, vram_budget_mb INT NULL, updated_by INT NULL, updated_at DATETIME NULL) $o");
+    $pdo->exec("CREATE TABLE IF NOT EXISTS aiimg_mr_fast (server_id INT NOT NULL PRIMARY KEY, until_ts BIGINT NOT NULL) $o");   // schema 38
 }
 
 // ───────────────────────── validação do manifesto (puras) ─────────────────────────
@@ -255,6 +257,24 @@ function ai_mr_norm_report($r): ?array {
 }
 
 // ───────────────────────── heartbeat ─────────────────────────
+const AI_MR_BATCH = 24;       // inferências entregues e ainda por responder, por servidor (o agente relata no máximo 30 pedidos de cada vez)
+// Alguém está (ou vai estar já a seguir) a correr modelos neste servidor: contactos curtos durante $secs, senão cada resposta espera pelo heartbeat de 30 s.
+function ai_mr_warm(PDO $pdo, int $sid, int $secs): void {
+    $t = time() + $secs;
+    $st = $pdo->prepare('SELECT until_ts FROM aiimg_mr_fast WHERE server_id=?');
+    $st->execute([$sid]);
+    if ((int)$st->fetchColumn() < $t) $pdo->prepare('REPLACE INTO aiimg_mr_fast (server_id, until_ts) VALUES (?,?)')->execute([$sid, $t]);
+}
+function ai_mr_open_infer(PDO $pdo, int $sid, string $in): int {
+    $st = $pdo->prepare("SELECT COUNT(*) FROM aiimg_mr_cmds WHERE server_id=? AND status IN ($in) AND op='infer'");
+    $st->execute([$sid]);
+    return (int)$st->fetchColumn();
+}
+function ai_mr_is_fast(PDO $pdo, int $sid): bool {
+    $st = $pdo->prepare('SELECT until_ts FROM aiimg_mr_fast WHERE server_id=?');
+    $st->execute([$sid]);
+    return (int)$st->fetchColumn() > time() || ai_mr_open_infer($pdo, $sid, "'queued','sent','running'") > 0;
+}
 // Pedidos para o agente + relatórios dos que ele executou. $rep = relatório normalizado (ou null).
 function ai_mr_poll(PDO $pdo, array $s, ?array $rep, array &$res): void {
     $sid = (int)$s['id'];
@@ -293,10 +313,16 @@ function ai_mr_poll(PDO $pdo, array $s, ?array $rep, array &$res): void {
     $set = $pdo->prepare("SELECT vram_budget_mb FROM aiimg_mr_server WHERE server_id=?");
     $set->execute([$sid]);
     $res['model_settings'] = ['vram_budget_mb' => ($b = $set->fetchColumn()) ? (int)$b : null];
-    $q = $pdo->prepare("SELECT * FROM aiimg_mr_cmds WHERE server_id=? AND status='queued' ORDER BY id LIMIT 5");
+    // as inferências são rápidas e seguem em lote; as operações pesadas (instalar, carregar…) continuam a ir poucas de cada vez
+    $room = max(0, AI_MR_BATCH - ai_mr_open_infer($pdo, $sid, "'sent','running'"));
+    $q = $pdo->prepare("SELECT * FROM aiimg_mr_cmds WHERE server_id=? AND status='queued' ORDER BY id LIMIT 60");
     $q->execute([$sid]);
-    $out = [];
+    $out = []; $ops = 0;
+    $send = $pdo->prepare("UPDATE aiimg_mr_cmds SET status='sent', sent_at=?, attempts=attempts+1 WHERE id=? AND status='queued'");
     foreach ($q->fetchAll() as $c) {
+        if ($c['op'] === 'infer' ? $room-- <= 0 : $ops++ >= 5) continue;
+        $send->execute([$now, $c['id']]);
+        if (!$send->rowCount()) continue;   // o outro contacto do agente (agent_models) levou-o
         $item = ['id' => (int)$c['id'], 'op' => $c['op'], 'model' => $c['model_id'], 'version' => $c['version'],
                  'params' => $c['params_json'] ? (json_decode($c['params_json'], true) ?: new stdClass()) : new stdClass(),
                  'policy' => $c['policy_json'] ? json_decode($c['policy_json'], true) : null];
@@ -305,9 +331,10 @@ function ai_mr_poll(PDO $pdo, array $s, ?array $rep, array &$res): void {
             if ($v && $v['status'] === 'approved' && $v['signature']) { $item['manifest'] = $v['signed_text']; $item['signature'] = $v['signature']; }
         }
         $out[] = $item;
-        $pdo->prepare("UPDATE aiimg_mr_cmds SET status='sent', sent_at=?, attempts=attempts+1 WHERE id=? AND status='queued'")->execute([$now, $c['id']]);
     }
-    if ($out) { $res['model_cmds'] = $out; $res['interval'] = min($res['interval'] ?? 30, 5); }
+    if ($out) $res['model_cmds'] = $out;
+    $res['model_fast'] = ai_mr_is_fast($pdo, $sid);   // agente 2.9.3+: passa a perguntar por agent_models de segundo a segundo
+    if ($out || $res['model_fast']) $res['interval'] = min($res['interval'] ?? 30, 5);
 }
 
 // ───────────────────────── API web ─────────────────────────
@@ -467,6 +494,7 @@ function ai_mr_api(PDO $pdo, string $action, string $method, int $uid, bool $isA
         $pdo->prepare("INSERT INTO aiimg_mr_cmds (server_id, model_id, version, op, params_json, policy_json, status, requested_by, created_at) VALUES (?,?,?,?,?,?,'queued',?,?)")
             ->execute([$s['id'], $mid, $ver, $op, ai_mr_json($params ?: new stdClass()), $policy ? ai_mr_json($policy) : null, $uid, $now]);
         $id = (int)$pdo->lastInsertId();
+        if ($infer) ai_mr_warm($pdo, (int)$s['id'], 60);   // o pedido seguinte da mesma pessoa não espera 30 s
         if (!$infer) ai_history($pdo, (int)$s['id'], 'model', null, null, "modelo $mid $ver: $op (pedido #$id)");
         return ['ok' => true, 'id' => $id];
     }

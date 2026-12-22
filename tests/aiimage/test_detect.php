@@ -107,6 +107,14 @@ $run(RES, 2); $answer(['truncated' => true]); $id = $pdo->query('SELECT uuid FRO
 ok(str_contains((string)call(RES, 'dt_poll', ['run_id' => $id])[1]['error'], 'demasiadas'), 'resultado cortado é um erro, não uma imagem vazia');
 $run(RES, 2); $id = $pdo->query('SELECT uuid FROM aiimg_dt_runs ORDER BY id DESC LIMIT 1')->fetchColumn();
 ok(call(RES, 'dt_cancel', ['run_id' => $id])[1]['status'] === 'cancelled' && $n("SELECT COUNT(*) FROM aiimg_mr_cmds WHERE status='queued'") === 0, 'cancelar tira o pedido da fila');
+$pdo->exec('DELETE FROM aiimg_mr_fast');
+ok(call(RES, 'dt_warm', ['version_id' => $V, 'server_id' => 1])[0] === 200 && ai_mr_is_fast($pdo, 1), 'abrir o painel avisa o servidor');
+ok(call(RES, 'dt_warm', ['version_id' => $V, 'server_id' => 999])[0] === 403 && call(ANN, 'dt_warm', ['version_id' => $V, 'server_id' => 1])[0] === 403 && call(VIEW, 'dt_warm', ['version_id' => $V, 'server_id' => 1])[0] === 403, 'mas só quem o pode usar');
+$ids = array_map(fn($i) => $run(RES, $i)[1]['run_id'], [3, 4]); $answer(['output' => ['detections' => $dets]]); $ids[] = $run(RES, 5)[1]['run_id'];
+$p = call(RES, 'dt_poll', ['run_ids' => implode(',', $ids) . ',nada'])[1]['runs'];
+ok(array_column($p, 'status') === ['done', 'done', 'queued', 'failed'] && count($p[1]['detections']) === 3 && $p[0]['run_id'] === $ids[0], 'uma só pergunta por várias imagens', json_encode($p));
+ok(call(ANN, 'dt_poll', ['run_ids' => $ids[0]])[1]['runs'][0]['status'] === 'failed', 'nem assim se vêem os pedidos dos outros');
+call(RES, 'dt_cancel', ['run_id' => $ids[2]]);
 foreach (range(1, AI_DT_OPEN_RUNS) as $i) $run(RES, 3);
 ok($run(RES, 3)[0] === 429, 'há um limite de pedidos por resolver');
 $answer(['output' => ['detections' => []]]);

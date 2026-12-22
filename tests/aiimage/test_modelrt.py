@@ -14,6 +14,7 @@ import shutil
 import signal
 import sys
 import tempfile
+import threading
 import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -343,6 +344,51 @@ def main():
     ok(r["status"] == "done" and r["result"]["output"]["mean"] == [20.0, 30.0, 40.0], "imagem do ai-raw: descarregada para o modelo e processada " + str(r.get("error") or r["result"]["output"]))
     r = cmd("infer", mc, {"task": "other", "inputs": {"image": {"path": "/etc/passwd"}}})
     ok(r["status"] == "failed", "caminho local arbitrário nunca é aceite como imagem (%s)" % r.get("error"))
+
+    # ── imagens antigas saem do disco enquanto o modelo fica carregado ──
+    wd = rt._wd("demo-color@1.0")
+    img = os.path.join(wd, "in", sha)
+    rt._trim_inputs(wd, time.time())
+    ok(os.path.exists(img), "imagem recente fica")
+    os.utime(img, (1, 1))
+    rt._trim_inputs(wd, time.time())
+    ok(not os.path.exists(img), "imagem antiga é apagada (volta a descarregar-se se for precisa)")
+
+    # ── via rápida: pedidos e resultados sem esperar pelo heartbeat ──
+    import pkagent_comm
+    for n in os.listdir(rt._p("cmds")):
+        os.unlink(rt._p("cmds", n))
+    calls, got, text = [], {}, json.dumps({"product": rt.PRODUCT, "model": manifest("demo-text", "1.3")})
+
+    class FakeApi:
+        url = "sim"
+        fail = False
+
+        def post(self, action, body, timeout=30, raw=False):
+            calls.append((time.time(), action))
+            if self.fail:
+                raise RuntimeError("HTTP 400 Acção desconhecida")
+            for c in body["cmds"]:
+                if c["status"] != "running":
+                    got[c["id"]] = c
+            new = [{"id": 9000 + i, "op": "infer", "model": "demo-text", "version": "1.3", "manifest": text, "params": {"task": "text", "inputs": {"text": "olá"}}} for i in range(20)] if len(calls) == 1 else []
+            return {"ok": True, "model_ack": list(got), "model_cmds": new, "model_fast": len(got) < 20}
+    ag = pkagent_comm.Agent({"api_url": "sim", "token": "t", "release_pubkey": ""})
+    ag.api = FakeApi()
+    orig_v, rt.verify_signed = rt.verify_signed, lambda t, s, k: rt.norm_manifest(json.loads(t)["model"])
+    threading.Thread(target=ag.fast_loop, daemon=True).start()
+    time.sleep(0.5)
+    ok(not calls, "em repouso a via rápida não contacta o PK")
+    t0 = time.time()
+    ag.fast.set()
+    wait(lambda: len(got) == 20 and not ag.fast.is_set(), 20, "20 inferências pedidas em lote e devolvidas")
+    ok(all(c["status"] == "done" for c in got.values()) and {a for _t, a in calls} == {"agent_models"}, "em %.1f s e %d contactos: %s" % (time.time() - t0, len(calls), sorted({str(c["error"]) for c in got.values()})))
+    ok(not os.listdir(rt._p("cmds")), "os resultados confirmados são esquecidos")
+    ag.api.fail = True
+    ag.fast.set()
+    ok(wait(lambda: not ag.fast.is_set(), 5, "PK sem agent_models: desliga-se e fica o heartbeat"), "sem insistir")
+    ag.stop.set()
+    rt.verify_signed = orig_v
 
     # ── importar pesos para o MinIO ──
     os.makedirs(os.path.join(pkagent_storage.area("models"), "_import", "meu"))

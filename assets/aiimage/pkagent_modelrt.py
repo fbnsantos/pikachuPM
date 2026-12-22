@@ -72,6 +72,8 @@ class ManifestError(ValueError):
 _lock = threading.RLock()
 _mlocks = {}
 _threads = {"sem": threading.Semaphore(3)}
+finished = threading.Event()      # acabou um comando: a via rápida relata-o já (pkagent_comm.Agent.fast_loop)
+_recv = threading.Lock()          # o heartbeat e a via rápida podem trazer pedidos ao mesmo tempo
 _ctx = {"gpus": None, "cfg": None, "started": False, "client": None}
 
 
@@ -347,11 +349,12 @@ def receive(cmds, pubkey):
             cid = int(o.get("id"))
         except (TypeError, ValueError):
             continue
-        if _cmd_load(cid):
-            continue
-        c = {"id": cid, "op": o.get("op"), "model": o.get("model"), "version": o.get("version"), "status": "running",
-             "received": int(time.time()), "acked": False}
-        _cmd_save(c)
+        with _recv:
+            if _cmd_load(cid):
+                continue
+            c = {"id": cid, "op": o.get("op"), "model": o.get("model"), "version": o.get("version"), "status": "running",
+                 "received": int(time.time()), "acked": False}
+            _cmd_save(c)
         try:
             if o.get("op") not in OPS:
                 raise ModelError("operação desconhecida")
@@ -388,6 +391,7 @@ def _run(c, o, man):
     finally:
         if heavy:
             _threads["sem"].release()
+        finished.set()
 
 
 def _cap(res):
@@ -975,6 +979,8 @@ def _stage_images(schema, value, wd, cid=None):
         if not os.path.exists(dest):
             key = "sha256/%s/%s/%s" % (sha[:2], sha[2:4], sha)
             pkagent_objstore.download(_client(), dest, bucket="ai-raw", key=key, sha256=sha)
+        else:
+            os.utime(dest)      # em uso: _trim_inputs não lhe toca
         value.pop("path", None)
         value["path"] = rel
     elif t == "object" and isinstance(value, dict):
@@ -1104,6 +1110,8 @@ def _supervise(key, m, now):
              inflight=s.get("inflight", 0), **({"last_used": s["last_used"]} if s.get("last_used") and s["last_used"] > (m.get("last_used") or 0) else {}))
         idle_for = now - (max(m.get("last_used") or 0, s.get("last_used") or 0) or m.get("loaded_at") or now)
         busy = s.get("inflight", 0) > 0 or (m.get("inflight") or 0) > 0
+        if not busy:
+            _trim_inputs(_wd(key), now)
         if pol["idle_unload_s"] and not pol["keep_loaded"] and not m.get("pinned") and not busy and idle_for > pol["idle_unload_s"]:
             _unload(key, reason="idle")
         elif pol["max_requests"] and (s.get("requests") or 0) >= pol["max_requests"] and not busy:
@@ -1114,6 +1122,18 @@ def _supervise(key, m, now):
             _reload(key, mid, ver, "%d erros seguidos" % s["consecutive_errors"])
     finally:
         _mlock(key).release()
+
+
+def _trim_inputs(wd, now, keep_s=600):
+    """Imagens descarregadas para o modelo: uma série de milhares não pode encher o disco enquanto ele fica carregado."""
+    d = os.path.join(wd, "in")
+    try:
+        for n in os.listdir(d):
+            p = os.path.join(d, n)
+            if now - os.path.getmtime(p) > keep_s:
+                os.unlink(p)
+    except OSError:
+        pass
 
 
 def _reload(key, mid, ver, why):
@@ -1256,6 +1276,20 @@ def model_jobs():
     return {m["jid"] for m in _state()["models"].values() if m.get("jid")}
 
 
+def cmds_report():
+    """Comandos por confirmar pelo PK (no máximo 30): primeiro os acabados, que têm alguém à espera."""
+    cmds = []
+    cdir = _p("cmds")
+    for n in os.listdir(cdir) if os.path.isdir(cdir) else []:
+        try:
+            c = _cmd_load(int(n.split(".")[0]))
+        except ValueError:
+            continue
+        if c:
+            cmds.append({k: c.get(k) for k in ("id", "op", "model", "version", "status", "progress", "result", "error", "ended")})
+    return sorted(cmds, key=lambda c: (c["status"] == "running", c["id"]))[:30]
+
+
 def report():
     st = _state()
     items = []
@@ -1273,17 +1307,8 @@ def report():
                       "inflight": m.get("inflight") or 0, "last_used": m.get("last_used"), "loaded_at": m.get("loaded_at"), "load_s": m.get("load_s"),
                       "error": m.get("error"), "verified_at": m.get("verified_at"), "verify_ok": m.get("verify_ok"), "installed_at": m.get("installed_at"),
                       "size": m.get("size"), "policy": m.get("policy"), "job": m.get("jid"), "stop_reason": m.get("stop_reason")})
-    cmds = []
-    cdir = _p("cmds")
-    for n in sorted(os.listdir(cdir))[-30:] if os.path.isdir(cdir) else []:
-        try:
-            c = _cmd_load(int(n.split(".")[0]))
-        except ValueError:
-            continue
-        if c:
-            cmds.append({k: c.get(k) for k in ("id", "op", "model", "version", "status", "progress", "result", "error", "ended")})
     gp = _gpus()
-    return {"models": items, "cmds": cmds, "budget_mb": (st.get("settings") or {}).get("vram_budget_mb"),
+    return {"models": items, "cmds": cmds_report(), "budget_mb": (st.get("settings") or {}).get("vram_budget_mb"),
             "gpus": [{"i": i, "total": g.get("mem_total"), "used": g.get("mem_used")} for i, g in enumerate(gp)],
             "docker": pkagent_executor.docker_info().get("ok") if shutil.which("docker") else False}
 

@@ -114,6 +114,24 @@ $res = ['interval' => 30];
 ai_mr_poll($pdo, $s, ['models' => [], 'cmds' => [], 'gpus' => [], 'budget_mb' => null, 'docker' => false], $res);
 ok($pdo->query("SELECT status FROM aiimg_mr_cmds WHERE id=$lid")->fetchColumn() === 'failed', 'pedido nunca confirmado falha ao fim de 3 tentativas');
 
+// ── lotes de inferência e contactos curtos ──
+$q1 = fn(string $s) => $pdo->query($s)->fetchColumn();
+$rep = fn(array $c = []) => ai_mr_norm_report(['models' => [], 'cmds' => $c]);
+$pdo->exec('DELETE FROM aiimg_mr_cmds'); $pdo->exec('DELETE FROM aiimg_mr_fast');
+$beat = function (array $c = []) use ($pdo, $s, $rep) { $r = ['interval' => 30]; ai_mr_poll($pdo, $s, $rep($c), $r); return $r; };
+$r = $beat(); ok(!$r['model_fast'] && $r['interval'] === 30, 'em repouso o agente continua a vir de 30 em 30 s');
+for ($i = 0; $i < 30; $i++) call(RES, 'mr_cmd', ['server_id' => 1, 'op' => 'infer', 'model_id' => 'demo-text', 'version' => '1.0', 'params' => ['inputs' => ['text' => 'a']]]);
+for ($i = 0; $i < 3; $i++) $pdo->exec("INSERT INTO aiimg_mr_cmds (server_id, model_id, version, op, status, created_at) VALUES (1, 'm$i', '1.0', 'verify', 'queued', '2026-01-01 00:00:00')");
+$r = $beat(); $ops = array_count_values(array_column($r['model_cmds'], 'op'));
+ok($ops === ['infer' => AI_MR_BATCH, 'verify' => 3] && $r['model_fast'] && $r['interval'] === 5, 'as inferências seguem em lote e não atrasam as outras operações', json_encode($ops));
+$r2 = $beat(); ok(empty($r2['model_cmds']) && $r2['model_fast'], 'não entrega mais do que o agente consegue relatar, nem repete');
+$r2 = $beat(array_map(fn($c) => ['id' => $c['id'], 'status' => 'done', 'result' => []], array_slice($r['model_cmds'], 0, 10)));
+ok(count($r2['model_ack']) === 10 && count($r2['model_cmds']) === 30 - AI_MR_BATCH, 'cada resultado abre lugar ao pedido seguinte');
+$pdo->exec("UPDATE aiimg_mr_cmds SET status='done'");
+$r = $beat(); ok($r['model_fast'] && $r['interval'] === 5, 'acabado o lote, o agente volta depressa: vem aí o seguinte');
+$pdo->exec('UPDATE aiimg_mr_fast SET until_ts=1'); $r = $beat(); ok(!$r['model_fast'] && $r['interval'] === 30, 'sem pedidos há um minuto, volta aos 30 s');
+ai_mr_warm($pdo, 1, 120); ai_mr_warm($pdo, 1, 5); ok($q1('SELECT until_ts FROM aiimg_mr_fast WHERE server_id=1') > time() + 100, 'um aviso curto não encurta um longo');
+
 // ── retirar / orçamento ──
 call(ADMIN, 'mr_retire', ['model_id' => 'demo-text', 'version' => '1.0']);
 fails(fn() => call(OWNER, 'mr_cmd', ['server_id' => 1, 'op' => 'load', 'model_id' => 'demo-text', 'version' => '1.0']), 409, 'versão retirada não se carrega');

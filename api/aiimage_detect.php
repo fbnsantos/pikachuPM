@@ -3,15 +3,16 @@
 // O PK NUNCA corre o modelo: cria pedidos de inferência do Model Runtime (aiimg_mr_cmds, tarefa `detect`) e lê o resultado. Não precisa de pacotes nem de agentes novos.
 //   dt_models   GET   ?version_id → detectores guardados (também os que ainda não servem, com o motivo), servidores e as classes que cada modelo treinado conhece
 //   dt_run      POST  {version_id, sha256, server_id, model_id, version} → {run_id}
-//   dt_poll     GET   ?run_id → {status, detections[] (ainda NÃO gravadas), map, image}
+//   dt_warm     POST  {version_id, server_id} → avisa o servidor de que vêm aí pedidos (deixa de esperar pelo heartbeat de 30 s)
+//   dt_poll     GET   ?run_id → {status, detections[] (ainda NÃO gravadas), map, image}; ?run_ids=a,b,… → {runs[]} (uma série pergunta por todas de uma vez)
 //   dt_cancel   POST  {run_id}
 //   dt_commit   POST  {run_id, map{etiqueta: classe|null}, min_conf, ids?, width?, height?} → grava como PROPOSTAS (origin model, status pending) com an_put
 // Regras: nunca se valida sozinho (só uma pessoa com «rever», an_review); as etiquetas do modelo só passam a classes do dataset por uma correspondência explícita ou de nome igual,
 // e a etiqueta original fica em attributes.dt_label; não se repete o que já está anotado, proposto ou rejeitado no mesmo sítio; o PK nunca confia no agente. Nada se apaga.
 
-const AI_DT_ACTIONS = ['dt_models', 'dt_run', 'dt_poll', 'dt_cancel', 'dt_commit'];
+const AI_DT_ACTIONS = ['dt_models', 'dt_warm', 'dt_run', 'dt_poll', 'dt_cancel', 'dt_commit'];
 const AI_DT_GET = ['dt_models', 'dt_poll'];
-const AI_DT_OPEN_RUNS = 8;
+const AI_DT_OPEN_RUNS = 24;     // uma série segue em lote: com poucos pedidos de cada vez, o servidor passa o tempo à espera do PK
 const AI_DT_MAX = 300;
 const AI_DT_CONF = 0.05;        // o servidor devolve a partir daqui; o limiar escolhido aplica-se depois, sem voltar a correr
 const AI_DT_SAME_IOU = 0.7;     // a partir daqui é o mesmo objecto
@@ -153,6 +154,14 @@ function ai_dt_api(PDO $pdo, string $action, string $method, int $uid, bool $isA
         }
         return ['models' => $models, 'servers' => $servers, 'tools' => array_keys($tools), 'is_admin' => $isAdmin];
     }
+    case 'dt_warm': {
+        $S = ai_md_scope($pdo, ['version_id' => (int)($P['version_id'] ?? 0)], $uid, $isAdmin);
+        ai_md_need($pdo, $S, 'annotate', $uid, 'dt_warm');
+        $s = ai_pj_row($pdo, 'SELECT * FROM aiimg_servers WHERE id=? AND token_hash IS NOT NULL', [(int)($P['server_id'] ?? 0)]);
+        if (!$s || !ai_mr_can_infer($pdo, $s, $uid, $isAdmin)) ai_pj_fail(403, 'Não podes usar este servidor');
+        ai_mr_warm($pdo, (int)$s['id'], 120);
+        return ['ok' => true];
+    }
     case 'dt_run': {
         [$S, $it] = ai_as_scope($pdo, $P, $uid, $isAdmin, 'annotate');
         if (!ai_an_classes($S['c']['d'])) ai_pj_fail(422, 'A ontologia do dataset não tem classes');
@@ -171,13 +180,21 @@ function ai_dt_api(PDO $pdo, string $action, string $method, int $uid, bool $isA
         if (isset($props['conf'])) $inputs['conf'] = AI_DT_CONF;
         if (isset($props['max_results'])) $inputs['max_results'] = min(AI_DT_MAX, (int)($props['max_results']['max'] ?? AI_DT_MAX));
         $r = ai_mr_api($pdo, 'mr_cmd', 'POST', $uid, $isAdmin, ['op' => 'infer', 'server_id' => (int)($P['server_id'] ?? 0), 'model_id' => $mid, 'version' => $ver,
-                       'params' => ['task' => 'detect', 'inputs' => $inputs, 'auto_load' => true, 'timeout' => 300]], [], $names);   // confirma também quem pode usar o servidor
+                       'params' => ['task' => 'detect', 'inputs' => $inputs, 'auto_load' => true, 'timeout' => 600]], [], $names);   // confirma também quem pode usar o servidor
         $uuid = ai_io_uuid();
         $pdo->prepare("INSERT INTO aiimg_dt_runs (uuid, user_id, dataset_id, version_id, image_sha, server_id, model_id, model_version, cmd_id, status, created_at) VALUES (?,?,?,?,?,?,?,?,?,'queued',?)")
             ->execute([$uuid, $uid, (int)$S['dataset_id'], (int)$S['id'], $it['sha256'], (int)$P['server_id'], $mid, $ver, (int)$r['id'], $now]);
         return ['ok' => true, 'run_id' => $uuid];
     }
     case 'dt_poll': {
+        if (isset($P['run_ids'])) {
+            $o = [];
+            foreach (array_slice(array_unique(explode(',', (string)$P['run_ids'])), 0, AI_DT_OPEN_RUNS) as $id) {
+                try { $o[] = ai_dt_api($pdo, 'dt_poll', 'GET', $uid, $isAdmin, $names, [], ['run_id' => $id], $deps); }
+                catch (AiPjError $e) { $o[] = ['run_id' => $id, 'status' => 'failed', 'error' => $e->getMessage()]; }
+            }
+            return ['runs' => $o];
+        }
         $run = ai_dt_settle($pdo, ai_dt_run($pdo, (string)($P['run_id'] ?? ''), $uid, $isAdmin));
         $o = ['run_id' => $run['uuid'], 'status' => $run['status'], 'error' => $run['error']];
         if ($run['status'] === 'queued') $o['cmd'] = ai_pj_row($pdo, 'SELECT status, progress FROM aiimg_mr_cmds WHERE id=?', [(int)$run['cmd_id']]);

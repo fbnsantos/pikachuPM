@@ -53,6 +53,7 @@ class Agent:
         self.metrics = pkagent_monitor.Metrics()
         self.inventory = pkagent_inventory.Inventory(self.metrics.gpu)
         self.stop = threading.Event()
+        self.fast = threading.Event()   # o PK tem alguém a correr modelos aqui: via rápida ligada
         self.delta = False     # o PK aceita digests em vez das partes completas
         self.sent = {}         # parte → digest que o PK já tem
         self.last_recover = 0
@@ -150,6 +151,8 @@ class Agent:
             pkagent_modelrt.ack(r["model_ack"])
         if r.get("model_cmds"):
             pkagent_modelrt.receive(r["model_cmds"], self.cfg.get("release_pubkey"))
+        if r.get("model_fast"):
+            self.fast.set()
         if r.get("install_ack"):
             pkagent_recipes.ack(r["install_ack"])
         if r.get("installs"):
@@ -165,6 +168,28 @@ class Agent:
             pkagent_djobs.receive(r["job_offers"], self.metrics.gpus(), self.cfg)
         if r.get("release"):
             pkagent_updates.handle_offer(self.api, self.cfg, r["release"], busy)
+
+    def fast_loop(self):
+        """Via rápida dos modelos: enquanto o PK disser que há quem espere por inferências, troca só pedidos e resultados
+        (agent_models), de segundo a segundo ou mal um acabe. O heartbeat normal continua igual; em repouso isto não corre."""
+        while not self.stop.is_set():
+            if not self.fast.wait(5):
+                continue
+            pkagent_modelrt.finished.clear()
+            try:
+                r = self.api.post("agent_models", {"cmds": pkagent_modelrt.cmds_report()})
+                if r.get("model_ack"):
+                    pkagent_modelrt.ack(r["model_ack"])
+                if r.get("model_cmds"):
+                    pkagent_modelrt.receive(r["model_cmds"], self.cfg.get("release_pubkey"))
+                if not r.get("model_fast"):
+                    self.fast.clear()
+                    continue
+            except Exception:   # sem ligação, revogado ou PK antigo: o heartbeat trata disso e volta a ligar a via rápida
+                self.fast.clear()
+                continue
+            self.stop.wait(0.2)                       # junta os que acabam quase ao mesmo tempo
+            pkagent_modelrt.finished.wait(0.8)
 
     def recover(self):
         """Trabalhos cujo monitor terminou (reinício do servidor, OOM, kill): retoma o monitor do processo que
@@ -182,6 +207,7 @@ class Agent:
         pkagent_storage.ensure_dirs()
         self.recover()
         pkagent_modelrt.start(self.cfg, self.metrics.gpus)
+        threading.Thread(target=self.fast_loop, daemon=True, name="modelfast").start()
         interval, backoff = 5, 5
         ppid = os.getppid()
         while not self.stop.wait(interval):

@@ -5,7 +5,7 @@
 (function () {
   'use strict';
   const A = window.AIIMG, esc = A.esc;
-  const PAR = 4, GREY = '#adb5bd', TOOLS = {gd: 'Grounding DINO', sam: 'SAM 3'};
+  const PAR = 20, GREY = '#adb5bd', TOOLS = {gd: 'Grounding DINO', sam: 'SAM 3'};
   let H = null, S = null;
   const sleep = t => new Promise(r => setTimeout(r, t));
   const lsKey = () => 'aiDT:' + (H.img()?.dataset?.id ?? '0');
@@ -129,7 +129,7 @@
     if (t.id === 'dtModel') {
       if (t.value.startsWith('tool:')) return H.setTool(t.value.slice(5));
       S.model = t.value; clearGhosts(); S.info = ''; pickServer(false); if (cur()?.map) learn(cur().map);
-    } else if (t.id === 'dtSrv') S.server = +t.value;
+    } else if (t.id === 'dtSrv') { S.server = +t.value; warm(); }
     else if (t.id === 'dtN') { S.n = t.value; return; }
     else if (t.id === 'dtRedo') { S.redo = t.checked; return; }
     else if (t.dataset.map != null) { (S.maps[S.model] = S.maps[S.model] || {})[t.dataset.map] = t.value === '' ? null : +t.value; }
@@ -169,6 +169,33 @@
     if (S === s) { s.inst = null; if (s.open) draw(); }
   }
 
+  // Uma só pergunta ao PK por todas as imagens à espera (uma série tem até PAR em simultâneo)
+  const waiting = new Map();   // run_id → {res, rej}
+  let polling = false;
+  async function pollAll() {
+    if (polling) return;
+    polling = true;
+    for (let i = 0, fails = 0; waiting.size; i++) {
+      await sleep(i < 4 ? 400 : 900);
+      const ids = [...waiting.keys()].slice(0, 24);
+      if (!ids.length) break;
+      try {
+        const r = await A.api('dt_poll', null, {run_ids: ids.join(',')});
+        fails = 0;
+        for (const q of r.runs) { const w = waiting.get(q.run_id); if (w) { waiting.delete(q.run_id); w.res(q); } }
+      } catch (e) { if (++fails >= 3) { for (const w of waiting.values()) w.rej(e); waiting.clear(); } }
+      await sleep(0);   // quem ainda espera volta a inscrever-se antes da próxima volta
+    }
+    polling = false;
+  }
+  const ask = id => new Promise((res, rej) => { waiting.set(id, {res, rej}); pollAll(); });
+  // grava poucas imagens de cada vez: a gravação é trabalho do PK, não do servidor GPU
+  let saving = 0; const line = [];
+  async function slot(fn) {
+    if (saving >= 4) await new Promise(r => line.push(r)); else saving++;
+    try { return await fn(); } finally { const n = line.shift(); if (n) n(); else saving--; }
+  }
+
   // ── correr numa imagem: pede, espera e devolve o resultado (null = já não interessa) ──
   async function infer(sha, version, m, server, alive, tick) {
     let r;
@@ -178,10 +205,9 @@
     }
     tick.started?.(r.run_id);
     const t0 = Date.now();
-    for (let i = 0; Date.now() - t0 < 1800e3; i++) {
+    while (Date.now() - t0 < 1800e3) {
       if (!alive()) { A.api('dt_cancel', {run_id: r.run_id}).catch(() => {}); return null; }
-      await sleep(i < 4 ? 500 : 1200);
-      const q = await A.api('dt_poll', null, {run_id: r.run_id});
+      const q = await ask(r.run_id);
       if (q.status === 'queued') { tick.progress?.(q, Math.round((Date.now() - t0) / 1000)); continue; }
       if (q.status === 'failed') throw new Error(q.error || 'falhou');
       return q.status === 'done' ? q : null;
@@ -256,6 +282,7 @@
     const M = S.multi;
     if (!M) return '<span class="ai-meta">Grava logo as propostas de cada imagem.</span>';
     return `${M.on ? '<span class="spinner-border spinner-border-sm"></span> ' : ''}${M.on ? '' : `<b>${esc(M.end || 'terminado')}</b>: `}${M.done}${M.want ? ' de ' + M.want : ''} imagens · ${M.saved} propostas${M.none ? ` · ${M.none} sem propostas novas` : ''}${M.skipped ? ` · ${M.skipped} já anotadas (saltadas)` : ''}${M.err ? ` · <span class="text-danger">${M.err} com erro${M.msg ? ': ' + esc(M.msg) : ''}</span>` : ''}
+      ${M.secs ? ` · ${M.secs} s` : ''}
       ${M.unmapped.size ? `<div class="ai-meta">ignorado por não ter classe: ${esc([...M.unmapped].slice(0, 6).join(', '))}</div>` : ''}${M.on ? '<div class="ai-meta">Podes continuar a trabalhar, mas mantém esta página aberta.</div>' : ''}`;
   }
   const drawMulti = () => { const x = S?.panel?.querySelector('#dtMulti'); if (x) x.innerHTML = multiText(); };
@@ -288,6 +315,7 @@
       return null;
     }));
     draw();
+    const t0 = Date.now();
     const work = async () => {
       for (let it; alive() && (it = await next());) {
         try {
@@ -298,7 +326,7 @@
           for (const d of q.detections) if (d.score >= cfg.conf && map[d.label] == null) M.unmapped.add(d.label);
           const open = H.img()?.image.sha256 === it.sha256;
           if (open) await H.flush();   // o que estiver por gravar nesta imagem vai primeiro
-          const r = await A.api('dt_commit', {run_id: q.run_id, map, min_conf: cfg.conf, width: dim.width, height: dim.height});
+          const r = await slot(() => A.api('dt_commit', {run_id: q.run_id, map, min_conf: cfg.conf, width: dim.width, height: dim.height}));
           M.done++; M.row = 0; M.saved += r.saved.length;
           if (r.saved.length) { H.mark(it.sha256); if (S === s && open && H.img()?.image.sha256 === it.sha256) await H.reload(); } else M.none++;
         } catch (e) {
@@ -309,7 +337,7 @@
       }
     };
     await Promise.all(Array.from({length: PAR}, work));
-    M.on = false;
+    M.on = false; M.secs = Math.round((Date.now() - t0) / 1000);
     if (S !== s) return;
     if (S.open) draw();
   }
@@ -327,8 +355,10 @@
     if (S.ds !== H.img()?.dataset.id) { S.data = null; loadPrefs(); }
     draw();
     if (!S.inst) await loadModels();   // sempre: um modelo pode ter sido aprovado ou instalado entretanto
-    if (S?.open) draw();
+    if (S?.open) { draw(); warm(); }
   }
+  // o servidor escolhido fica atento: o primeiro pedido não espera pelo heartbeat de 30 s
+  const warm = () => { const v = H.img()?.dataset.version_id; if (v && S.server && srv()?.online) A.api('dt_warm', {version_id: v, server_id: S.server}).catch(() => {}); };
   function stop() {   // a série continua com o painel fechado
     if (!S) return;
     S.open = false;

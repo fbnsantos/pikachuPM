@@ -637,7 +637,7 @@ try {
 
 // ── Schema ───────────────────────────────────────────────────────
 // Só corre quando AI_SCHEMA muda (sobe-o ao alterar tabelas/colunas abaixo); o normal é uma consulta por pedido.
-const AI_SCHEMA = '37';
+const AI_SCHEMA = '38';
 $aiSchemaOk = false;
 try { $aiSchemaOk = $pdo->query("SELECT v FROM aiimg_settings WHERE k='schema'")->fetchColumn() === AI_SCHEMA; } catch (PDOException $e) {}
 if (!$aiSchemaOk) {
@@ -2269,6 +2269,13 @@ if (str_starts_with($action, 'agent_')) {
         header('Content-Type: application/octet-stream');
         echo $c;
         exit;
+    }
+
+    // via rápida do Model Runtime (agente 2.9.3+): só pedidos e resultados de modelos, sem o resto do heartbeat
+    if ($action === 'agent_models') {
+        $res = ['ok' => true];
+        ai_mr_poll($pdo, $s, ai_mr_norm_report(['cmds' => $in['cmds'] ?? null]), $res);
+        ai_json(array_intersect_key($res, ['ok' => 1, 'model_ack' => 1, 'model_cmds' => 1, 'model_fast' => 1]));
     }
 
     [$target, $why] = ai_target($pdo, $s);

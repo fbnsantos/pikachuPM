@@ -43,6 +43,7 @@
   <div class="d-flex gap-2">
     <button class="btn btn-outline-secondary btn-sm" id="smqLogBtn"><i class="bi bi-list-ul"></i> Log</button>
     <button class="btn btn-primary btn-sm" data-act="broker-new"><i class="bi bi-plus-lg"></i> Broker</button>
+    <button class="btn btn-success btn-sm" data-act="quick-install" title="Gerar um comando para instalar ou actualizar o ShellMQ num dispositivo"><i class="bi bi-terminal-plus"></i> Comando de instalação</button>
   </div>
 </div>
 
@@ -389,6 +390,39 @@
     $('#smqDevId').oninput = upd;
     $('#smqInstCopy').onclick = () => navigator.clipboard?.writeText($('#smqInstCmd').textContent);
   }
+  async function quickInstall() {
+    const r = await api('install_new', {});
+    const q = s => "'" + String(s).replace(/'/g, "'\\''") + "'";
+    modal('Instalar ou actualizar o ShellMQ', `
+      <div class="small mb-2">Broker <strong>${esc(r.host)}</strong>, utilizador <strong>${esc(r.user)}</strong> (password de ${esc(r.source)}).</div>
+      <div class="row g-2 mb-2">
+        <div class="col-sm-6"><label class="form-label small mb-0" for="smqQDev">Nome do dispositivo (opcional)</label><input class="form-control" id="smqQDev" maxlength="128" placeholder="vazio = nome da máquina">
+          <div class="invalid-feedback">Sem espaços, aspas, /, + nem #.</div></div>
+        <div class="col-sm-3"><label class="form-label small mb-0" for="smqQPort">Porta</label><input class="form-control" type="number" min="1" max="65535" id="smqQPort" value="${esc(r.port)}"></div>
+        <div class="col-sm-3 d-flex align-items-end"><div class="form-check"><input class="form-check-input" type="checkbox" id="smqQTls" ${r.tls ? 'checked' : ''}><label class="form-check-label small" for="smqQTls">Cifrar (TLS)</label></div></div>
+      </div>
+      <div class="small mb-1">No dispositivo (Linux com systemd e Python 3):</div>
+      <div class="smq-cmd"><code id="smqQCmd"></code><button type="button" class="btn btn-sm btn-outline-secondary" id="smqQCopy" title="Copiar"><i class="bi bi-clipboard"></i></button></div>
+      <div class="small mt-2" id="smqQWarn"></div>
+      <ul class="small text-muted mt-2 mb-0">
+        <li>O comando é válido durante ${esc(r.hours)} hora e serve em vários dispositivos. Quem o tiver nesse período consegue obter a password do broker: não o partilhes.</li>
+        <li>Instala a última versão do GitHub como serviço <code>mole</code>. Se já existir, actualiza-a e mantém o nome do dispositivo.</li>
+        <li>A shell corre com o utilizador Linux que fizer <code>sudo</code>; para outro, acrescenta <code>--user NOME</code> no fim.</li>
+        <li>Dois dispositivos com o mesmo nome expulsam-se mutuamente do broker.</li>
+      </ul>`, null);
+    const upd = () => {
+      const dev = $('#smqQDev').value.trim(), port = Math.min(65535, Math.max(1, parseInt($('#smqQPort').value, 10) || 1883)), tls = $('#smqQTls').checked;
+      const bad = /[\s/+#'"\\$`%]/.test(dev);
+      $('#smqQDev').classList.toggle('is-invalid', bad);
+      $('#smqQCopy').disabled = bad;
+      $('#smqQCmd').textContent = bad ? '' : `curl -fsSL ${q(r.url)} | sudo bash -s -- --broker ${r.host} --port ${port}${tls ? ' --tls' : ''}${dev ? ' --device-id ' + q(dev) : ''}`;
+      $('#smqQWarn').innerHTML = !tls ? '<span class="text-warning-emphasis"><i class="bi bi-exclamation-triangle"></i> Sem TLS, a password e tudo o que passar na shell seguem em claro na rede.</span>'
+        : port === 1883 ? '<span class="text-danger"><i class="bi bi-exclamation-triangle"></i> Com TLS, o ShellMQ troca a porta 1883 pela 8883: o broker tem de ter a 8883 aberta com TLS.</span>' : '';
+    };
+    ['#smqQDev', '#smqQPort', '#smqQTls'].forEach(s => $(s).oninput = upd);
+    $('#smqQCopy').onclick = () => navigator.clipboard?.writeText($('#smqQCmd').textContent);
+    upd();
+  }
   function devForm() {
     const m = META[key(sel.bid, sel.dev)] || {}, {bid, dev} = sel;
     modal('Dispositivo ' + dev, `
@@ -416,6 +450,7 @@
           if (!confirm('Apagar este broker do PK? As shells nos dispositivos não são afectadas.')) return;
           await api('delete', {id: bid}); bootstrap.Modal.getInstance($('#smqModal')).hide(); disconnect(bid, true); await load(); break;
         case 'install': installInfo(br); break;
+        case 'quick-install': b.disabled = true; try { await quickInstall(); } finally { b.disabled = false; } break;
         case 'reconnect': disconnect(bid, true); connect(br); break;
         case 'disconnect': disconnect(bid, false); break;
         case 'new': openNew(); break;

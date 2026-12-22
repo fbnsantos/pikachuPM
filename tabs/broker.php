@@ -287,7 +287,7 @@
       ${fld('mqtt', 'allow_anonymous', 'Permitir clientes anónimos (sem utilizador)', 'bool', {help: 'Os anónimos só acedem aos tópicos com regra "Anónimos" em Acessos.'})}
       <div class="col-12"><h6 class="mt-2 mb-0">TLS (opcional)</h6></div>
       <div class="col-12">${certBox()}</div>
-      ${fld('mqtt', 'port_tls', `Cifrar a porta MQTT principal (${esc(D.server.mqtt.port)}) com TLS`, 'bool', {help: 'Precisa de certificado. Esta porta deixa de aceitar ligações sem cifra: os clientes passam a usar <code>mqtts://</code> na mesma porta, com o nome que está no certificado.'})}
+      ${fld('mqtt', 'port_tls', `Cifrar a porta MQTT principal (${esc(D.server.mqtt.port)}) com TLS`, 'bool', {help: 'Precisa de certificado. Esta porta deixa de aceitar ligações sem cifra: os clientes passam a usar <code>mqtts://</code> na mesma porta, com o nome que está no certificado. O ShellMQ só usa TLS na 8883 (troca a 1883 por ela): mantém também a porta MQTT/TLS 8883.'})}
       ${fld('mqtt', 'ws_tls', `Cifrar a porta WebSockets (${esc(D.server.mqtt.ws_port)}) com TLS`, 'bool', {help: 'Precisa de certificado. Os clientes passam a usar <code>wss://</code> na mesma porta; é o que os browsers exigem em páginas https (ex: ShellMQ).'})}
       ${fld('mqtt', 'tls_port', 'Porta MQTT/TLS (mqtts)', 'number', {col: 'col-sm-3', help: '0 = desligado (ex: 8883)'})}
       ${fld('mqtt', 'wss_port', 'Porta WebSockets/TLS (wss)', 'number', {col: 'col-sm-3', help: '0 = desligado (ex: 8084). Necessária para browsers em páginas https (ex: ShellMQ).'})}

@@ -6,13 +6,15 @@
 // Aqui só se guardam as ligações (URL ws/wss, utilizador, password cifrada com a chave de api/broker_lib.php)
 // e notas/nomes por dispositivo.
 //
-// Autenticação: sessão PHP; POST exige header X-PK-ShellMQ: 1.
+// Autenticação: sessão PHP; POST exige header X-PK-ShellMQ: 1. Excepção: `install_script`, pedido pelo curl do
+// dispositivo com um código aleatório de curta duração (só o sha256 fica na BD).
 // Permissões: ligação partilhada (default) → todos os utilizadores do tab a vêem e usam; privada → só o dono.
 // Editar/apagar = dono ou admin.
 
 header('X-Content-Type-Options: nosniff');
 header('Cache-Control: no-store');
 
+require_once __DIR__ . '/shellmq_lib.php';  // instalação rápida
 require_once __DIR__ . '/broker_lib.php';   // bk_err, bk_json, bk_body, bk_encrypt, bk_decrypt
 require_once __DIR__ . '/../config.php';
 try {
@@ -48,6 +50,30 @@ $pdo->exec("CREATE TABLE IF NOT EXISTS shellmq_devices (
     updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
     UNIQUE KEY uk_dev (broker_id, device_id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci");
+
+$pdo->exec("CREATE TABLE IF NOT EXISTS shellmq_installs (
+    id INT AUTO_INCREMENT PRIMARY KEY,
+    code_hash CHAR(64) NOT NULL UNIQUE,
+    username VARCHAR(128) NOT NULL,
+    pass_enc VARCHAR(400) NOT NULL,
+    created_by INT NOT NULL,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    expires_at DATETIME NOT NULL,
+    uses INT NOT NULL DEFAULT 0
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci");
+
+if (($_GET['action'] ?? '') === 'install_script') {   // sem sessão: curl no dispositivo
+    header('Content-Type: text/plain; charset=utf-8');
+    $code = is_string($_GET['c'] ?? null) ? $_GET['c'] : '';
+    $st = $pdo->prepare("SELECT * FROM shellmq_installs WHERE code_hash=? AND expires_at > NOW()");
+    $st->execute([bk_hash($code)]);
+    $i = $code !== '' ? $st->fetch() : null;
+    $pass = $i ? bk_decrypt($i['pass_enc']) : null;
+    if ($pass === null) { http_response_code(404); echo "Comando inválido ou expirado: gera outro no PK.\n"; exit; }
+    $pdo->prepare("UPDATE shellmq_installs SET uses=uses+1 WHERE id=?")->execute([$i['id']]);
+    echo smq_install_script($i['username'], $pass);
+    exit;
+}
 
 if (session_status() === PHP_SESSION_NONE) session_start();
 $uid = (int)($_SESSION['user_id'] ?? 0);
@@ -110,6 +136,29 @@ switch ($action) {
         $pass = bk_decrypt($b['pass_enc'] ?: null);
         if ($b['pass_enc'] && $pass === null) bk_err(500, 'Não foi possível decifrar a password desta ligação (a chave mudou?). Edita a ligação e volta a pô-la.');
         bk_json(['ws_url' => $b['ws_url'], 'username' => (string)$b['username'], 'password' => (string)$pass]);
+    }
+    case 'install_new': {   // código para o comando curl; a password vai só no script, não no comando
+        if ($method !== 'POST') bk_err(405, 'POST');
+        $st = $pdo->prepare("SELECT * FROM shellmq_brokers WHERE shared=1 OR owner_id=? OR ? ORDER BY owner_id=? DESC, id");
+        $st->execute([$uid, $isAdmin ? 1 : 0, $uid]);
+        $recs = $st->fetchAll();
+        $managed = [];
+        try {
+            $st = $pdo->prepare("SELECT s.name, s.hostname, s.mqtt_json, u.pass_enc AS user_pass_enc FROM broker_servers s
+                LEFT JOIN broker_users u ON u.server_id=s.id AND u.username=? AND u.enabled=1 AND FIND_IN_SET('mqtt', u.services) ORDER BY s.id");
+            $st->execute([SMQ_QUICK_USER]);
+            $managed = $st->fetchAll();
+        } catch (PDOException $e) {}   // o tab MQTT & WebRTC ainda não criou as tabelas
+        $p = smq_quick_pick($recs, $managed);
+        if ($p['pass'] === null) bk_err(409, 'Não encontro no PK a password de "' . SMQ_QUICK_USER . '" para ' . SMQ_QUICK_HOST . '. Define-a em MQTT & WebRTC → Utilizadores (servidor desse broker) ou aqui, numa ligação com esse host e utilizador.');
+        $enc = bk_encrypt($p['pass']);
+        if ($enc === null) bk_err(500, 'Não foi possível cifrar a password');
+        $code = bk_rand(32);
+        $pdo->exec("DELETE FROM shellmq_installs WHERE expires_at < NOW()");
+        $pdo->prepare("INSERT INTO shellmq_installs (code_hash, username, pass_enc, created_by, expires_at) VALUES (?,?,?,?, NOW() + INTERVAL " . SMQ_QUICK_HOURS . " HOUR)")
+            ->execute([bk_hash($code), SMQ_QUICK_USER, $enc, $uid]);
+        bk_json(['url' => bk_base_url() . '?action=install_script&c=' . $code, 'host' => SMQ_QUICK_HOST, 'user' => SMQ_QUICK_USER,
+                 'port' => $p['port'], 'tls' => $p['tls'], 'source' => $p['source'], 'hours' => SMQ_QUICK_HOURS]);
     }
     case 'save': {
         $id = (int)($in['id'] ?? 0);

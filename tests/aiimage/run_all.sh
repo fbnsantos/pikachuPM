@@ -39,6 +39,9 @@ python3 -I tests/aiimage/test_active.py || rc=1
 echo "== Training Manager (pkyolo, pkrtdetr: métricas, checkpoints, retoma, avaliação, registo; PK real em SQLite, runner real) =="
 python3 -I tests/aiimage/test_training.py || rc=1
 python3 -I tests/aiimage/test_experiments.py || rc=1
+echo "== Teacher–Student (pseudo-labels, destilação, exportação, medição, comparação; PK real em SQLite, runner real) =="
+php -l api/aiimage_teacher.php >/dev/null || rc=1
+python3 -I tests/aiimage/test_teacher.py || rc=1
 echo "== Model Registry (manifesto, assinatura, permissões, fila e heartbeat; SQLite) =="
 php tests/aiimage/test_models.php || rc=1
 echo "== activação de modelos (versão, receitas por ordem, espera, falhas, repetir, cancelar; SQLite) =="

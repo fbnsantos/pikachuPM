@@ -1,8 +1,9 @@
 # -*- coding: utf-8 -*-
-"""Plugins train e evaluate (cópia idêntica em pkyolo e pkrtdetr; o que é próprio de cada implementação está em backend.py).
+"""Plugins train, evaluate e predict (o export está em tr_export.py; cópia idêntica em pkyolo e pkrtdetr; o que é próprio de cada implementação está em backend.py).
 
-train     entradas «pedido» (spec.json, items.jsonl), «imagens» (manifesto só com treino e validação), «base» (ficheiros do modelo base), «checkpoint» (opcional)
-evaluate  entradas «pedido» (spec.json, truth.jsonl), «imagens», «modelo»; params.conf 0 = escolher o limiar por F1 (validação), senão usar esse (teste)"""
+train     entradas «pedido» (spec.json, items.jsonl), «imagens» (manifesto só com treino e validação), «base» (ficheiros do modelo base), «checkpoint» e «professor» (opcionais)
+evaluate  entradas «pedido» (spec.json, truth.jsonl), «imagens», «modelo»; params.conf 0 = escolher o limiar por F1 (validação), senão usar esse (teste)
+predict   entradas «pedido» (spec.json, items.jsonl), «imagens», «modelo»: um modelo treinado no PK faz de professor e escreve previsões (proposals-NNNNN.jsonl), nunca anotações"""
 import json
 import os
 import sys
@@ -39,10 +40,16 @@ def train(params, ctx):
         core.seed_all(spec["params"]["seed"])
         items, bad = core.image_items(rows, core.one_input(ctx, "imagens"), spec["classes"], be.size)
         ctx.log("%d imagens de treino, %d de validação, %d classes; semente %d" % (sum(i["split"] == "train" for i in items), sum(i["split"] == "val" for i in items), len(spec["classes"]), spec["params"]["seed"]))
+        ps = {r["sha256"] for r in rows if r.get("source") == "pseudo"}
+        if ps:
+            ctx.log("%d das imagens de treino têm pseudo-labels: anotações escritas por modelos, por confirmar" % sum(i["sha256"] in ps for i in items))
         for b in bad:
             ctx.log("imagem ignorada %s: %s" % (b["sha256"], b["error"]))
         job = core.Job(ctx, spec, sha, items, base)
         job.find_resume()
+        if job.distill:
+            job.teacher_dir = core.teacher_dir(ctx, spec)
+            ctx.log("knowledge distillation (%s) com o professor %s %s" % (job.distill["method"], job.distill["teacher"]["id"], job.distill["teacher"]["version"]))
         r = be.train(job)
         if not job.rows:
             raise TrainError("o treino terminou sem nenhuma época")
@@ -95,3 +102,33 @@ def evaluate(params, ctx):
     core.dump(os.path.join(out, "environment.json"), core.environment(be.libs))
     ctx.log("%s: mAP50 %s, mAP50-95 %s em %d imagens (limiar %s)" % (spec["split"], m["total"]["ap50"], m["total"]["ap"], len(truth), m["conf"]))
     return {"ap50": m["total"]["ap50"], "ap": m["total"]["ap"], "images": len(truth), "conf": m["conf"]}
+
+
+def predict(params, ctx):
+    be = core.pick_backend(impl.Backend)
+    spec, rows, _ = core.read_request(ctx, core.PREDICT, impl.FRAMEWORK, "items.jsonl")
+    man, mdl, out = core.one_input(ctx, "imagens"), core.one_input(ctx, "modelo"), ctx.outputs[0]["path"]
+    cl, want = core.load(os.path.join(mdl, "classes.json")), {c["id"] for c in spec["classes"]}
+    if not want & {c["id"] for c in cl}:
+        raise TrainError("este modelo não conhece nenhuma das classes pedidas")
+    fn = be.predictor(mdl, spec["imgsz"], [c["name"] for c in cl])
+    os.makedirs(out, exist_ok=True)
+    bad, n = 0, 0
+    for k in range(0, len(rows), 500):
+        with open(os.path.join(out, "proposals-%05d.jsonl" % (k // 500)), "w", encoding="utf-8") as f:
+            for i, r in enumerate(rows[k:k + 500]):
+                p = os.path.join(man, "files", r["sha256"])
+                try:
+                    w, h = be.size(p)
+                    d = [(cl[c]["id"], core.clip_box(b, w, h), s) for c, b, s in fn(p) if cl[c]["id"] in want and s >= spec["conf"]]
+                except (OSError, ValueError) as e:
+                    bad += 1
+                    ctx.log("imagem ignorada %s: %s" % (r["sha256"][:12], str(e)[:200]))
+                    continue
+                d = [x for x in d if x[1]]
+                n += len(d)
+                f.write(json.dumps({"sha256": r["sha256"], "width": w, "height": h, "annotations": [{"type": "bbox", "class": {"id": c}, "bbox": {"x": round(b[0], 2), "y": round(b[1], 2), "w": round(b[2] - b[0], 2), "h": round(b[3] - b[1], 2)},
+                                                                                                       "confidence": round(float(s), 4)} for c, b, s in d]}, separators=(",", ":")) + "\n")
+                ctx.progress(100.0 * (k + i + 1) / len(rows), "%d de %d imagens" % (k + i + 1, len(rows)))
+    core.dump(os.path.join(out, "run.json"), {"format": core.PREDICT, "run": spec["run"], "images": len(rows) - bad, "failed": bad, "detections": n, "complete": True, "peak_vram_mb": be.vram_mb(), "package": core.code_version(ctx)})
+    return {"images": len(rows) - bad, "detections": n, "failed": bad}

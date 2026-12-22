@@ -1,0 +1,73 @@
+{
+  "id": "edge-export",
+  "version": "1.0.0",
+  "title": "Exportar modelos (ONNX, NCNN)",
+  "description": "Acrescenta ao ambiente de treino o que é preciso para exportar e quantizar: onnx (Apache-2.0), onnxruntime (MIT), ncnn e pnnx (BSD-3-Clause). Instala antes a receita do modelo (ultralytics ou rtdetr).",
+  "requires": {
+    "python": "3.9",
+    "min_free_mb": 1500
+  },
+  "depends": [
+    {
+      "recipe": "python-venv",
+      "params": {
+        "venv": "{venv}"
+      }
+    },
+    {
+      "recipe": "pillow",
+      "params": {
+        "venv": "{venv}"
+      }
+    }
+  ],
+  "params": {
+    "venv": {
+      "type": "name",
+      "default": "pk-ai"
+    }
+  },
+  "privileged": false,
+  "operations": [
+    "pip_install"
+  ],
+  "steps": [
+    {
+      "id": "pkgs",
+      "title": "onnx, onnxruntime, ncnn, pnnx, numpy",
+      "op": "pip_install",
+      "args": {
+        "venv": "{venv}",
+        "packages": [
+          "onnx>=1.15",
+          "onnxruntime>=1.17",
+          "ncnn>=1.0.20240410",
+          "pnnx>=20240410",
+          "numpy>=1.23"
+        ]
+      }
+    }
+  ],
+  "verify": [
+    {
+      "title": "pacotes",
+      "check": "pip_installed",
+      "args": {
+        "venv": "{venv}",
+        "packages": [
+          "onnx>=1.15",
+          "onnxruntime>=1.17",
+          "ncnn>=1.0.20240410",
+          "pnnx>=20240410",
+          "numpy>=1.23"
+        ]
+      }
+    }
+  ],
+  "recover": {
+    "undo": [
+      "pip_install"
+    ],
+    "auto": false
+  }
+}

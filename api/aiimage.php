@@ -61,6 +61,7 @@ require_once __DIR__ . '/aiimage_sam3.php';          // SAM 3: segmentação ass
 require_once __DIR__ . '/aiimage_grounding.php';     // Grounding DINO: detecção open-vocabulary (propostas por validar, sem política automática), lotes, caixas → SAM 3
 require_once __DIR__ . '/aiimage_workflow.php';      // Workflow colaborativo: tarefas, estados, revisão, propostas, indicadores, publicação
 require_once __DIR__ . '/aiimage_training.php';
+require_once __DIR__ . '/aiimage_teacher.php';          // Teacher–Student: pseudo-labels, destilação, exportação para edge e comparação de estudantes
 require_once __DIR__ . '/aiimage_experiments.php';      // Training Manager: treinos YOLO e RT-DETR nos servidores, checkpoints, avaliação e registo do modelo
 require_once __DIR__ . '/aiimage_active.php';        // Active Learning: escolher o que anotar/rever (nunca o conjunto de teste), motivos, tarefas e medição antes/depois
 require_once __DIR__ . '/aiimage_agentic.php';       // Agentic Labeling: planos, ferramentas autorizadas, limites e proveniência (o motor corre nos servidores)
@@ -632,7 +633,7 @@ try {
 
 // ── Schema ───────────────────────────────────────────────────────
 // Só corre quando AI_SCHEMA muda (sobe-o ao alterar tabelas/colunas abaixo); o normal é uma consulta por pedido.
-const AI_SCHEMA = '32';
+const AI_SCHEMA = '33';
 $aiSchemaOk = false;
 try { $aiSchemaOk = $pdo->query("SELECT v FROM aiimg_settings WHERE k='schema'")->fetchColumn() === AI_SCHEMA; } catch (PDOException $e) {}
 if (!$aiSchemaOk) {
@@ -955,6 +956,7 @@ ai_wf_schema($pdo);   // Workflow de anotação e revisão: tarefas, itens, even
 ai_ag_schema($pdo);   // Agentic Labeling: execuções, planos, chamadas de ferramentas, registo, proveniência (schema 27), conversas do AI Assistant (schema 30)
 ai_tr_schema($pdo);   // Training Manager: treinos, tarefas de treino e avaliação, métricas por época (schema 31)
 ai_xp_schema($pdo);   // Experiments: análises de erros e exemplos (schema 32)
+ai_ts_schema($pdo);   // Teacher–Student: estudos, ciclos, pseudo-labels, exportações e medições (schema 33)
 ai_al_schema($pdo);   // Active Learning: ciclos, imagens escolhidas, motivos, medições antes/depois (schema 29)
 $pdo->prepare("REPLACE INTO aiimg_settings (k, v) VALUES ('schema', ?)")->execute([AI_SCHEMA]);
 }
@@ -2512,6 +2514,9 @@ if (str_starts_with($action, 'agent_')) {
         // Experiments: importa as análises de erros que acabaram
         try { ai_xp_sync($pdo, ai_md_deps($pdo, (int)$s['owner_id'], false), fn(int $u) => ai_md_deps($pdo, $u, ai_st_is_admin($pdo, $u)), null, 1); }
         catch (Throwable $e) { error_log('aiimage experiments: ' . $e->getMessage()); }
+        // Teacher–Student: junta as previsões dos professores e importa pseudo-labels, exportações e medições
+        try { ai_ts_sync($pdo, ai_md_deps($pdo, (int)$s['owner_id'], false), fn(int $u) => ai_md_deps($pdo, $u, ai_st_is_admin($pdo, $u)), 1); }
+        catch (Throwable $e) { error_log('aiimage teacher: ' . $e->getMessage()); }
         if (!empty($res['sched_fast'])) $res['interval'] = min($res['interval'], 5);   // baixa latência das tarefas interactivas (agente 2.5+: mínimo 5 s)
         unset($res['sched_fast']);
     }
@@ -3324,6 +3329,19 @@ if (in_array($action, AI_AG_ACTIONS, true)) {
 if (in_array($action, AI_TR_ACTIONS, true)) {
     try { ai_json(ai_tr_api($pdo, $action, $method, $uid, $isAdmin, ai_names($pdo), $method === 'POST' ? ai_body() : [], $_GET, ai_md_deps($pdo, $uid, $isAdmin), fn(int $u) => ai_md_deps($pdo, $u, ai_st_is_admin($pdo, $u)), fn(int $u) => ai_st_is_admin($pdo, $u))); }
     catch (AiPjError $e) { ai_err($e->getCode(), $e->getMessage()); }
+}
+if (in_array($action, AI_TS_ACTIONS, true)) {
+    try { ai_json(ai_ts_api($pdo, $action, $method, $uid, $isAdmin, ai_names($pdo), $method === 'POST' ? ai_body() : [], $_GET, ai_md_deps($pdo, $uid, $isAdmin), fn(int $u) => ai_md_deps($pdo, $u, ai_st_is_admin($pdo, $u)), fn(int $u) => ai_st_is_admin($pdo, $u))); }
+    catch (AiPjError $e) { ai_err($e->getCode(), $e->getMessage()); }
+}
+if ($action === 'ts_download') {   // GET ?uuid&variant → .zip com o modelo exportado, o exemplo e as instruções
+    try { $f = ai_ts_file($pdo, $_GET, $uid, $isAdmin); }
+    catch (AiPjError $e) { ai_err($e->getCode(), $e->getMessage()); }
+    [$scfg, $secret] = ai_st_load($pdo);
+    if (!$scfg['enabled']) ai_err(409, 'Armazenamento não configurado.');
+    ai_md_deliver($pdo, ['code' => 200, 'mode' => 'stream', 'bucket' => $f['bucket'], 'key' => $f['key'], 'size' => $f['size'], 'range' => null, 'headers' => ['Content-Type' => 'application/zip', 'Cache-Control' => 'private, no-store', 'X-Content-Type-Options' => 'nosniff',
+        'Content-Disposition' => 'attachment; filename="' . $f['filename'] . '"']], $scfg, $secret, ai_md_config(json_decode((string)ai_setting($pdo, 'media_config', '{}'), true)));
+    exit;
 }
 if (in_array($action, AI_XP_ACTIONS, true)) {
     try { ai_json(ai_xp_api($pdo, $action, $method, $uid, $isAdmin, ai_names($pdo), $method === 'POST' ? ai_body() : [], $_GET, ai_md_deps($pdo, $uid, $isAdmin), fn(int $u) => ai_md_deps($pdo, $u, ai_st_is_admin($pdo, $u)))); }

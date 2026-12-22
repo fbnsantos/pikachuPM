@@ -2,6 +2,7 @@
 """Ultralytics YOLO (AGPL-3.0: ver LICENSE_NOTICE.md). O pacote não inclui nem altera código da Ultralytics: usa a biblioteca instalada pela receita «ultralytics»."""
 import json
 import os
+import re
 import shutil
 
 import tr_core as core
@@ -27,8 +28,14 @@ def _pt(d):
     return os.path.join(d, f[0])
 
 
+def _family(m):
+    """«yolo11», «yolov8», «yolo26»… do ficheiro de arquitectura guardado no modelo."""
+    f = re.match(r"yolov?\d+", os.path.basename(str((getattr(m.model, "yaml", None) or {}).get("yaml_file") or "")).lower())
+    return f.group(0) if f else None
+
+
 class Backend:
-    libs = ("ultralytics", "ultralytics-opencv-headless")
+    libs, layout = ("ultralytics", "ultralytics-opencv-headless"), "yolo"
 
     def size(self, p):
         from PIL import Image
@@ -84,6 +91,15 @@ class Backend:
         if getattr(m, "task", "detect") != "detect":
             raise core.TrainError("o modelo base é de «%s», não de detecção" % m.task)
 
+        if job.distill:   # a destilação da própria Ultralytics: características que entram na cabeça de detecção, dentro da mesma família
+            common.update(self._teacher(YOLO, job, m))
+            if job.resume:   # o checkpoint guarda o caminho do professor no servidor onde foi escrito
+                p0 = os.path.join(W, "last.pt")
+                s = torch.load(p0, map_location="cpu", weights_only=False)   # nosso: escrito por este treino e com o SHA-256 confirmado
+                s["train_args"]["distill_model"] = common["distill_model"]
+                torch.save(s, p0)
+                m = YOLO(p0)
+
         def saved(t):   # depois da validação e de escrever last.pt/best.pt
             q = {k: float(v) for k, v in (t.metrics or {}).items()}
             tr = t.label_loss_items(t.tloss, prefix="train")
@@ -103,6 +119,51 @@ class Backend:
         if not os.path.isfile(best):
             raise core.TrainError("o treino terminou sem modelo")
         return {"files": {"model.pt": best}}
+
+    def _teacher(self, YOLO, job, student):
+        from ultralytics.utils import DEFAULT_CFG_DICT
+        if "distill_model" not in DEFAULT_CFG_DICT:
+            raise core.TrainError("esta versão do ultralytics não tem knowledge distillation: volta a instalar a receita «ultralytics»")
+        if job.distill["method"] != "features":
+            raise core.TrainError("em YOLO a destilação faz-se por características (features)")
+        p = _pt(job.teacher_dir)
+        t = YOLO(p)
+        a, b = _family(t), _family(student)
+        if a is None or a != b:
+            raise core.TrainError("professor (%s) e estudante (%s) têm de ser da mesma família YOLO" % (a or "desconhecida", b or "desconhecida"))
+        if [t.names[i] for i in sorted(t.names)] != job.names:
+            raise core.TrainError("o professor não tem as mesmas classes, pela mesma ordem")
+        return {"distill_model": p, "dis": job.distill["weight"]}
+
+    def export_onnx(self, model_dir, path, imgsz):
+        self._export(model_dir, path, format="onnx", imgsz=imgsz, opset=17, simplify=False, dynamic=False)
+
+    def export_ncnn(self, model_dir, d, imgsz, half):
+        try:
+            import ncnn   # noqa: F401
+            import pnnx   # noqa: F401
+        except ImportError as e:
+            raise core.TrainError("falta o %s: instala a receita «edge-export» em Installations" % e.name)
+        from ultralytics.utils import DEFAULT_CFG_DICT
+        q = {"quantize": 16} if "quantize" in DEFAULT_CFG_DICT else {"half": True}
+        self._export(model_dir, d, format="ncnn", imgsz=imgsz, **(q if half else {}))
+
+    def _export(self, model_dir, dst, **k):
+        """A Ultralytics escreve ao lado do .pt: trabalha-se numa cópia, para não tocar no modelo registado."""
+        import tempfile
+        YOLO = _ultralytics(os.environ.get("TMPDIR") or "/tmp")
+        tmp = tempfile.mkdtemp(prefix="pkexport-")
+        try:
+            p = os.path.join(tmp, "model.pt")
+            shutil.copyfile(_pt(model_dir), p)
+            r = str(YOLO(p).export(device="cpu", **k))
+            if os.path.isdir(r):
+                for f in ("model.ncnn.param", "model.ncnn.bin"):
+                    shutil.copyfile(os.path.join(r, f), os.path.join(dst, f))
+            else:
+                shutil.copyfile(r, dst)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
 
     def predictor(self, model_dir, imgsz, names):
         YOLO = _ultralytics(os.environ.get("TMPDIR") or "/tmp")

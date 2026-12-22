@@ -1,0 +1,69 @@
+{
+  "id": "edge-runtime",
+  "version": "1.0.0",
+  "title": "Correr modelos exportados (servidor ou Raspberry Pi)",
+  "description": "Ambiente leve do pacote pkedge, sem PyTorch: onnxruntime (MIT) e ncnn (BSD-3-Clause), só CPU. Serve num Raspberry Pi 4 ou 5 com sistema de 64 bits.",
+  "requires": {
+    "python": "3.9",
+    "min_free_mb": 600
+  },
+  "depends": [
+    {
+      "recipe": "python-venv",
+      "params": {
+        "venv": "{venv}"
+      }
+    },
+    {
+      "recipe": "pillow",
+      "params": {
+        "venv": "{venv}"
+      }
+    }
+  ],
+  "params": {
+    "venv": {
+      "type": "name",
+      "default": "pk-edge"
+    }
+  },
+  "privileged": false,
+  "operations": [
+    "pip_install"
+  ],
+  "steps": [
+    {
+      "id": "pkgs",
+      "title": "onnxruntime, ncnn, numpy",
+      "op": "pip_install",
+      "args": {
+        "venv": "{venv}",
+        "packages": [
+          "onnxruntime>=1.17",
+          "ncnn>=1.0.20240410",
+          "numpy>=1.23"
+        ]
+      }
+    }
+  ],
+  "verify": [
+    {
+      "title": "pacotes",
+      "check": "pip_installed",
+      "args": {
+        "venv": "{venv}",
+        "packages": [
+          "onnxruntime>=1.17",
+          "ncnn>=1.0.20240410",
+          "numpy>=1.23"
+        ]
+      }
+    }
+  ],
+  "recover": {
+    "undo": [
+      "pip_install"
+    ],
+    "auto": false
+  }
+}

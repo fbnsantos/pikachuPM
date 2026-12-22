@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Núcleo comum dos pacotes de treino do PK (cópia idêntica em pkyolo e pkrtdetr: cada pacote é independente). Só biblioteca padrão; Pillow para abrir imagens.
+"""Núcleo comum dos pacotes de treino do PK (cópia idêntica em pkyolo, pkrtdetr e pkedge: cada pacote é independente). Só biblioteca padrão; Pillow para abrir imagens.
 
 Contratos: pedido pktrain/1 (spec.json + items.jsonl) → out/{result.json, metrics.jsonl, config.json, environment.json, classes.json, train.log, model/…};
 pktrain-eval/1 (spec.json + truth.jsonl) → metrics.json + predictions.jsonl. Coordenadas: píxeis guardados no ficheiro original, sem aplicar a orientação EXIF (a convenção do PK).
@@ -14,7 +14,8 @@ import shutil
 import sys
 import time
 
-FORMAT, EVAL, RESULT, CKPT = "pktrain/1", "pktrain-eval/1", "pktrain-result/1", "pktrain-checkpoint/1"
+FORMAT, EVAL, RESULT, CKPT, PREDICT = "pktrain/1", "pktrain-eval/1", "pktrain-result/1", "pktrain-checkpoint/1", "pktrain-predict/1"
+FORMAT_KD = "pktrain/2"   # pedido com professor: um pacote anterior recusa-o em vez de treinar sem a destilação
 IOUS = [0.5 + 0.05 * i for i in range(10)]
 MAX_DETS = 100          # por classe e imagem, como o COCO
 BAD_MAX = 0.01          # fracção de imagens ilegíveis tolerada
@@ -77,7 +78,7 @@ def one_input(ctx, name):
 def read_request(ctx, fmt, framework, body):
     d = one_input(ctx, "pedido")
     spec = load(os.path.join(d, "spec.json"))
-    if spec.get("format") != fmt:
+    if spec.get("format") != fmt and not (fmt == FORMAT and spec.get("format") == FORMAT_KD):
         raise TrainError("pedido noutro formato (%s): actualiza o pacote" % spec.get("format"))
     if spec.get("framework") != framework:
         raise TrainError("o pedido é para %s, não para %s" % (spec.get("framework"), framework))
@@ -85,7 +86,7 @@ def read_request(ctx, fmt, framework, body):
     if [c["index"] for c in cl] != list(range(len(cl))) or not cl or len({c["id"] for c in cl}) != len(cl):
         raise TrainError("classes inválidas no pedido")
     p = os.path.join(d, body)
-    if sha256(p) != spec["items_sha256" if fmt == FORMAT else "truth_sha"]:
+    if sha256(p) != spec["truth_sha" if fmt == EVAL else "items_sha256"]:
         raise TrainError("%s não corresponde ao pedido" % body)
     return spec, list(jsonl(p)), sha256(os.path.join(d, "spec.json"))
 
@@ -341,6 +342,7 @@ class Job:
         self.params, self.names, self.items, self.base_dir = spec["params"], [c["name"] for c in spec["classes"]], items, base_dir
         self.epochs, self.work = self.params["epochs"], ctx.workdir
         self.up = uploader or Uploader(ctx, spec["checkpoints"])
+        self.distill, self.teacher_dir = spec.get("distill"), None   # {method, weight, temperature, teacher} e a pasta com o modelo professor
         self.rows, self.resume, self.start, self.finished, self.best_epoch, self.t0 = [], None, 0, False, None, time.time()
         self.spent, self._ep = 0.0, time.time()
 
@@ -423,10 +425,56 @@ class Job:
                 f.write(json.dumps(r, sort_keys=True) + "\n")
 
 
+# ── professor e modelos exportados ──
+def teacher_dir(ctx, spec):
+    """Pasta com os ficheiros aprovados do professor (knowledge distillation), com as classes confirmadas."""
+    d = one_input(ctx, "professor")
+    want = {w["name"]: w["sha256"] for w in spec["distill"]["teacher"]["weights"]}
+    for n, s in want.items():
+        if not os.path.isfile(os.path.join(d, n)) or sha256(os.path.join(d, n)) != s:
+            raise TrainError("o ficheiro %s do professor não corresponde ao aprovado" % n)
+    if any(f not in want for f in os.listdir(d)):
+        raise TrainError("a pasta do professor traz ficheiros que não foram aprovados")
+    c = load(os.path.join(d, "classes.json")) if "classes.json" in want else None
+    if c is None or [(x["index"], x["id"]) for x in c] != [(x["index"], x["id"]) for x in spec["classes"]]:
+        raise TrainError("o professor não tem as mesmas classes, pela mesma ordem: a destilação não é possível (usa-o para pseudo-labels)")
+    return d
+
+
+def edge_model(d, threads=0):
+    if os.environ.get("PK_TR_FAKE") == "1":
+        return FakeEdge(d, threads)
+    import edge_run
+    return edge_run.Model(d, threads)
+
+
+def edge_image(p):
+    return p if os.environ.get("PK_TR_FAKE") == "1" else open_image(p)
+
+
 # ── backend de testes ──
+class FakeEdge:
+    """Modelo exportado, nos testes: as mesmas «imagens» JSON; «lose» = objectos abaixo desta confiança que a quantização perdeu."""
+    def __init__(self, d, threads):
+        self.info, self.threads, self.engine = load(os.path.join(d, "edge.json")), threads or 1, "fake 1"
+        self.m = load(os.path.join(d, self.info["file"]))
+
+    def __call__(self, p, conf=None):
+        n = [c["name"] for c in self.info["classes"]]
+        d = [(n.index(o["class"]), o["box"], o.get("score", .9)) for o in fake_objects(self.m, p) if o["class"] in n]
+        return [x for x in d if x[2] >= max(conf or 0, self.m.get("lose", 0))], {"pre": 1.0, "infer": 8.0 if self.m.get("lose") else 20.0, "post": 1.0}
+
+
+def fake_objects(model, p):
+    """Um modelo de testes pode trazer «only» (classes que vê), «shift» (caixas deslocadas) e «scale» (confianças)."""
+    for o in load(p).get("objects", []):
+        if o["class"] in (model.get("only") or [o["class"]]):
+            yield {"class": o["class"], "box": [v + model.get("shift", 0) for v in o["box"]], "score": round(o.get("score", .9) * model.get("scale", 1), 4)}
+
+
 class FakeBackend:
     """Só para testes (PK_TR_FAKE=1): «imagens» são JSON {"w","h","objects":[{"box","class","score"}]}; o «modelo» aprende em `epochs` passos."""
-    libs, VRAM = (), None
+    libs, VRAM, layout = (), None, "yolo"
 
     def size(self, p):
         d = load(p)
@@ -445,8 +493,8 @@ class FakeBackend:
             better = st["w"] > st["best"]
             if better:
                 st["best"] = st["w"]
-                dump(os.path.join(W, "best.json"), {"w": st["w"], "trace": st["trace"]})
-            job.epoch_end(ep, best=better, train_loss=1 - st["w"] / 2, val_loss=1 - st["w"] / 3, map50=st["w"], map=st["w"] / 2, precision=.9, recall=st["w"], lr=job.params["lr0"], parts={"box": .1})
+                dump(os.path.join(W, "best.json"), dict({"w": st["w"], "trace": st["trace"]}, **({"distilled": job.distill["method"], "from": sorted(os.listdir(job.teacher_dir))} if job.distill else {})))
+            job.epoch_end(ep, best=better, train_loss=1 - st["w"] / 2, val_loss=1 - st["w"] / 3, map50=st["w"], map=st["w"] / 2, precision=.9, recall=st["w"], lr=job.params["lr0"], parts=dict({"box": .1}, **({"kd": .2} if job.distill else {})))
             dump(os.path.join(W, "state.json"), st)
             job.checkpoint(ep, {"state.json": os.path.join(W, "state.json"), "best.json": os.path.join(W, "best.json")}, ep == job.epochs)
             if os.environ.get("PK_TR_DIE") == str(ep):
@@ -454,9 +502,21 @@ class FakeBackend:
         return {"files": {"model.pt" if job.spec["framework"] == "yolo" else "model.safetensors": os.path.join(W, "best.json")}}
 
     def predictor(self, model_dir, imgsz, names):
+        f = [x for x in os.listdir(model_dir) if x.startswith("model.")]
+        m = load(os.path.join(model_dir, f[0])) if f else {}
+
         def predict(p):
-            return [(names.index(o["class"]), o["box"], o.get("score", .9)) for o in load(p).get("objects", []) if o["class"] in names]
+            return [(names.index(o["class"]), o["box"], o["score"]) for o in fake_objects(m, p) if o["class"] in names]
         return predict
+
+    def export_onnx(self, model_dir, path, imgsz):
+        dump(path, load(os.path.join(model_dir, next(x for x in os.listdir(model_dir) if x.startswith("model.")))))
+
+    def quantize(self, src, dst, paths, load_):
+        dump(dst, dict(load(src), lose=.5, trace=[]))
+
+    def export_ncnn(self, model_dir, d, imgsz, half):
+        raise TrainError("o ncnn não está instalado")
 
     def vram_mb(self):
         return 0

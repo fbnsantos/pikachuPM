@@ -1,6 +1,6 @@
 {
   "name": "pkyolo",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Treino, avaliação e inferência de detectores YOLO (Ultralytics), lançados pelo Training Manager do PK. Licença da implementação: AGPL-3.0 ou licença Enterprise. Não inclui pesos nem código de terceiros: ver LICENSE_NOTICE.md.",
   "requires": {
     "python": "3.9",
@@ -170,6 +170,42 @@
         "vram_mb": 4096
       },
       "timeout": 86400
+    },
+    "predict": {
+      "module": "tr_plugin",
+      "function": "predict",
+      "kind": "infer",
+      "runtime": "venv",
+      "venv": {
+        "name": "pk-ai",
+        "create": false
+      },
+      "description": "Um modelo treinado no PK faz de professor: escreve previsões para pseudo-labels, nunca anotações",
+      "params": {},
+      "resources": {
+        "cpus": 2,
+        "mem_mb": 8192,
+        "gpus": 1,
+        "vram_mb": 4096
+      },
+      "timeout": 172800
+    },
+    "export": {
+      "module": "tr_export",
+      "function": "export",
+      "kind": "plugin",
+      "runtime": "venv",
+      "venv": {
+        "name": "pk-ai",
+        "create": false
+      },
+      "description": "Exporta um modelo treinado para dispositivos edge: ONNX, com quantização INT8, e NCNN",
+      "params": {},
+      "resources": {
+        "cpus": 4,
+        "mem_mb": 12288
+      },
+      "timeout": 43200
     }
   }
 }

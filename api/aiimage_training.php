@@ -13,12 +13,14 @@
 //     declarar, imagens anotadas sem cobertura registada.
 //   • O limiar de confiança escolhe-se na validação e aplica-se ao teste. O teste mede-se uma vez por treino, com a referência congelada no início.
 //   • Nada se substitui no MinIO: cada execução escreve em training/<treino>/<execução>/. O modelo final entra no Model Registry como rascunho (aprovar é de um administrador).
+//   • Pseudo-labels e knowledge distillation só entram por $deps['tr_ext'], preparado no servidor por aiimage_teacher.php: o browser não os consegue pedir aqui. Só no treino; a validação e o teste são sempre humanos.
 //   • As classes originais não mudam: o modelo guarda a correspondência índice → classe da ontologia (classes.json).
 // Funções testadas sobre SQLite em tests/aiimage/test_training.py.
 
 require_once __DIR__ . '/aiimage_active.php';
 
 const AI_TR_FORMAT = 'pktrain/1';
+const AI_TR_FORMAT_KD = 'pktrain/2';   // com professor (knowledge distillation): os pacotes anteriores a 1.1.0 recusam o pedido em vez de ignorar o professor
 const AI_TR_EVAL = 'pktrain-eval/1';
 const AI_TR_BUCKET = 'ai-experiments';
 const AI_TR_ACTIONS = ['tr_options', 'tr_create', 'tr_list', 'tr_get', 'tr_file', 'tr_resume', 'tr_eval', 'tr_cancel'];
@@ -170,6 +172,7 @@ function ai_tr_launch(PDO $pdo, array $r, array $deps, int $uid, ?string $ckpt =
     $c = json_decode($r['config_json'], true); $p = "training/{$r['uuid']}";
     $in = [['kind' => 's3', 'ref' => AI_TR_BUCKET . "/$p/request/", 'name' => 'pedido'], ['kind' => 's3', 'ref' => "ai-datasets/$p/train-val.jsonl", 'name' => 'imagens']];
     foreach ($c['base']['weights'] as $w) $in[] = ['kind' => 's3', 'ref' => $w['ref'], 'name' => 'base'];
+    if (!empty($c['distill'])) $in[] = ['kind' => 's3', 'ref' => "ai-models/models/{$c['distill']['teacher']['id']}/{$c['distill']['teacher']['version']}/", 'name' => 'professor'];
     if ($ckpt !== null) $in[] = ['kind' => 's3', 'ref' => AI_TR_BUCKET . "/$ckpt/", 'name' => 'checkpoint'];
     $u = ai_tr_job($pdo, $r, 'train', $uid, $ckpt);
     try {
@@ -244,7 +247,8 @@ function ai_tr_register(PDO $pdo, array &$r, array $res, array $deps, array $nam
     $pc = fn($v) => $v === null ? '—' : number_format(100 * $v, 1, ',', '') . ' %';
     $m = ['id' => $mid, 'version' => $ver, 'name' => $r['name'], 'weights' => $w, 'source' => ['kind' => 'trained', 'url' => '', 'ref' => 'pk-training:' . $r['uuid'], 'citation' => $m['source']['citation'] ?? ''],
           'description' => mb_substr("Treinado no PK a partir de {$c['base']['id']} {$c['base']['version']} com «{$c['dataset']['name']}» v{$c['dataset']['number']}: melhor época {$res['best_epoch']} de {$res['epochs']}, mAP50 {$pc($best['map50'] ?? null)} e mAP50-95 {$pc($best['map'] ?? null)} na validação durante o treino. Classes: "
-              . implode(', ', array_column($c['classes'], 'name')) . '.', 0, 1000)] + $m;
+              . implode(', ', array_column($c['classes'], 'name')) . '.' . (!empty($c['sources']['pseudo']) ? " {$c['sources']['pseudo']} das {$c['images']['train']} imagens de treino têm pseudo-labels (anotações de modelos, por confirmar)." : '')
+              . (!empty($c['distill']) ? " Knowledge distillation ({$c['distill']['method']}) com o professor {$c['distill']['teacher']['id']} {$c['distill']['teacher']['version']}." : ''), 0, 1000)] + $m;
     // o modelo herda a licença do que o produziu: nunca menos restritiva do que a da implementação
     if ($r['framework'] === 'yolo') $m['license'] = ['spdx' => 'AGPL-3.0', 'url' => AI_TR_FW['yolo']['license']['url'], 'commercial' => $m['license']['commercial'] ?? null];
     $old = ai_mr_version($pdo, $mid, $ver);
@@ -355,7 +359,7 @@ function ai_tr_public(PDO $pdo, array $r, array $names): array {
     $mv = $r['model_version'] ? ai_mr_version($pdo, $r['model_id'], $r['model_version']) : null;
     return ['uuid' => $r['uuid'], 'name' => $r['name'], 'framework' => $r['framework'], 'framework_label' => AI_TR_FW[$r['framework']]['label'] ?? $r['framework'], 'status' => $r['status'], 'error' => $r['error'], 'dataset' => $c['dataset'], 'base' => ['id' => $c['base']['id'], 'version' => $c['base']['version']],
             'model' => ['id' => $r['model_id'], 'version' => $r['model_version'], 'status' => $mv['status'] ?? null], 'epochs' => $c['params']['epochs'], 'images' => $c['images'], 'created_by' => $names[$r['created_by']] ?? null, 'created_at' => $r['created_at'], 'ended_at' => $r['ended_at'],
-            'best' => $s['best'] ?? null, 'evals' => ai_tr_evals($pdo, (int)$r['id'])];
+            'sources' => $c['sources'] ?? null, 'distill' => $c['distill'] ?? null, 'study' => $c['study'] ?? null, 'best' => $s['best'] ?? null, 'evals' => ai_tr_evals($pdo, (int)$r['id'])];
 }
 function ai_tr_ctx(PDO $pdo, string $uuid, int $uid, bool $isAdmin, string $cap = 'view'): array {
     $r = ai_pj_row($pdo, 'SELECT * FROM aiimg_tr_runs WHERE uuid=?', [$uuid]);
@@ -427,15 +431,27 @@ function ai_tr_api(PDO $pdo, string $action, string $method, int $uid, bool $isA
         $R = ai_tr_splits($pdo, $did, (int)$S['id']); $as = !empty($P['assume_complete']);
         if (count($R['train']) + count($R['val']) > AI_TR_IMAGES_MAX) ai_pj_fail(422, 'Demasiadas imagens (máx. ' . AI_TR_IMAGES_MAX . ')');
         $body = ''; $mf = ['train' => '', 'val' => '', 'test' => '']; $cnt = ['train' => 0, 'val' => 0, 'test' => 0]; $box = array_fill_keys($sel, 0); $gt = ['val' => 0, 'test' => 0]; $truth = ['val' => '', 'test' => ''];
+        $hs = [];
         $eval = ($P['eval_test'] ?? true) !== false;   // a referência do teste congela-se sempre; isto só decide se se mede no fim
         foreach (['train', 'val', 'test'] as $sp) {
             foreach (ai_tr_rows($pdo, $did, array_keys($R[$sp]), $all, $sel, $as, $sp === 'train') as $x) {
                 $cnt[$sp]++;
                 $mf[$sp] .= ai_ds_json(['sha256' => $x['sha256'], 'size' => $R[$sp][$x['sha256']]]) . "\n";
-                if ($sp === 'train') { foreach ($x['anns'] as $a) $box[$a['class']]++; }
+                if ($sp === 'train') { $hs[] = $x['sha256']; foreach ($x['anns'] as $a) $box[$a['class']]++; }
                 else { $truth[$sp] .= ai_ds_json($x) . "\n"; $gt[$sp] += count($x['anns']); }
                 // durante o treino a validação só serve para escolher a época: usa as imagens com todas as classes verificadas, se as houver
                 if ($sp !== 'test' && ($sp === 'train' || count($x['known']) === count($sel))) $body .= ai_ds_json(['sha256' => $x['sha256'], 'split' => $sp, 'anns' => $x['anns']]) . "\n";
+            }
+        }
+        $ext = is_array($deps['tr_ext'] ?? null) ? $deps['tr_ext'] : null; $src = null;
+        if ($ext) {
+            $src = ['human' => $cnt['train'], 'pseudo' => 0, 'human_boxes' => array_sum($box), 'pseudo_boxes' => 0]; $seen = array_flip($hs);
+            foreach (!empty($ext['rows']) ? ($ext['rows'])($sel, $as) : [] as $x) {   // [{sha256, anns: [{class, box, source, conf?}]}]
+                if (!isset($R['train'][$x['sha256']]) || isset($seen[$x['sha256']]) || !$x['anns']) continue;
+                $seen[$x['sha256']] = 1; $cnt['train']++; $src['pseudo']++;
+                foreach ($x['anns'] as $a) { $box[$a['class']]++; $src[$a['source'] === 'human' ? 'human_boxes' : 'pseudo_boxes']++; }
+                $mf['train'] .= ai_ds_json(['sha256' => $x['sha256'], 'size' => $R['train'][$x['sha256']]]) . "\n";
+                $body .= ai_ds_json(['sha256' => $x['sha256'], 'split' => 'train', 'source' => 'pseudo', 'anns' => $x['anns']]) . "\n";
             }
         }
         if (!$cnt['train']) ai_pj_fail(422, 'Nenhuma imagem de treino tem todas as classes escolhidas verificadas. Marca a cobertura no Annotation Studio, ou declara que as imagens anotadas estão completas');
@@ -446,8 +462,9 @@ function ai_tr_api(PDO $pdo, string $action, string $method, int $uid, bool $isA
         foreach ($sel as $k => $i) $classes[] = ['index' => $k, 'id' => $i, 'name' => $all[$i] ?? "#$i"];
         $base = ['id' => $b['model_id'], 'version' => $b['version'], 'license' => $bm['license'], 'weights' => array_map(fn($w) => array_intersect_key($w, ['name' => 1, 'sha256' => 1, 'size' => 1, 'ref' => 1]), $bm['weights'])];
         $ds = ['id' => $did, 'version_id' => (int)$S['id'], 'number' => (int)$v['number'], 'name' => $S['c']['d']['name'], 'manifest_sha256' => $v['manifest_sha256']];
-        $spec = ai_ds_json(['format' => AI_TR_FORMAT, 'run' => $u, 'framework' => $fw, 'dataset' => $ds, 'classes' => $classes, 'base' => $base, 'params' => $par, 'images' => ['train' => $cnt['train'], 'val' => $cnt['val']],
-            'items_sha256' => hash('sha256', $body), 'checkpoints' => "$p/{run_id}/checkpoints", 'license' => AI_TR_FW[$fw]['license']['spdx']]);
+        $kd = $ext && !empty($ext['distill']) ? ($ext['distill'])($fw, $base, $classes) : null;   // verificado contra as classes e a implementação deste treino
+        $spec = ai_ds_json(['format' => $kd ? AI_TR_FORMAT_KD : AI_TR_FORMAT, 'run' => $u, 'framework' => $fw, 'dataset' => $ds, 'classes' => $classes, 'base' => $base, 'params' => $par, 'images' => ['train' => $cnt['train'], 'val' => $cnt['val']],
+            'items_sha256' => hash('sha256', $body), 'checkpoints' => "$p/{run_id}/checkpoints", 'license' => AI_TR_FW[$fw]['license']['spdx']] + ($kd ? ['distill' => $kd] : []) + ($src ? ['sources' => $src] : []));
         ai_emb_put($deps, AI_TR_BUCKET, "$p/request/spec.json", $spec, 'application/json');
         ai_emb_put($deps, AI_TR_BUCKET, "$p/request/items.jsonl", $body, 'application/x-ndjson');
         ai_emb_put($deps, 'ai-datasets', "$p/train-val.jsonl", $mf['train'] . $mf['val'], 'application/x-ndjson');
@@ -459,7 +476,7 @@ function ai_tr_api(PDO $pdo, string $action, string $method, int $uid, bool $isA
             ai_emb_put($deps, 'ai-datasets', "$p/$sp.jsonl", $mf[$sp], 'application/x-ndjson');
         }
         $cfg = ['params' => $par, 'classes' => $classes, 'base' => $base, 'dataset' => $ds, 'server_id' => $sid, 'vram_mb' => $vram, 'assume_complete' => $as, 'eval_test' => $eval && !empty($tr['test']), 'images' => $cnt, 'boxes' => array_sum($box), 'excluded' => $R['excluded'],
-                'truth' => $tr, 'package' => ['name' => AI_TR_FW[$fw]['pkg'], 'version' => ai_tr_package($fw)['version'] ?? null], 'license' => ['spdx' => AI_TR_FW[$fw]['license']['spdx'], 'accepted_by' => $uid, 'accepted_at' => $now]];
+                'truth' => $tr, 'package' => ['name' => AI_TR_FW[$fw]['pkg'], 'version' => ai_tr_package($fw)['version'] ?? null], 'license' => ['spdx' => AI_TR_FW[$fw]['license']['spdx'], 'accepted_by' => $uid, 'accepted_at' => $now]] + ($ext ? ['sources' => $src, 'distill' => $kd, 'study' => $ext['study'] ?? null] : []);
         $pdo->prepare("INSERT INTO aiimg_tr_runs (uuid, project_id, dataset_id, version_id, name, framework, config_json, request_sha, model_id, status, created_by, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,'training',?,?,?)")
             ->execute([$u, $S['project_id'], $did, $S['id'], $name, $fw, ai_ds_json($cfg), hash('sha256', $spec), $mid, $uid, $now, $now]);
         $r = ai_pj_row($pdo, 'SELECT * FROM aiimg_tr_runs WHERE uuid=?', [$u]);

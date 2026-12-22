@@ -1,6 +1,6 @@
 {
   "name": "pkactive",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "Active Learning e controlo de qualidade: escolhe as imagens prioritárias para anotar ou rever (incerteza, divergência entre modelos, diversidade, classes raras, outliers, possíveis erros de anotação, objectos por anotar) com os motivos de cada escolha, mede um modelo antes e depois de cada ciclo e analisa os erros das experiências (confusão, IoU, contagem, exemplos). Não executa modelos nem altera anotações.",
   "requires": {"python": "3.9", "agent": "2.8.0", "min_free_mb": 200},
   "plugins": {
@@ -28,6 +28,13 @@
     "analyze": {
       "module": "al_analyze", "function": "analyze", "kind": "plugin", "runtime": "python",
       "description": "Analisa as previsões guardadas de uma experiência: matriz de confusão, IoU, erros de contagem, falsos positivos e negativos (sem correr o modelo)",
+      "params": {},
+      "resources": {"cpus": 1, "mem_mb": 4096},
+      "timeout": 43200
+    },
+    "pseudo": {
+      "module": "al_pseudo", "function": "pseudo", "kind": "plugin", "runtime": "python",
+      "description": "Teacher–Student: compara professores na validação e junta as previsões deles em pseudo-labels, separando as aceites das que precisam de revisão humana (sem correr modelos)",
       "params": {},
       "resources": {"cpus": 1, "mem_mb": 4096},
       "timeout": 43200

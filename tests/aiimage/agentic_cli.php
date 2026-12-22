@@ -1,11 +1,11 @@
 <?php
-// Usado por test_agentic.py, test_active.py, test_training.py e test_experiments.py: o PK real (api/aiimage_agentic.php e o que ele chama) sobre SQLite em memória, com o MinIO numa pasta e o Job Manager numa tabela.
+// Usado por test_agentic.py, test_active.py, test_training.py, test_experiments.py e test_teacher.py: o PK real (api/aiimage_agentic.php e o que ele chama) sobre SQLite em memória, com o MinIO numa pasta e o Job Manager numa tabela.
 // Um pedido JSON por linha no stdin → uma resposta JSON por linha. php agentic_cli.php <pasta do S3>
 if (PHP_SAPI !== 'cli') { http_response_code(404); exit; }
-foreach (['media', 'explorer', 'studio', 'embeddings', 'models', 'sam3', 'grounding', 'workflow', 'active', 'training', 'experiments', 'agentic'] as $f) require_once __DIR__ . "/../../api/aiimage_$f.php";
+foreach (['media', 'explorer', 'studio', 'embeddings', 'models', 'sam3', 'grounding', 'workflow', 'active', 'training', 'experiments', 'teacher', 'agentic'] as $f) require_once __DIR__ . "/../../api/aiimage_$f.php";
 $dir = $argv[1];
 $pdo = new PDO('sqlite::memory:', null, null, [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION, PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC]);
-foreach (['pj', 'ds', 'an', 'io', 'on', 'md', 'ex', 'as', 'emb', 'mr', 'sam', 'gd', 'wf', 'ag', 'al', 'tr', 'xp'] as $s) ("ai_{$s}_schema")($pdo);
+foreach (['pj', 'ds', 'an', 'io', 'on', 'md', 'ex', 'as', 'emb', 'mr', 'sam', 'gd', 'wf', 'ag', 'al', 'tr', 'xp', 'ts'] as $s) ("ai_{$s}_schema")($pdo);
 ai_ag_schema($pdo); ai_tr_schema($pdo);   // idempotentes
 $pdo->exec("CREATE TABLE aiimg_store_objects (bucket TEXT, okey TEXT, key_hash TEXT, sha256 TEXT, size INT, name TEXT, created_by INT)");
 $pdo->exec("CREATE TABLE aiimg_servers (id INTEGER PRIMARY KEY, name TEXT, owner_id INT, token_hash TEXT, last_seen TEXT, maintenance INT DEFAULT 0, runtime_json TEXT)");
@@ -39,7 +39,7 @@ $depsFor = fn(int $u) => ['admin' => $u === 1, 'store' => $store,
         foreach (file($p) as $l) if (trim($l) !== '' && is_array($d = json_decode($l, true))) $fn($d);
         return true;
     }];
-$apis = [['AI_AG', null], ['AI_XP', fn($pdo, $a, $m, $uid, $adm, $names, $in, $get, $deps) => ai_xp_api($pdo, $a, $m, $uid, $adm, $names, $in, $get, $deps, $depsFor)], ['AI_TR', fn($pdo, $a, $m, $uid, $adm, $names, $in, $get, $deps) => ai_tr_api($pdo, $a, $m, $uid, $adm, $names, $in, $get, $deps, $depsFor, fn(int $u) => $u === 1)], ['AI_MR', fn($pdo, $a, $m, $uid, $adm, $names, $in, $get) => ai_mr_api($pdo, $a, $m, $uid, $adm, $in, $get, $names)], ['AI_AL', fn($pdo, $a, $m, $uid, $adm, $names, $in, $get, $deps) => ai_al_api($pdo, $a, $m, $uid, $adm, $names, $in, $get, $deps, $depsFor, fn(int $u) => $u === 1)], ['AI_ON', fn($pdo, $a, $m, $uid, $adm, $names, $in, $get) => ai_on_api($pdo, $a, $m, $uid, $adm, $names, $in, $get)], ['AI_WF', 'ai_wf_api'], ['AI_PJ', 'ai_pj_api'], ['AI_DS', 'ai_ds_api'], ['AI_AN', 'ai_an_api'], ['AI_GD', 'ai_gd_api'], ['AI_SAM', 'ai_sam_api'], ['AI_EMB', 'ai_emb_api'], ['AI_EX', 'ai_ex_api'], ['AI_AS', 'ai_as_api']];
+$apis = [['AI_AG', null], ['AI_TS', fn($pdo, $a, $m, $uid, $adm, $names, $in, $get, $deps) => ai_ts_api($pdo, $a, $m, $uid, $adm, $names, $in, $get, $deps, $depsFor, fn(int $u) => $u === 1)], ['AI_XP', fn($pdo, $a, $m, $uid, $adm, $names, $in, $get, $deps) => ai_xp_api($pdo, $a, $m, $uid, $adm, $names, $in, $get, $deps, $depsFor)], ['AI_TR', fn($pdo, $a, $m, $uid, $adm, $names, $in, $get, $deps) => ai_tr_api($pdo, $a, $m, $uid, $adm, $names, $in, $get, $deps, $depsFor, fn(int $u) => $u === 1)], ['AI_MR', fn($pdo, $a, $m, $uid, $adm, $names, $in, $get) => ai_mr_api($pdo, $a, $m, $uid, $adm, $in, $get, $names)], ['AI_AL', fn($pdo, $a, $m, $uid, $adm, $names, $in, $get, $deps) => ai_al_api($pdo, $a, $m, $uid, $adm, $names, $in, $get, $deps, $depsFor, fn(int $u) => $u === 1)], ['AI_ON', fn($pdo, $a, $m, $uid, $adm, $names, $in, $get) => ai_on_api($pdo, $a, $m, $uid, $adm, $names, $in, $get)], ['AI_WF', 'ai_wf_api'], ['AI_PJ', 'ai_pj_api'], ['AI_DS', 'ai_ds_api'], ['AI_AN', 'ai_an_api'], ['AI_GD', 'ai_gd_api'], ['AI_SAM', 'ai_sam_api'], ['AI_EMB', 'ai_emb_api'], ['AI_EX', 'ai_ex_api'], ['AI_AS', 'ai_as_api']];
 while (($l = fgets(STDIN)) !== false) {
     $q = json_decode($l, true); $uid = (int)($q['uid'] ?? 0); $adm = $uid === 1; $in = $q['in'] ?? [];
     try {
@@ -50,6 +50,12 @@ while (($l = fgets(STDIN)) !== false) {
             $r = ['errors' => $e];
         } elseif ($q['do'] === 'tr_sync') {   // o que o contacto de um agente faz
             $r = ['n' => ai_tr_sync($pdo, $depsFor(1), $depsFor, fn(int $u) => $u === 1, $names)];
+        } elseif ($q['do'] === 'ts_sync') {
+            $r = ['n' => ai_ts_sync($pdo, $depsFor(1), $depsFor, 50)];
+        } elseif ($q['do'] === 'ts_pareto') {
+            $r = ai_ts_pareto($q['rows'], $q['lim'] ?? []);
+        } elseif ($q['do'] === 'ts_file') {
+            $r = ai_ts_file($pdo, $q['get'], $uid, $adm);
         } elseif ($q['do'] === 'xp_sync') {
             $r = ['n' => ai_xp_sync($pdo, $depsFor(1), $depsFor)];
         } elseif ($q['do'] === 'engine') {

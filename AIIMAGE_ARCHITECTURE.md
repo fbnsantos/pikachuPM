@@ -694,6 +694,34 @@ Os pesos de ambos foram treinados em COCO, cujos termos não se conseguiram ler:
 - **MLflow: não se usa.** Execuções, parâmetros, métricas por época, ficheiros, modelos e origem já estão no PK e no MinIO. O MLflow seria outro serviço, outra base de dados e outro registo de modelos a manter iguais, sem as permissões por projecto do PK nem a ligação a imagens e anotações. Reavaliar se for preciso receber treinos feitos fora do PK.
 - **Limites**: compara caixas (as máscaras do SAM 3 entram pela caixa); sem memória da GPU nas avaliações feitas antes de `peak_vram_mb`. **Não validado**: MySQL e MinIO reais, modelos reais, datasets grandes.
 
+### 4.33 Teacher–Student: pseudo-labels, destilação, exportação e dispositivos edge (PK schema 33, `pkactive` 1.2, `pkyolo` e `pkrtdetr` 1.1, `pkedge` 1.0)
+
+`api/aiimage_teacher.php` (`ts_*`; tabelas `aiimg_ts_studies|rounds|items|trains|exports|measures`) e a página `app/teacher-student.js`. Um estudo = versão **publicada** + classes + 1 a 5 professores + estudante + regras.
+
+| | Pseudo-labeling | Knowledge distillation |
+|---|---|---|
+| O que passa do professor | anotações escritas em imagens por anotar | saídas (logits) ou características, durante o treino |
+| Cria anotações | sim, marcadas `source: pseudo` | não |
+| Professores possíveis | qualquer um que devolva caixas (Grounding DINO, SAM 3, modelos treinados no PK) | só da mesma arquitectura e com as mesmas classes na mesma ordem |
+| Onde corre | tarefas antes do treino | dentro da tarefa de treino |
+
+As duas podem juntar-se no mesmo treino e ficam registadas em separado (`sources` e `distill` na configuração, no pedido e na descrição do modelo).
+
+- **Ciclo** (`ts_round`): os professores prevêem as mesmas imagens de treino por verificar e as de validação; `pkactive.pseudo` (`al_pseudo.py`, só CPU) junta as caixas da mesma classe por IoU, mede cada professor e o consenso na validação e separa **aceite**, **dúvida** e ignorado. O limiar é fixo ou, por classe, o menor que atinge a precisão pedida na validação; sem dados para isso a classe vai toda para revisão. Um objecto em dúvida basta para a imagem esperar por uma pessoa. O PK recalcula o estado de cada imagem ao importar.
+- **Regras das anotações**: o que uma pessoa anotou, verificou ou rejeitou ganha sempre; uma imagem sem detecções não se trata como vazia; pseudo-labels aceites ficam só no pedido de treino, nunca como anotações validadas; `ts_review` grava propostas pendentes e cria uma tarefa pelo caminho normal (`wf_task_create`).
+- **Teste**: não serve para comparar professores, escolher limiares, receber pseudo-labels, calibrar ou medir variantes. A avaliação no teste no fim de um treino é opcional e vem desligada. Um professor que treinou com imagens da validação aparece com aviso.
+- **Treino** (`ts_train`): é um treino do Training Manager; os campos de origem e professor entram por `$deps['tr_ext']`, só do servidor. `tr_create` ignora-os se vierem do browser.
+- **Destilação**: YOLO usa a implementação da Ultralytics (`distill_model`), só características e só na mesma família. RT-DETR (`kd.py`): logits (emparelhamento húngaro, BCE + L1 + GIoU), características (KL por canal nos 3 mapas do codificador, com adaptador 1×1) ou ambos. `ai_ts_kd` decide e explica quando não é possível; o plugin volta a verificar.
+- **Ciclos seguintes**: os professores e as regras podem mudar; um estudante já treinado pode ser professor.
+- **Exportação** (`<pacote>.export`, `tr_export.py`): YOLO → ONNX, ONNX INT8, NCNN e NCNN FP16; RT-DETR → ONNX e ONNX INT8. INT8 é quantização estática do ONNX Runtime, calibrada só com imagens de treino. Cada variante é comparada com o original nas imagens de calibração (detecções em comum) e sai num `.zip` com modelo, `edge.json`, `edge_run.py` (sem PyTorch) e `LEIA-ME.txt`. Uma variante que falhe não estraga as outras.
+- **Medição** (`pkedge.measure`, só CPU): corre no dispositivo escolhido, servidor ou Raspberry Pi de 64 bits emparelhado com o agente do PK, e regista mAP na validação congelada do treino, latência p50 e p95, pico de memória, tempo de carga, dimensão, dispositivo, threads e temperatura.
+- **Comparação** (`ts_compare`): só entre medições do mesmo dispositivo, com os mesmos threads e a mesma validação. Mostra a frente de Pareto (precisão contra latência) e o mais preciso dentro dos limites de latência, dimensão e memória.
+- **Cópias iguais**: `tr_core.py` (`pkyolo`, `pkrtdetr`, `pkedge`), `edge_run.py` (os três), `tr_plugin.py` e `tr_export.py` (`pkyolo`, `pkrtdetr`).
+- **Instalar**: publicar os quatro pacotes; receita `edge-export` no ambiente `pk-ai` de quem exporta e `edge-runtime` (`pk-edge`) em quem mede.
+- **Ficheiros**: `ai-experiments/teacher/<ciclo>/…`, `ai-experiments/exports/<uuid>/<run_id>/<variante>/` e `…/measures/<uuid>/`.
+- **Licenças**: quem cria o estudo confirma que as dos professores permitem treinar outro modelo com os resultados deles; fica registado. Exportar não muda a licença do modelo (YOLO continua AGPL-3.0).
+- **Não validado**: destilação, exportação e quantização com as bibliotecas reais (GPU, Ultralytics, `transformers`, ONNX Runtime, NCNN); Raspberry Pi; MySQL e MinIO reais. A leitura das saídas ONNX não foi testada por falta do `numpy`. Sem formatos para NPU (Hailo, Coral, TensorRT).
+
 ## 6. Ficheiros no servidor de IA
 
 | Caminho | Conteúdo |
@@ -845,6 +873,7 @@ Custo: leitura de 3–4 ficheiros pequenos de `/proc` + um JSON de ≤ ~7 KB (< 
 | `tests/aiimage/test_active.py` (com `agentic_cli.php`) | Active Learning: cada estratégia com contas feitas à mão, AP como no COCO, e o circuito completo com o PK real (SQLite) e os pacotes reais; prova que imagens de teste não são escolhidas, contadas, comparadas nem medidas, mesmo com um servidor que as devolva |
 | `tests/aiimage/test_training.py` (com `agentic_cli.php`) | Training Manager: métricas feitas à mão, checkpoints, e o circuito completo com o PK real (SQLite), o runner real e os dois pacotes com um backend simulado: teste fora do treino, retoma com o mesmo resultado, checkpoint plantado recusado, registo, avaliação única |
 | `tests/aiimage/test_experiments.py` (com `agentic_cli.php`) e `ui/experiments.test.js` | Experiments: matriz, IoU, contagem e tipos de erro com contas à mão, coincidência com a avaliação do treino, circuito completo com o PK real (SQLite), o runner e os plugins reais com modelos simulados, isolamento do teste, permissões, origem, resultados forjados; e a página |
+| `tests/aiimage/test_teacher.py` (com `agentic_cli.php`) e `ui/teacher-student.test.js` | Teacher–Student: consenso, limiares e estados com contas à mão, circuito completo com o PK real (SQLite), o runner e os plugins reais com modelos simulados (prever, juntar, rever, treinar, destilar, exportar, medir, comparar), isolamento do teste, compatibilidade da destilação, resultados forjados, cópias iguais entre pacotes; e a página |
 | `tests/aiimage/ui/training.test.js` | página Training sobre o backend real: formulário, andamento, gráficos, falha e retoma, avaliação, ficheiros |
 | `tests/aiimage/ui/active.test.js` | página Active Learning sobre o backend real e motivos no Annotation Studio |
 | `tests/aiimage/test_setup.php` | activação de modelos: manifestos e receitas reais, agente simulado, retoma do envio, falhas, repetir, cancelar, permissões |

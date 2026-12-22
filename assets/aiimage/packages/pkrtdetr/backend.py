@@ -2,6 +2,7 @@
 """RT-DETR / RT-DETRv2 pela biblioteca transformers (Apache-2.0: ver LICENSE_NOTICE.md). Optimização como no repositório original: AdamW, taxa menor no backbone,
 corte de gradiente 0,1 e média móvel dos pesos (EMA), que é a que se valida e se entrega. Aumentos: espelho, recorte e cor (não inclui todos os do original)."""
 import copy
+import inspect
 import math
 import os
 import random
@@ -67,7 +68,7 @@ def collate(rows):
 
 
 class Backend:
-    libs = ("transformers", "safetensors", "scipy")
+    libs, layout = ("transformers", "safetensors", "scipy"), "rtdetr"
 
     def size(self, p):
         from PIL import Image
@@ -102,11 +103,17 @@ class Backend:
         ema = copy.deepcopy(model).eval()
         for q in ema.parameters():
             q.requires_grad_(False)
+        kd = None
+        if job.distill:   # depois da cópia para a EMA: as ligações ao professor não vão com ela
+            import kd as K
+            kd = K.Distiller(t, model, self._load(job.teacher_dir)[0], job.distill, dev)
         groups = {}
         for n, q in model.named_parameters():
             if q.requires_grad:
                 bb, nd = "backbone" in n, q.ndim < 2   # normas e enviesamentos sem weight decay
                 groups.setdefault((bb, nd), []).append(q)
+        if kd and len(kd.adapt):
+            groups[(False, None)] = list(kd.adapt.parameters())
         top = [p["lr0"] * (p["backbone_lr"] if bb else 1) for bb, _ in groups]
         opt = t.optim.AdamW([{"params": v, "lr": l, "weight_decay": 0.0 if nd else p["weight_decay"]} for ((_, nd), v), l in zip(groups.items(), top)])
         amp = p["amp"] and dev != "cpu"
@@ -123,6 +130,8 @@ class Backend:
             ema.load_state_dict(s["ema"])
             opt.load_state_dict(s["opt"])
             scaler.load_state_dict(s["scaler"]) if s["scaler"] else None
+            if kd and len(kd.adapt):
+                kd.adapt.load_state_dict(s["kd"])
             step, best, since = s["step"], s["best"], s["since"]
             for f in os.listdir(D):
                 shutil.copyfile(os.path.join(D, f), os.path.join(bd, f))
@@ -139,11 +148,16 @@ class Backend:
                 for g, l in zip(opt.param_groups, top):
                     g["lr"] = l * f
                 with t.autocast("cuda" if dev != "cpu" else "cpu", dtype=dt, enabled=amp):
-                    o = model(pixel_values=x.to(dev, non_blocking=True), labels=[{a: b.to(dev) for a, b in q.items()} for q in y])
-                if not math.isfinite(float(o.loss)):
+                    x = x.to(dev, non_blocking=True)
+                    o = model(pixel_values=x, labels=[{a: b.to(dev) for a, b in q.items()} for q in y])
+                    loss, extra = o.loss, {}
+                    if kd:
+                        more, extra = kd(x, o)
+                        loss = loss + more
+                if not math.isfinite(float(loss)):
                     raise core.TrainError("a perda deixou de ser um número na época %d: baixa lr0 ou desliga amp" % ep)
                 opt.zero_grad(set_to_none=True)
-                scaler.scale(o.loss).backward()
+                scaler.scale(loss).backward()
                 scaler.unscale_(opt)
                 t.nn.utils.clip_grad_norm_(model.parameters(), 0.1)
                 scaler.step(opt)
@@ -154,7 +168,9 @@ class Backend:
                     ms = model.state_dict()
                     for a, v in ema.state_dict().items():
                         v.mul_(d).add_(ms[a], alpha=1 - d) if v.dtype.is_floating_point else v.copy_(ms[a])
-                tot, n = tot + float(o.loss) * len(y), n + len(y)
+                tot, n = tot + float(loss) * len(y), n + len(y)
+                for a, v in extra.items():
+                    parts[a] = parts.get(a, 0.0) + v * len(y)
                 for a in ("loss_vfl", "loss_bbox", "loss_giou"):
                     if o.loss_dict and a in o.loss_dict:
                         parts[a] = parts.get(a, 0.0) + float(o.loss_dict[a]) * len(y)
@@ -173,7 +189,7 @@ class Backend:
                 ema.save_pretrained(bd, safe_serialization=True)
                 proc.save_pretrained(bd)
             job.epoch_end(ep, best=better, train_loss=tot / max(1, n), map50=m["ap50"], map=m["ap"], precision=m["precision"], recall=m["recall"], lr=max(g["lr"] for g in opt.param_groups), parts={a: v / n for a, v in parts.items()})
-            t.save({"model": model.state_dict(), "ema": ema.state_dict(), "opt": opt.state_dict(), "scaler": scaler.state_dict(), "step": step, "best": best, "since": since}, sp)
+            t.save({"model": model.state_dict(), "ema": ema.state_dict(), "opt": opt.state_dict(), "scaler": scaler.state_dict(), "step": step, "best": best, "since": since, "kd": kd.adapt.state_dict() if kd else None}, sp)
             stop = ep == job.epochs or bool(p["patience"] and since >= p["patience"])
             job.checkpoint(ep, dict({"state.pt": sp}, **{"best/" + f: os.path.join(bd, f) for f in os.listdir(bd)}), stop)
             if stop:
@@ -187,6 +203,27 @@ class Backend:
             o = model(pixel_values=x)
         rs = proc.post_process_object_detection(o, threshold=0.001, target_sizes=[(i.height, i.width) for i in ims])
         return [[(int(l), b, float(s)) for s, l, b in zip(r["scores"].tolist(), r["labels"].tolist(), r["boxes"].tolist())] for r in rs]
+
+    def export_onnx(self, model_dir, path, imgsz):
+        model, _ = self._load(model_dir)
+        t = self.torch
+
+        class Net(t.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.m = model.eval()
+
+            def forward(self, images):
+                o = self.m(pixel_values=images)
+                return o.logits, o.pred_boxes
+        kw = dict(opset_version=17, input_names=["images"], output_names=["logits", "boxes"])   # grid_sample só existe a partir da 16
+        if "dynamo" in inspect.signature(t.onnx.export).parameters:
+            kw["dynamo"] = False
+        with t.no_grad():
+            t.onnx.export(Net().eval(), (t.zeros(1, 3, imgsz, imgsz),), path, **kw)
+
+    def export_ncnn(self, model_dir, d, imgsz, half):
+        raise core.TrainError("o RT-DETR não se exporta para NCNN")
 
     def predictor(self, model_dir, imgsz, names):
         model, proc = self._load(model_dir)

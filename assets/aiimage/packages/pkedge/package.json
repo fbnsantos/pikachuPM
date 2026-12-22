@@ -1,0 +1,15 @@
+{
+  "name": "pkedge",
+  "version": "1.0.0",
+  "description": "Mede modelos exportados (ONNX, NCNN) no próprio dispositivo: latência, memória, arranque e precisão. Só CPU, sem PyTorch: corre em servidores e em Raspberry Pi de 64 bits emparelhados com o PK.",
+  "requires": {"python": "3.9", "agent": "2.8.0", "min_free_mb": 500},
+  "plugins": {
+    "measure": {
+      "module": "edge_plugin", "function": "measure", "kind": "infer", "runtime": "venv", "venv": {"name": "pk-edge", "create": false},
+      "description": "Mede um modelo exportado neste dispositivo: latência, memória e, com a validação completa, a precisão",
+      "params": {},
+      "resources": {"cpus": 1, "mem_mb": 512},
+      "timeout": 86400
+    }
+  }
+}

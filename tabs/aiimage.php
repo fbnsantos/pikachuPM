@@ -26,6 +26,7 @@ $AIIMG_NAV = [
         'active-learning' => ['Active Learning', 'arrow-repeat', ['file' => true, 'ctx' => true, 'desc' => 'Escolher o que anotar ou rever a seguir, com os motivos, e medir os modelos antes e depois de cada ciclo.']],
         'pipelines'       => ['Pipelines', 'diagram-3', ['collapse' => true, 'desc' => 'Pipeline Builder: encadear pré-processamento, treino, avaliação e exportação.']],
         'training'        => ['Training', 'cpu', ['file' => true, 'ctx' => true, 'desc' => 'Treinar detectores (YOLO, RT-DETR) nos servidores emparelhados: métricas, checkpoints, retoma, avaliação e registo do modelo.']],
+        'teacher-student' => ['Teacher–Student', 'mortarboard', ['file' => true, 'ctx' => true, 'desc' => 'Modelos professores a treinar um estudante mais leve: pseudo-labels, destilação, exportação para dispositivos edge e comparação entre precisão e custo.']],
         'experiments'     => ['Experiments', 'graph-up', ['file' => true, 'ctx' => true, 'desc' => 'Consultar e comparar treinos e inferências: métricas, confusão, hiperparâmetros, erros e origem de cada resultado.']],
     ],
     'INFRASTRUCTURE' => [

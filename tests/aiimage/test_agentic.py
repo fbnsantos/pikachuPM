@@ -78,7 +78,7 @@ for i in range(1, 9):
     s = hashlib.sha256(b).hexdigest()
     IMG[s] = b
     k = "sha256/%s/%s/%s" % (s[:2], s[2:4], s)
-    sql("INSERT INTO aiimg_store_objects VALUES ('ai-raw','%s','%s','%s',%d,'voo/%02d.jpg')" % (k, hashlib.sha256(k.encode()).hexdigest(), s, len(b), i))
+    sql("INSERT INTO aiimg_store_objects (bucket, okey, key_hash, sha256, size, name) VALUES ('ai-raw','%s','%s','%s',%d,'voo/%02d.jpg')" % (k, hashlib.sha256(k.encode()).hexdigest(), s, len(b), i))
 SH = list(IMG)
 C = api(RES, "collection_save", project_id=P, name="Voo", modality="rgb")[1]["id"]
 api(RES, "collection_import", id=C, mode="store", prefix="voo/")
@@ -559,15 +559,24 @@ ok(get(RP)["run"]["status"] == "done" and one("SELECT status FROM aiimg_ds_versi
 c, r = say("Treina um modelo com 20 épocas", CH)
 engine(r["run"])
 ok("pacote de treino" in (get(r["run"])["run"]["error"] or ""), "sem pacote de treino, di-lo em vez de inventar")
-ok(say("Treina um modelo", CH, train={"id": "pkx.train"})[0] == 422, "pacote de treino não instalado recusado")
-rt = {"plugins": [{"id": "pkx.train", "kind": "train", "description": "treino", "resources": {"gpus": 1, "vram_mb": 8000}, "params": {"epochs": {"type": "int"}}}, {"id": "pkgrounding.batch"}]}
+ok(say("Treina um modelo", CH, train={"id": "yolo|yolo11n|1.0"})[0] == 422, "modelo a treinar não disponível recusado")
+ym = json.load(open(os.path.join(A, "packages/pkyolo/models/yolo11n.json"), encoding="utf-8"))
+ym["weights"][0].update(sha256="b" * 64, size=1)
+assert raw(do="model", manifest=ym)[0] == 200
+rt = {"plugins": [{"id": "pkyolo.train", "kind": "train", "resources": {"gpus": 1, "vram_mb": 8000}}, {"id": "pkgrounding.batch"}]}
 sql("INSERT INTO aiimg_servers (id, name, owner_id, token_hash, runtime_json) VALUES (1,'gpu',%d,'h','%s')" % (RES, json.dumps(rt)))
-ok([t["id"] for t in api(RES, "ag_options", get={"version_id": V})[1]["trainers"]] == ["pkx.train"] and api(OWNER, "ag_options", get={"version_id": V})[1]["trainers"] == [], "pacotes de treino dos servidores de cada pessoa")
-c, r = say("Treina um modelo com 20 épocas", CH, train={"id": "pkx.train"})
+ok([t["id"] for t in api(RES, "ag_options", get={"version_id": V})[1]["trainers"]] == ["yolo|yolo11n|1.0"] and api(OWNER, "ag_options", get={"version_id": V})[1]["trainers"] == [], "modelos que cada pessoa pode treinar nos seus servidores")
+c, r = say("Treina um modelo com 20 épocas", CH, train={"id": "yolo|yolo11n|1.0"})
 RT = r["run"]
+for x in (SH[-1], SH[1]):
+    c, y = api(OWNER, "an_put", dataset_id=D, document={"format": "pk-aiimage-annotation", "schema_version": "1.0", "image": {"sha256": x, "width": 40, "height": 30}, "annotations": [
+        {"id": "tr-" + x[:8], "image": x, "type": "bbox", "class": {"id": 2}, "origin": "human", "bbox": {"x": 1, "y": 1, "w": 20, "h": 20}}]})
+    assert c == 200, y
+c, y = api(OWNER, "cov_set", dataset_id=D, images=SH, coverage={"status": "complete", "complete": [1, 2, 3]})
+assert c == 200, y
 engine(RT)
 g = get(RT)
-ok(g["run"]["status"] == "awaiting" and [x["code"] for x in g["plans"][0]["estimate"]["confirm"]] == ["train"] and g["plans"][0]["estimate"]["steps"][0]["servers"] == ["gpu"] and g["plans"][0]["estimate"]["total"]["vram_mb"] == 8000, "treino: confirmação, servidor capaz e VRAM", g["plans"])
+ok(g["run"]["status"] == "awaiting" and [x["code"] for x in g["plans"][0]["estimate"]["confirm"]] == ["train"] and g["plans"][0]["estimate"]["steps"][0]["servers"] == ["gpu"] and g["plans"][0]["estimate"]["total"]["vram_mb"] == 8000 and "AGPL-3.0" in g["plans"][0]["estimate"]["confirm"][0]["msg"], "treino: confirmação com a licença, servidor capaz e VRAM", g["plans"])
 api(RES, "ag_plan_decide", uuid=RT, rev=1, decision="approve", confirm=["train"])
 _work, work = work, lambda: None      # o pacote de treino é só um nome neste teste
 engine(RT)
@@ -576,10 +585,11 @@ g = get(RT)
 tj = g["calls"][0]["job_uuid"]
 sp = json.loads(one("SELECT spec FROM jobs WHERE uuid='%s'" % tj))
 mf = [json.loads(l) for l in open(os.path.join(S3, sp["inputs"][1]["ref"]))]
-rq = os.path.join(S3, sp["inputs"][0]["ref"])
-an = [json.loads(l) for l in open(os.path.join(rq, "annotations.jsonl"))]
-ok(g["run"]["status"] == "done" and sp["type"] == "pkx.train" and sp["category"] == "training" and sp["params"] == {"epochs": 20}, "treino lançado como tarefa do Job Manager", (g["run"], sp))
-ok(sorted({m["split"] for m in mf}) == ["train", "val"] and len(mf) == 7 and SH[0] not in {m["sha256"] for m in mf} and SH[0] not in {a["sha256"] for a in an} and an, "o conjunto de teste não sai do PK: nem imagens nem anotações", [m["split"] for m in mf])
+an = [json.loads(l) for l in open(os.path.join(S3, sp["inputs"][0]["ref"], "items.jsonl"))]
+tr = g["calls"][0]["result"]["training"]
+ok(g["run"]["status"] == "done" and sp["type"] == "pkyolo.train" and sp["category"] == "training" and sp["params"]["epochs"] == 20 and one("SELECT job_uuid FROM aiimg_tr_runs WHERE uuid='%s'" % tr) == tj, "treino lançado pelo Training Manager", (g["run"], sp))
+ok({m["split"] for m in an} == {"train", "val"} and SH[0] not in {m["sha256"] for m in mf} | {a["sha256"] for a in an}, "o conjunto de teste não entra no treino: nem imagens nem anotações", an)
+ok(json.loads(one("SELECT config_json FROM aiimg_tr_runs WHERE uuid='%s'" % tr))["license"]["accepted_by"] == RES, "fica registado quem aceitou a licença")
 ok(g["calls"][0]["job"]["status"] == "queued" and api(RES, "ag_step_stop", uuid=RT, plan=1, step="s1")[0] == 200 and one("SELECT status FROM jobs WHERE uuid='%s'" % tj) == "cancelled", "o treino acompanha-se e interrompe-se na conversa")
 
 # tarefas pesadas

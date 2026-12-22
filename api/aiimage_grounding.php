@@ -373,7 +373,7 @@ function ai_gd_api(PDO $pdo, string $action, string $method, int $uid, bool $isA
                     $run = $done ? ai_emb_get_json($deps, "grounding/batches/{$b['uuid']}/out/run.json") : null;
                     $ok = $done && $run && ($run['format'] ?? '') === 'pkgrounding-batch/1';
                     $pdo->prepare("UPDATE aiimg_gd_batches SET status=?, summary_json=?, error=?, updated_at=? WHERE id=?")
-                        ->execute([$ok ? 'ready' : 'failed', $ok ? ai_ds_json(array_intersect_key($run, array_flip(['images', 'proposals', 'failed', 'complete', 'seconds', 'stats', 'shards', 'items']))) : null, $ok ? null : ($done ? 'resultado em falta' : 'a tarefa não terminou com sucesso'), $now, $b['id']]);
+                        ->execute([$ok ? 'ready' : 'failed', $ok ? ai_ds_json(array_intersect_key($run, array_flip(['images', 'proposals', 'failed', 'complete', 'seconds', 'stats', 'shards', 'items', 'package']))) : null, $ok ? null : ($done ? 'resultado em falta' : 'a tarefa não terminou com sucesso'), $now, $b['id']]);
                     $b = ai_pj_row($pdo, "SELECT * FROM aiimg_gd_batches WHERE id=?", [$b['id']]);
                 }
             }

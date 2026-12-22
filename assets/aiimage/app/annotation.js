@@ -190,7 +190,7 @@
     try {
       const WF = await A.wf();
       if (img !== my || !el) return;
-      WF.studioBar(host, {version_id: my.dataset.version_id, sha256: my.image.sha256, workflow: my.workflow, classes: Object.fromEntries(classes().map(c => [c.id, c.name])),
+      WF.studioBar(host, {version_id: my.dataset.version_id, sha256: my.image.sha256, workflow: my.workflow, errors: my.model_errors, classes: Object.fromEntries(classes().map(c => [c.id, c.name])),
         before: flush, reload: () => go(cur), next: wfNext, changed: w => { my.workflow = w; if (img === my) { wfQueue(); wfBar(); } }});
     } catch (e) { host.innerHTML = ''; }
   }

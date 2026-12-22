@@ -90,6 +90,7 @@ function ai_as_view(PDO $pdo, array $S, array $it, int $uid, callable $uname, ar
                           'classes' => array_map(fn($c) => ['id' => (int)$c['id'], 'name' => $c['name'], 'color' => $c['color'] ?? null, 'parent' => $c['parent'] ?? null, 'attributes' => $c['attributes'] ?? []],
                                                  is_array($ont['classes'] ?? null) ? $ont['classes'] : [])],
             'caps' => array_values(array_intersect(['annotate', 'review'], $S['caps'])), 'me' => ['id' => $uid, 'name' => $uname($uid)],
+            'model_errors' => function_exists('ai_xp_why') ? ai_xp_why($pdo, $S, $sha) : null,
             'workflow' => function_exists('ai_wf_image_info') ? ai_wf_image_info($pdo, $S, $sha, $uid, $uname) : null];   // tarefa, estado, quem, comentários (aiimage_workflow.php)
 }
 

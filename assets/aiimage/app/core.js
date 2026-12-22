@@ -67,6 +67,13 @@
     },
     // modal partilhado (um de cada vez)
     modal(title, html, size) {
+      const md = document.getElementById('aiModal');
+      if (!md.dataset.bound) {
+        md.dataset.bound = 1;
+        md.addEventListener('show.bs.modal', () => { md.dataset.opening = 1; });
+        md.addEventListener('shown.bs.modal', () => { delete md.dataset.opening; if (md.dataset.close) { delete md.dataset.close; A.closeModal(); } });
+      }
+      delete md.dataset.close;   // conteúdo novo: esquece um fecho pedido para o anterior
       document.getElementById('aiModalTitle').textContent = title;
       const mb = document.getElementById('aiModalBody');
       mb.onclick = mb.onchange = mb.oninput = null;   // o modal é partilhado: um módulo não herda o handler de outro
@@ -77,7 +84,10 @@
       bootstrap.Modal.getOrCreateInstance(document.getElementById('aiModal')).show();
       return document.getElementById('aiModalBody');
     },
-    closeModal() { bootstrap.Modal.getInstance(document.getElementById('aiModal'))?.hide(); },
+    closeModal() {   // o Bootstrap ignora hide() durante a animação de abertura: nesse caso fecha quando ela acabar
+      const m = document.getElementById('aiModal');
+      if (m.dataset.opening) m.dataset.close = 1; else bootstrap.Modal.getInstance(m)?.hide();
+    },
     modalOpen: () => document.getElementById('aiModal').classList.contains('show'),
     async refresh() {
       A.data = await A.api('list');

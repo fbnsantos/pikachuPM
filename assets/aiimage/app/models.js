@@ -118,6 +118,7 @@
     return `${D.is_admin ? `<div class="mb-3"><div class="btn-group btn-group-sm me-1"><button class="btn btn-success dropdown-toggle" data-bs-toggle="dropdown" id="mrUp"><i class="bi bi-cloud-upload"></i> Enviar pesos e activar</button>
           <ul class="dropdown-menu">${DINO.map((d, i) => `<li><a class="dropdown-item" href="#" data-upw="${i}">DINOv3 ${esc(d.name)}</a></li>`).join('')}<li><hr class="dropdown-divider"></li>
             <li><a class="dropdown-item" href="#" data-sam="up">SAM 3</a></li><li><a class="dropdown-item" href="#" data-gd="up">Grounding DINO</a></li><li><hr class="dropdown-divider"></li>
+            <li><h6 class="dropdown-header">Modelos base para treinar</h6></li>${BASES.map((b, i) => `<li><a class="dropdown-item" href="#" data-trb="${i}">${esc(b[2])}</a></li>`).join('')}<li><hr class="dropdown-divider"></li>
             <li><a class="dropdown-item" href="#" data-upw="x">Outro modelo (só envia os pesos)</a></li></ul></div>
         <button class="btn btn-sm btn-outline-primary" id="mrNew"><i class="bi bi-plus-lg"></i> Novo modelo</button>
         <div class="btn-group btn-group-sm ms-1"><button class="btn btn-outline-primary dropdown-toggle" data-bs-toggle="dropdown"><i class="bi bi-stars"></i> Novo modelo DINOv3</button>
@@ -381,10 +382,23 @@
     } catch (e) { msg = {ok: false, t: e.message}; draw(); }
   }
 
+  // modelos base do Training (pacotes pkyolo e pkrtdetr)
+  const BASES = [['pkyolo', 'yolo11n', 'YOLO11 nano (AGPL-3.0)'], ['pkyolo', 'yolo11m', 'YOLO11 médio (AGPL-3.0)'], ['pkrtdetr', 'rtdetr-r50vd', 'RT-DETR R50vd (Apache-2.0)'], ['pkrtdetr', 'rtdetr-v2-r18vd', 'RT-DETRv2 R18vd (Apache-2.0)']];
+  async function trainBase(i) {
+    const [p, f, t] = BASES[i];
+    try {
+      const r = await fetch(`${window.AIIMG_CFG?.base || 'assets/aiimage/app/'}../packages/${p}/models/${f}.json?_=${Date.now()}`, {credentials: 'same-origin'});
+      if (!r.ok) throw new Error('Não foi possível ler o manifesto de exemplo (' + r.status + ')');
+      return activate({manifest: await r.json(), title: t});
+    } catch (e) { msg = {ok: false, t: e.message}; draw(); }
+  }
+
   // ── eventos ──
   async function onClick(ev) {
     const gm = ev.target.closest('[data-gd]');
     if (gm) { ev.preventDefault(); return gdAction(gm.dataset.gd); }
+    const tb = ev.target.closest('[data-trb]');
+    if (tb) { ev.preventDefault(); return trainBase(+tb.dataset.trb); }
     const uw = ev.target.closest('[data-upw]');
     if (uw) { ev.preventDefault(); return uploadWeights(uw.dataset.upw === 'x' ? null : +uw.dataset.upw); }
     const sm = ev.target.closest('[data-sam]');

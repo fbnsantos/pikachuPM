@@ -9,7 +9,7 @@ require __DIR__ . '/../../api/aiimage_media.php';   // inclui ontologias, datase
 require __DIR__ . '/../../api/aiimage_context.php';
 require __DIR__ . '/../../api/aiimage_explorer.php';
 require __DIR__ . '/../../api/aiimage_studio.php';
-foreach (['embeddings', 'models', 'sam3', 'grounding', 'workflow', 'active', 'agentic'] as $f) require_once __DIR__ . "/../../api/aiimage_$f.php";
+foreach (['embeddings', 'models', 'sam3', 'grounding', 'workflow', 'active', 'training', 'experiments', 'agentic'] as $f) require_once __DIR__ . "/../../api/aiimage_$f.php";
 [, $db, $action, $method, $uid] = $argv + [null, null, '', 'GET', '2'];
 $uid = (int)$uid;
 $pdo = new PDO('sqlite:' . $db, null, null, [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION, PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC]);
@@ -24,7 +24,7 @@ ai_md_schema($pdo);
 ai_cx_schema($pdo);
 ai_ex_schema($pdo);
 ai_as_schema($pdo);
-foreach (['emb', 'mr', 'sam', 'gd', 'wf', 'ag', 'al'] as $s) ("ai_{$s}_schema")($pdo);
+foreach (['emb', 'mr', 'sam', 'gd', 'wf', 'ag', 'al', 'tr', 'xp'] as $s) ("ai_{$s}_schema")($pdo);
 // servidores emparelhados (só as colunas que o contexto lê): dois online, um offline, um em manutenção
 $pdo->exec("CREATE TABLE IF NOT EXISTS aiimg_servers (id INTEGER PRIMARY KEY, name TEXT, owner_id INT, token_hash TEXT, last_seen TEXT, maintenance INT DEFAULT 0, runtime_json TEXT)");
 $pdo->exec("INSERT OR IGNORE INTO aiimg_servers VALUES (1, 'gpu-lab-01', 1, 'h1', NULL, 0, '{\"plugins\":[{\"id\":\"pkmedia.prepare\"},{\"id\":\"pkio.ds_import\"}]}'),
@@ -50,8 +50,8 @@ $store = [
     },
 ];
 if ($fresh) {   // dados de exemplo, criados pela própria API
-    $pdo->exec("CREATE TABLE aiimg_store_objects (bucket TEXT, okey TEXT, key_hash TEXT, sha256 TEXT, size INT, name TEXT)");
-    $pdo->prepare("INSERT INTO aiimg_store_objects VALUES ('ai-datasets', ?, ?, ?, 2100000, NULL)")
+    $pdo->exec("CREATE TABLE aiimg_store_objects (bucket TEXT, okey TEXT, key_hash TEXT, sha256 TEXT, size INT, name TEXT, created_by INT)");
+    $pdo->prepare("INSERT INTO aiimg_store_objects (bucket, okey, key_hash, sha256, size, name) VALUES ('ai-datasets', ?, ?, ?, 2100000, NULL)")
         ->execute(['vinhas/1/manifest.jsonl', hash('sha256', 'vinhas/1/manifest.jsonl'), '9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08']);
     $api = fn($u, $a, $in) => ai_pj_api($pdo, $a, 'POST', $u, $u === 1, $names, $in, []);
     $p1 = $api(2, 'project_save', ['name' => 'Vinhas', 'description' => "Detecção de doenças em folhas de videira.\nImagens de drone e de telemóvel.", 'tags' => 'agricultura, visão, drone'])['id'];
@@ -69,7 +69,7 @@ if ($fresh) {   // dados de exemplo, criados pela própria API
     $api(3, 'project_member', ['id' => $p2, 'user_id' => 4, 'role' => 'researcher']);
     try { ai_pj_api($pdo, 'project_member', 'POST', 6, false, $names, ['id' => $p1, 'user_id' => 6, 'role' => 'manager'], []); } catch (AiPjError $e) {}   // recusa no histórico
     // Dataset Manager: 240 originais no ai-raw (2 campanhas × 3 quintas × 4 dias + 2 vídeos), uma colecção, um dataset publicado
-    $raw = $pdo->prepare("INSERT INTO aiimg_store_objects VALUES ('ai-raw', ?, ?, ?, ?, ?)");
+    $raw = $pdo->prepare("INSERT INTO aiimg_store_objects (bucket, okey, key_hash, sha256, size, name) VALUES ('ai-raw', ?, ?, ?, ?, ?)");
     foreach (range(1, 240) as $i) {
         $sha = hash('sha256', "foto$i");
         $camp = $i <= 120 ? '2025-vindima' : '2026-poda';
@@ -143,9 +143,30 @@ try {
     $jdone = function ($u) use ($pdo) { $st = $pdo->prepare('SELECT 1 FROM fake_kv WHERE k=?'); $st->execute(["done:$u"]); return $st->fetchColumn() ? 'completed' : 'running'; };
     $agDeps = ['job_status' => $jdone, 'job_info' => fn($uu) => array_combine($uu, array_map(fn($u) => ['status' => $jdone($u), 'progress' => $jdone($u) === 'running' ? ['pct' => 40, 'msg' => '2 de 5 imagens'] : null, 'server' => 'gpu-lab-01', 'started_at' => null], $uu)),
                'lines' => function ($b, $k, $fn) use ($store) { $t = ($store['get'])($b, $k); if (!is_string($t)) return false; foreach (explode("\n", $t) as $l) if (is_array($d = json_decode($l, true))) $fn($d); return true; }] + $mdDeps;
-    if (in_array($action, AI_AL_ACTIONS, true)) {   // as tarefas de Active Learning acabam quando o teste grava o resultado (test_al_result)
+    if (in_array($action, AI_XP_ACTIONS, true)) {   // as análises acabam quando o teste o diz (test_tr) e grava o resultado
+        $xpDeps = ['job_info' => function ($uu) use ($kv) { $o = []; foreach ($uu as $u) $o[$u] = json_decode((string)$kv("tr:$u"), true) ?: ['status' => 'queued', 'progress' => null, 'server' => null, 'run_id' => null, 'error' => null]; return $o; },
+                   'job_status' => fn($u) => 'completed', 'lines' => $agDeps['lines']] + $mdDeps;
+        $body = ai_xp_api($pdo, $action, $method, $uid, $uid === 1, $names, $in, $get, $xpDeps, fn($u) => $xpDeps);
+    } else if (in_array($action, AI_AL_ACTIONS, true)) {   // as tarefas de Active Learning acabam quando o teste grava o resultado (test_al_result)
         $done = function ($u) use ($pdo) { $st = $pdo->prepare('SELECT 1 FROM fake_kv WHERE k=?'); $st->execute(["done:$u"]); return $st->fetchColumn() ? 'completed' : 'running'; };
         $body = ai_al_api($pdo, $action, $method, $uid, $uid === 1, $names, $in, $get, ['job_status' => $done] + $mdDeps, fn($u) => ['job_status' => $done] + $mdDeps, fn($u) => $u === 1);
+    } else if (in_array($action, AI_TR_ACTIONS, true)) {   // o estado das tarefas de treino é o que o teste escrever (test_tr)
+        $trDeps = ['job_info' => function ($uu) use ($kv) { $o = []; foreach ($uu as $u) $o[$u] = json_decode((string)$kv("tr:$u"), true) ?: ['status' => 'queued', 'progress' => null, 'server' => null, 'run_id' => null, 'error' => null]; return $o; },
+                   'job_cancel' => function ($u) use ($pdo) { $pdo->prepare('REPLACE INTO fake_kv VALUES (?, ?)')->execute(["tr:$u", '{"status":"cancelled","error":"cancelada"}']); }] + $mdDeps;
+        $trDeps['store']['copy'] = fn($sb, $sk, $b, $k, $sha, $size) => ($t = ($store['get'])($sb, $sk)) !== null && hash('sha256', $t) === $sha ? ($store['put'])($b, $k, $t, $sha) : 'a origem não corresponde';
+        $body = ai_tr_api($pdo, $action, $method, $uid, $uid === 1, $names, $in, $get, $trDeps, fn($u) => $trDeps, fn($u) => $u === 1);
+    } else if ($action === 'test_tr') {   // {jobs{uuid: estado}, files{chave: texto}, model, publish, annotate} — faz de servidor de treino e de administrador
+        foreach ($in['jobs'] ?? [] as $u => $j) $pdo->prepare('REPLACE INTO fake_kv VALUES (?, ?)')->execute(["tr:$u", json_encode($j)]);
+        foreach ($in['files'] ?? [] as $k => $t) { ($store['put'])('ai-experiments', $k, $t, hash('sha256', $t)); $pdo->prepare("INSERT INTO aiimg_store_objects VALUES ('ai-experiments', ?, ?, ?, ?, ?, 4)")->execute([$k, hash('sha256', $k), hash('sha256', $t), strlen($t), basename($k)]); }
+        if (isset($in['model'])) {
+            foreach ($in['model']['weights'] as &$w) $w = ['sha256' => str_repeat('a', 64), 'size' => 10] + $w;
+            unset($w); [$m, $e] = ai_mr_norm_manifest($in['model']); if ($e) ai_pj_fail(422, implode('; ', $e));
+            $pdo->prepare("INSERT INTO aiimg_mr_versions (model_id, version, status, manifest, created_at) VALUES (?,?,'approved',?,?)")->execute([$m['id'], $m['version'], ai_mr_json($m), ai_pj_now()]);
+        }
+        if (isset($in['publish'])) $pdo->prepare("UPDATE aiimg_ds_versions SET status='published', manifest_sha256=? WHERE id=?")->execute([str_repeat('c', 64), (int)$in['publish']]);
+        if (isset($in['split'])) foreach ($in['split'] as $sha => $sp) $pdo->prepare("UPDATE aiimg_ds_members SET split=? WHERE version_id=? AND item_id IN (SELECT id FROM aiimg_items WHERE sha256=?)")->execute([$sp, (int)$in['version_id'], $sha]);
+        $r = isset($in['uuid']) ? ai_pj_row($pdo, 'SELECT request_sha, config_json FROM aiimg_tr_runs WHERE uuid=?', [$in['uuid']]) : null;
+        $body = ['ok' => true, 'request_sha' => $r['request_sha'] ?? null, 'truth' => $r ? json_decode($r['config_json'], true)['truth'] : null];
     } else if ($action === 'test_al_result') {   // {jobs[], files{chave: texto}} — faz de servidor de processamento
         foreach ($in['files'] ?? [] as $k => $t) ($store['put'])('ai-derived', $k, $t, hash('sha256', $t));
         foreach ($in['jobs'] ?? [] as $u) $pdo->prepare('REPLACE INTO fake_kv VALUES (?, ?)')->execute(["done:$u", '1']);

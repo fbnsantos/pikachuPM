@@ -13,6 +13,10 @@
 
   // Ficheiros escolhidos → {use, skip, errors}. Só o formato Hugging Face (o que os adaptadores carregam por omissão).
   function pick(files, pkg) {
+    if (pkg === 'pkyolo') {   // um só ficheiro .pt da Ultralytics
+      const pt = files.filter(f => /^[A-Za-z0-9_][A-Za-z0-9_.-]{0,100}\.pt$/.test(f.name) && f.size);
+      return {use: pt.slice(0, 1), skip: files.filter(f => !pt.includes(f)), errors: pt.length === 1 ? [] : [pt.length ? 'Escolhe um só ficheiro .pt' : 'Falta o ficheiro de pesos .pt']};
+    }
     const has = re => files.some(f => re.test(f.name)), errors = [], skip = [], use = [];
     const st = has(/\.safetensors$/);
     for (const f of files) {
@@ -27,12 +31,12 @@
     if (shards.length && shards.length < +shards[0][2]) errors.push(`Os pesos estão divididos em ${+shards[0][2]} partes e só escolheste ${shards.length}`);
     if (shards.length && !has(/^model\.safetensors\.index\.json$/)) errors.push('Falta model.safetensors.index.json');
     if (!has(/^(pre)?processor_config\.json$/)) errors.push('Falta preprocessor_config.json');
-    if (pkg !== 'pkdino' && !has(/^(tokenizer\.json|vocab\.(txt|json))$/)) errors.push('Falta o tokenizer (tokenizer.json ou vocab.txt)');
+    if (!['pkdino', 'pkrtdetr'].includes(pkg) && !has(/^(tokenizer\.json|vocab\.(txt|json))$/)) errors.push('Falta o tokenizer (tokenizer.json ou vocab.txt)');
     return {use, skip, errors};
   }
 
   // O config.json diz que modelo é: apanha aqui um modelo parecido mas incompatível, antes de enviar gigabytes (o PK volta a verificar)
-  const TYPES = {pkdino: /^dinov3_vit$/, pksam3: /^sam3/, pkgrounding: /^(mm-)?grounding-dino$/};
+  const TYPES = {pkdino: /^dinov3_vit$/, pksam3: /^sam3/, pkgrounding: /^(mm-)?grounding-dino$/, pkrtdetr: /^rt_detr/};
   async function checkType(files, man) {
     const re = TYPES[man.entry.package], f = files.find(x => x.name === 'config.json');
     if (!re || !f || f.size > 1048576) return null;
@@ -49,7 +53,7 @@
     const mb = A.modal('Activar ' + o.title, `
       ${man ? `<div class="mb-3"><label class="form-label fw-semibold" for="msFiles">1. Ficheiros do modelo</label>
         <input type="file" class="form-control form-control-sm" id="msFiles" multiple>
-        <div class="ai-meta mt-1">Escolhe todos os ficheiros da pasta do modelo (formato Hugging Face): ${pkg === 'pkdino' ? '<code>config.json</code>, <code>preprocessor_config.json</code> e <code>model.safetensors</code>' : '<code>config.json</code>, <code>model.safetensors</code>, <code>preprocessor_config.json</code> e os do tokenizer'}.
+        <div class="ai-meta mt-1">${pkg === 'pkyolo' ? 'Escolhe o ficheiro <code>.pt</code> de detecção da Ultralytics.' : `Escolhe todos os ficheiros da pasta do modelo (formato Hugging Face): ${['pkdino', 'pkrtdetr'].includes(pkg) ? '<code>config.json</code>, <code>preprocessor_config.json</code> e <code>model.safetensors</code>' : '<code>config.json</code>, <code>model.safetensors</code>, <code>preprocessor_config.json</code> e os do tokenizer'}.`}
           ${/^https:\/\//.test(man.source.url || '') ? `Obtém-nos em <a href="${esc(man.source.url)}" target="_blank" rel="noopener noreferrer">${esc(man.source.url.replace('https://', ''))}</a>.` : ''}</div>
         <div id="msPick" class="small mt-1"></div></div>` : ''}
       <div class="mb-3"><div class="fw-semibold small">${man ? '2. ' : ''}Servidores onde fica disponível</div>

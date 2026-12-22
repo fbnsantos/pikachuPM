@@ -60,6 +60,8 @@ require_once __DIR__ . '/aiimage_setup.php';         // Activação de modelos: 
 require_once __DIR__ . '/aiimage_sam3.php';          // SAM 3: segmentação assistida (propostas por validar), política explícita, lotes e métricas
 require_once __DIR__ . '/aiimage_grounding.php';     // Grounding DINO: detecção open-vocabulary (propostas por validar, sem política automática), lotes, caixas → SAM 3
 require_once __DIR__ . '/aiimage_workflow.php';      // Workflow colaborativo: tarefas, estados, revisão, propostas, indicadores, publicação
+require_once __DIR__ . '/aiimage_training.php';
+require_once __DIR__ . '/aiimage_experiments.php';      // Training Manager: treinos YOLO e RT-DETR nos servidores, checkpoints, avaliação e registo do modelo
 require_once __DIR__ . '/aiimage_active.php';        // Active Learning: escolher o que anotar/rever (nunca o conjunto de teste), motivos, tarefas e medição antes/depois
 require_once __DIR__ . '/aiimage_agentic.php';       // Agentic Labeling: planos, ferramentas autorizadas, limites e proveniência (o motor corre nos servidores)
 
@@ -630,7 +632,7 @@ try {
 
 // ── Schema ───────────────────────────────────────────────────────
 // Só corre quando AI_SCHEMA muda (sobe-o ao alterar tabelas/colunas abaixo); o normal é uma consulta por pedido.
-const AI_SCHEMA = '30';
+const AI_SCHEMA = '32';
 $aiSchemaOk = false;
 try { $aiSchemaOk = $pdo->query("SELECT v FROM aiimg_settings WHERE k='schema'")->fetchColumn() === AI_SCHEMA; } catch (PDOException $e) {}
 if (!$aiSchemaOk) {
@@ -951,6 +953,8 @@ ai_mr_schema($pdo);   // Model Registry: modelos, versões assinadas, pedidos ao
 ai_su_schema($pdo);   // Activação de modelos: dos pesos no MinIO até disponível nos servidores (schema 28)
 ai_wf_schema($pdo);   // Workflow de anotação e revisão: tarefas, itens, eventos, comentários (schema 20)
 ai_ag_schema($pdo);   // Agentic Labeling: execuções, planos, chamadas de ferramentas, registo, proveniência (schema 27), conversas do AI Assistant (schema 30)
+ai_tr_schema($pdo);   // Training Manager: treinos, tarefas de treino e avaliação, métricas por época (schema 31)
+ai_xp_schema($pdo);   // Experiments: análises de erros e exemplos (schema 32)
 ai_al_schema($pdo);   // Active Learning: ciclos, imagens escolhidas, motivos, medições antes/depois (schema 29)
 $pdo->prepare("REPLACE INTO aiimg_settings (k, v) VALUES ('schema', ?)")->execute([AI_SCHEMA]);
 }
@@ -2502,6 +2506,12 @@ if (str_starts_with($action, 'agent_')) {
             $js = $pdo->prepare('SELECT status FROM aiimg_jobs WHERE uuid=?');
             ai_al_sync($pdo, function (string $u) use ($js) { $js->execute([$u]); return $js->fetchColumn() ?: null; }, fn(int $u) => ai_md_deps($pdo, $u, ai_st_is_admin($pdo, $u)), fn(int $u) => ai_st_is_admin($pdo, $u), ai_names($pdo), null, 1);
         } catch (Throwable $e) { error_log('aiimage active: ' . $e->getMessage()); }
+        // Training Manager: métricas por época, registo do modelo e avaliações
+        try { ai_tr_sync($pdo, ai_md_deps($pdo, (int)$s['owner_id'], false), fn(int $u) => ai_md_deps($pdo, $u, ai_st_is_admin($pdo, $u)), fn(int $u) => ai_st_is_admin($pdo, $u), ai_names($pdo), null, 1); }
+        catch (Throwable $e) { error_log('aiimage training: ' . $e->getMessage()); }
+        // Experiments: importa as análises de erros que acabaram
+        try { ai_xp_sync($pdo, ai_md_deps($pdo, (int)$s['owner_id'], false), fn(int $u) => ai_md_deps($pdo, $u, ai_st_is_admin($pdo, $u)), null, 1); }
+        catch (Throwable $e) { error_log('aiimage experiments: ' . $e->getMessage()); }
         if (!empty($res['sched_fast'])) $res['interval'] = min($res['interval'], 5);   // baixa latência das tarefas interactivas (agente 2.5+: mínimo 5 s)
         unset($res['sched_fast']);
     }
@@ -3143,10 +3153,10 @@ function ai_md_deps(PDO $pdo, int $uid, bool $isAdmin): array {
     $deps = ['admin' => $isAdmin, 'store' => [], 'job' => fn(array $spec) => ai_job_create($pdo, $spec, $uid, $isAdmin),
              'job_status' => function (string $u) use ($pdo) { $st = $pdo->prepare("SELECT status FROM aiimg_jobs WHERE uuid=?"); $st->execute([$u]); return $st->fetchColumn() ?: null; },
              'job_info' => function (array $uu) use ($pdo): array {   // progresso das tarefas de uma execução do AI Assistant
-                 $st = $pdo->prepare("SELECT j.uuid, j.status, j.progress_json, j.started_at, s.name AS server FROM aiimg_jobs j LEFT JOIN aiimg_servers s ON s.id=j.server_id WHERE j.uuid IN (" . implode(',', array_fill(0, count($uu), '?')) . ")");
+                 $st = $pdo->prepare("SELECT j.uuid, j.status, j.run_id, j.error, j.progress_json, j.started_at, s.name AS server FROM aiimg_jobs j LEFT JOIN aiimg_servers s ON s.id=j.server_id WHERE j.uuid IN (" . implode(',', array_fill(0, count($uu), '?')) . ")");
                  $st->execute(array_values($uu));
                  $o = [];
-                 foreach ($st->fetchAll() as $j) $o[$j['uuid']] = ['status' => $j['status'], 'progress' => $j['progress_json'] ? json_decode($j['progress_json'], true) : null, 'server' => $j['server'], 'started_at' => $j['started_at']];
+                 foreach ($st->fetchAll() as $j) $o[$j['uuid']] = ['status' => $j['status'], 'progress' => $j['progress_json'] ? json_decode($j['progress_json'], true) : null, 'server' => $j['server'], 'started_at' => $j['started_at'], 'run_id' => $j['run_id'], 'error' => $j['error']];
                  return $o;
              },
              'job_cancel' => function (string $u) use ($pdo, $uid) {   // só trabalhos criados pelo próprio utilizador (Agentic Labeling)
@@ -3177,6 +3187,23 @@ function ai_md_deps(PDO $pdo, int $uid, bool $isAdmin): array {
         if ($r['status'] === 412) return null;   // outro pedido gravou-o entretanto (o conteúdo é o mesmo: chave por uuid)
         if ($r['status'] !== 200) return s3_error_msg($r);
         (new AiStPdoRepo($pdo))->add(['bucket' => $b, 'key' => $k, 'sha256' => $sha, 'size' => strlen($body), 'name' => basename($k), 'ctype' => $ctype, 'user_id' => $uid]);
+        return null;
+    };
+    // cópia dentro do MinIO (sem transferir): o modelo treinado passa de ai-experiments para ai-models. null = feita ou já lá estava igual
+    $deps['store']['copy'] = function (string $sb, string $sk, string $b, string $k, string $sha, int $size) use ($cpk, $pdo, $uid) {
+        if ($p = ai_st_key_problem($b, $k) ?? ai_st_key_problem($sb, $sk)) return $p;
+        if ($size > AI_ST_COPY_MAX) return 'ficheiro maior do que 5 GB';
+        $src = ai_st_head($cpk, $sb, $sk);
+        if (!is_array($src) || isset($src['error']) || $src['size'] !== $size || ($src['sha256'] ?? null) !== $sha) return 'a origem não existe ou não corresponde ao SHA-256 indicado';
+        $h = ai_st_head($cpk, $b, $k);
+        if (is_array($h) && isset($h['error'])) return $h['error'];
+        if ($h === null) {
+            $r = ai_st_s3($cpk, 'PUT', $b, $k, [], ['timeout' => 600, 'headers' => ['x-amz-copy-source' => '/' . $sb . '/' . s3_uri_encode($sk, false), 'x-amz-metadata-directive' => 'REPLACE'] + ai_st_meta_headers($sha, basename($k), 'application/octet-stream')]);
+            if ($r['status'] !== 200 || preg_match('~<Error>~', $r['body'])) return s3_error_msg($r);
+            $h = ai_st_head($cpk, $b, $k);
+        }
+        if (!is_array($h) || isset($h['error']) || $h['size'] !== $size || ($h['sha256'] ?? null) !== $sha) return 'já existe outro ficheiro com esta chave (nada se substitui)';
+        (new AiStPdoRepo($pdo))->add(['bucket' => $b, 'key' => $k, 'sha256' => $sha, 'size' => $size, 'name' => basename($k), 'ctype' => 'application/octet-stream', 'user_id' => $uid]);
         return null;
     };
     // índice JSONL de uma tarefa, linha a linha (em stream: nunca o ficheiro inteiro em memória)
@@ -3292,6 +3319,14 @@ if (in_array($action, AI_SAM_ACTIONS, true)) {
 }
 if (in_array($action, AI_AG_ACTIONS, true)) {
     try { ai_json(ai_ag_api($pdo, $action, $method, $uid, $isAdmin, ai_names($pdo), $method === 'POST' ? ai_body() : [], $_GET, ai_md_deps($pdo, $uid, $isAdmin), fn(int $u) => ai_md_deps($pdo, $u, ai_st_is_admin($pdo, $u)))); }
+    catch (AiPjError $e) { ai_err($e->getCode(), $e->getMessage()); }
+}
+if (in_array($action, AI_TR_ACTIONS, true)) {
+    try { ai_json(ai_tr_api($pdo, $action, $method, $uid, $isAdmin, ai_names($pdo), $method === 'POST' ? ai_body() : [], $_GET, ai_md_deps($pdo, $uid, $isAdmin), fn(int $u) => ai_md_deps($pdo, $u, ai_st_is_admin($pdo, $u)), fn(int $u) => ai_st_is_admin($pdo, $u))); }
+    catch (AiPjError $e) { ai_err($e->getCode(), $e->getMessage()); }
+}
+if (in_array($action, AI_XP_ACTIONS, true)) {
+    try { ai_json(ai_xp_api($pdo, $action, $method, $uid, $isAdmin, ai_names($pdo), $method === 'POST' ? ai_body() : [], $_GET, ai_md_deps($pdo, $uid, $isAdmin), fn(int $u) => ai_md_deps($pdo, $u, ai_st_is_admin($pdo, $u)))); }
     catch (AiPjError $e) { ai_err($e->getCode(), $e->getMessage()); }
 }
 if (in_array($action, AI_AL_ACTIONS, true)) {

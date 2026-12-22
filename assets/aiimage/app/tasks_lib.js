@@ -264,7 +264,8 @@
         <button class="btn btn-sm btn-outline-secondary py-0" data-w="compare" title="Comparar humanas e automáticas; aceitar ou rejeitar propostas"><i class="bi bi-intersect"></i> Propostas${f?.proposals ? ` (${f.proposals})` : ''}</button>
         <button class="btn btn-sm btn-outline-secondary py-0" data-w="comments"><i class="bi bi-chat-left-text"></i> ${cm.total}${cm.open ? ` <span class="badge bg-warning text-dark">${cm.open}</span>` : ''}</button>
         <button class="btn btn-sm btn-outline-secondary py-0" data-w="prov" title="Quem criou, corrigiu e validou cada anotação"><i class="bi bi-person-check"></i></button></span>
-      ${w?.why?.length ? `<details class="w-100" open data-why><summary class="ai-meta"><i class="bi bi-arrow-repeat"></i> Porque foi escolhida (Active Learning): suspeitas a confirmar</summary><ul class="mb-0 ps-3">${w.why.map(r => `<li>${esc(r.text)}</li>`).join('')}</ul></details>` : ''}</div>`;
+      ${w?.why?.length ? `<details class="w-100" open data-why><summary class="ai-meta"><i class="bi bi-arrow-repeat"></i> Porque foi escolhida (Active Learning): suspeitas a confirmar</summary><ul class="mb-0 ps-3">${w.why.map(r => `<li>${esc(r.text)}</li>`).join('')}</ul></details>` : ''}
+      ${o.errors?.errors?.length ? `<details class="w-100" data-errors><summary class="ai-meta"><i class="bi bi-graph-up"></i> Onde o modelo «${esc(o.errors.name)}» e as anotações discordam (${o.errors.errors.length}): o erro pode ser de um ou de outro</summary><ul class="mb-0 ps-3">${o.errors.errors.map(r => `<li>${esc(r.text)}</li>`).join('')}</ul><a class="small" href="#/experiments?ref=${esc(o.errors.ref)}">ver a experiência</a></details>` : ''}</div>`;
     host.onclick = async ev => {
       const b = ev.target.closest('[data-w]');
       if (!b || b.disabled) return;

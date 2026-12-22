@@ -98,6 +98,13 @@ function ai_ex_from(PDO $pdo, array $S, array $f, int $uid, bool $isAdmin): arra
         if (!$spc || !ai_pj_can($spc, 'view')) ai_pj_fail(404, 'Selecção não encontrada');
         $w[] = 'i.sha256 IN (SELECT x.sha256 FROM aiimg_ex_sel_items x WHERE x.selection_id=?)'; $a[] = (int)$f['selection'];
     }
+    // erros de um modelo (página Experiments): {analysis: uuid, kind: any|fp|fn|hard}; só análises da validação deste dataset
+    if (isset($f['errors'])) {
+        $x = is_array($f['errors']) ? ai_pj_row($pdo, "SELECT id, dataset_id FROM aiimg_xp_analyses WHERE uuid=? AND status='ready' AND split='val'", [(string)($f['errors']['analysis'] ?? '')]) : null;
+        if (!$x || $S['kind'] !== 'version' || (int)$x['dataset_id'] !== (int)$S['dataset_id']) ai_pj_fail(404, 'Análise não encontrada neste dataset');
+        $k = in_array($f['errors']['kind'] ?? '', ['fp', 'fn', 'hard'], true) ? " AND x.{$f['errors']['kind']}>0" : '';
+        $w[] = "i.sha256 IN (SELECT x.sha256 FROM aiimg_xp_items x WHERE x.analysis_id=?$k) AND i.sha256 NOT IN (SELECT ti.sha256 FROM aiimg_ds_members tm JOIN aiimg_items ti ON ti.id=tm.item_id JOIN aiimg_ds_versions tv ON tv.id=tm.version_id WHERE tv.dataset_id=? AND tm.split='test')"; array_push($a, (int)$x['id'], (int)$S['dataset_id']);
+    }
     // tags (qualquer das indicadas) / sem tags
     [$ok, $oid] = ai_ex_owner($S);
     if ($tags = ai_ex_list($f['tags'] ?? null)) { $w[] = 'i.sha256 IN (SELECT t.sha256 FROM aiimg_ex_tags t WHERE t.owner_kind=? AND t.owner_id=? AND t.tag IN (' . ai_ex_in($tags) . '))'; $a = array_merge($a, [$ok, $oid], $tags); }

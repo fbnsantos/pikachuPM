@@ -4,7 +4,7 @@
 #   python3 tests/aiimage/test_ui.py [nome …]        (por omissão: todos os de tests/aiimage/ui)
 # Browser: $PK_UI_BROWSER, ou Chrome/Chromium/Edge do Linux ou do Windows (a partir do WSL). Sem browser → SALTADO (sai com 0).
 # Precisa de rede para o CDN jsdelivr (Bootstrap e Konva.js, como no PK).
-import glob, json, os, re, shutil, socket, subprocess, sys, tempfile, time
+import glob, json, os, re, shutil, socket, subprocess, sys, tempfile, time, threading
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 WIN = ["/mnt/c/Program Files/Google/Chrome/Application/chrome.exe", "/mnt/c/Program Files (x86)/Google/Chrome/Application/chrome.exe",
@@ -46,22 +46,23 @@ def main():
     if not b:
         print("SALTADO: sem Chrome/Chromium/Edge (define PK_UI_BROWSER)")
         return 0
-    port = free_port()
-    srv = subprocess.Popen([sys.executable, "-I", os.path.join(HERE, "ui_harness.py"), str(port)], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     fails = 0
-    try:
-        line = srv.stdout.readline()
-        if "http://" not in line:
-            print("FAIL ui_harness não arrancou: " + line + srv.stdout.read()[:2000])
-            return 1
-        for _ in range(100):
-            try:
-                socket.create_connection(("127.0.0.1", port), 0.2).close()
-                break
-            except OSError:
-                time.sleep(0.1)
-        win = b.startswith("/mnt/")
-        for name in names:
+    for name in names:   # um servidor (e uma base) por ficheiro: o que um teste grava não chega ao seguinte
+        port = free_port()
+        srv = subprocess.Popen([sys.executable, "-I", os.path.join(HERE, "ui_harness.py"), str(port)], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        try:
+            line = srv.stdout.readline()
+            if "http://" not in line:
+                print("FAIL ui_harness não arrancou: " + line + srv.stdout.read()[:2000])
+                return 1
+            threading.Thread(target=lambda: [None for _ in srv.stdout], daemon=True).start()   # ler sempre: com o canal cheio (64 KB de registo de pedidos) o servidor parava a meio
+            for _ in range(100):
+                try:
+                    socket.create_connection(("127.0.0.1", port), 0.2).close()
+                    break
+                except OSError:
+                    time.sleep(0.1)
+            win = b.startswith("/mnt/")
             prof = tempfile.mkdtemp(prefix="pk-uitest-", dir=wintemp() if win else None)
             profArg = subprocess.check_output(["wslpath", "-w", prof]).decode().strip() if win else prof
             url = "http://localhost:%d/?uid=5&uitest=%s#/overview" % (port, name)
@@ -90,12 +91,12 @@ def main():
                 print(("OK   " if r["ok"] else "FAIL ") + name + ": " + r["name"] + ("" if r["ok"] else "  — " + str(r.get("detail"))))
                 fails += 0 if r["ok"] else 1
             print("     (%d verificações, %.1fs)" % (len(res["results"]), time.time() - t0))
-    finally:
-        srv.terminate()
-        try:
-            srv.wait(5)
-        except subprocess.TimeoutExpired:
-            srv.kill()
+        finally:
+            srv.terminate()
+            try:
+                srv.wait(5)
+            except subprocess.TimeoutExpired:
+                srv.kill()
     print("\n%d falha(s)" % fails if fails else "\nTudo ok")
     return 1 if fails else 0
 

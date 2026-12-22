@@ -1,0 +1,81 @@
+{
+  "id": "ultralytics",
+  "version": "1.0.0",
+  "title": "Ultralytics YOLO (treino e inferência)",
+  "description": "Ambiente do pacote pkyolo: ultralytics com OpenCV sem dependências gráficas. Licença AGPL-3.0 (ou Ultralytics Enterprise): instalar é aceitar estas condições. Os modelos treinados também ficam sob AGPL-3.0.",
+  "requires": {
+    "python": "3.9",
+    "min_free_mb": 3000
+  },
+  "depends": [
+    {
+      "recipe": "python-venv",
+      "params": {
+        "venv": "{venv}"
+      }
+    },
+    {
+      "recipe": "pytorch-cuda",
+      "params": {
+        "venv": "{venv}"
+      }
+    },
+    {
+      "recipe": "pillow",
+      "params": {
+        "venv": "{venv}"
+      }
+    }
+  ],
+  "params": {
+    "venv": {
+      "type": "name",
+      "default": "pk-ai"
+    }
+  },
+  "privileged": false,
+  "operations": [
+    "pip_install"
+  ],
+  "steps": [
+    {
+      "id": "pkgs",
+      "title": "ultralytics-opencv-headless, numpy",
+      "op": "pip_install",
+      "args": {
+        "venv": "{venv}",
+        "packages": [
+          "ultralytics-opencv-headless>=8.4,<9",
+          "numpy>=1.23"
+        ]
+      }
+    }
+  ],
+  "verify": [
+    {
+      "title": "pacotes",
+      "check": "pip_installed",
+      "args": {
+        "venv": "{venv}",
+        "packages": [
+          "ultralytics-opencv-headless>=8.4",
+          "numpy>=1.23"
+        ]
+      }
+    },
+    {
+      "title": "import torch",
+      "check": "python_probe",
+      "args": {
+        "venv": "{venv}",
+        "probe": "torch"
+      }
+    }
+  ],
+  "recover": {
+    "undo": [
+      "pip_install"
+    ],
+    "auto": false
+  }
+}

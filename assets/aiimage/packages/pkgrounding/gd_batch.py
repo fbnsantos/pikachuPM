@@ -3,6 +3,7 @@
   entradas: [0] manifesto ai-datasets (originais em files/<sha256>) · [1] pedido ai-derived (spec.json: prompts, parâmetros; items.jsonl: {"sha256"})
   saída [0]: proposals-NNNNN.jsonl ({"sha256","width","height","annotations":[…]}), run.json, failed.jsonl, progress.json
 As propostas continuam por validar: o PK importa-as como pending e nunca as valida automaticamente."""
+import hashlib
 import json
 import os
 import time
@@ -21,6 +22,16 @@ def _jsonl(path):
         for l in f:
             if l.strip():
                 yield json.loads(l)
+
+
+def _code(ctx):
+    """Que código produziu este lote (página Experiments): pacote, versão e SHA-256 dos seus ficheiros .py."""
+    here, h = os.path.dirname(os.path.abspath(__file__)), hashlib.sha256()
+    for n in sorted(x for x in os.listdir(here) if x.endswith(".py")):
+        with open(os.path.join(here, n), "rb") as f:
+            h.update(("%s %s\n" % (n, hashlib.sha256(f.read()).hexdigest())).encode())
+    s = getattr(ctx, "spec", None) or {}
+    return {"name": s.get("package") or os.path.basename(here), "version": str(s.get("package_version") or ""), "code_sha256": h.hexdigest()}
 
 
 def _dump(path, obj):
@@ -91,6 +102,6 @@ def batch(params, ctx, engine=None):
         fails.close()
     run = {"format": FORMAT, "run": spec.get("run"), "model": model, "prompts": prompts, "options": opts, "config": {k: cfg[k] for k in ("backend", "dtype")},
            "items": len(items), "images": prog["images"], "proposals": prog["proposals"], "failed": prog["failed"], "complete": len(prog["done"]) == nshards,
-           "seconds": round(time.time() - t0, 1), "stats": engine.stats.summary(), "shards": sorted(prog["done"])}
+           "seconds": round(time.time() - t0, 1), "stats": engine.stats.summary(), "shards": sorted(prog["done"]), "package": _code(ctx)}
     _dump(os.path.join(out, "run.json"), run)
     return run

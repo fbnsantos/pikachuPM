@@ -452,7 +452,7 @@ function ai_sam_api(PDO $pdo, string $action, string $method, int $uid, bool $is
                     $run = $done ? ai_emb_get_json($deps, "sam3/batches/{$b['uuid']}/out/run.json") : null;
                     $ok = $done && $run && ($run['format'] ?? '') === 'pksam3-batch/1';
                     $pdo->prepare("UPDATE aiimg_sam_batches SET status=?, summary_json=?, error=?, updated_at=? WHERE id=?")
-                        ->execute([$ok ? 'ready' : 'failed', $ok ? ai_ds_json(array_intersect_key($run, array_flip(['images', 'proposals', 'failed', 'complete', 'seconds', 'stats', 'shards', 'items']))) : null, $ok ? null : ($done ? 'resultado em falta' : 'a tarefa não terminou com sucesso'), $now, $b['id']]);
+                        ->execute([$ok ? 'ready' : 'failed', $ok ? ai_ds_json(array_intersect_key($run, array_flip(['images', 'proposals', 'failed', 'complete', 'seconds', 'stats', 'shards', 'items', 'package']))) : null, $ok ? null : ($done ? 'resultado em falta' : 'a tarefa não terminou com sucesso'), $now, $b['id']]);
                     $b = ai_pj_row($pdo, "SELECT * FROM aiimg_sam_batches WHERE id=?", [$b['id']]);
                 }
             }

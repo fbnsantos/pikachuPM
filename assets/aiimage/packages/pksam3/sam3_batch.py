@@ -4,6 +4,7 @@
   saída [0]: proposals-NNNNN.jsonl (uma linha por imagem: {"sha256","width","height","annotations":[…]}), run.json, failed.jsonl, progress.json
 items.jsonl: {"sha256", "prompts": [{kind, class_id, text?, boxes?}…]}   (lote só aceita text/exemplar/box: o modelo decide por si; sem cliques)
 Retoma por fragmentos; as propostas continuam por validar (o PK importa-as como pending; só uma política explícita as valida)."""
+import hashlib
 import json
 import os
 import time
@@ -22,6 +23,16 @@ def _jsonl(path):
         for l in f:
             if l.strip():
                 yield json.loads(l)
+
+
+def _code(ctx):
+    """Que código produziu este lote (página Experiments): pacote, versão e SHA-256 dos seus ficheiros .py."""
+    here, h = os.path.dirname(os.path.abspath(__file__)), hashlib.sha256()
+    for n in sorted(x for x in os.listdir(here) if x.endswith(".py")):
+        with open(os.path.join(here, n), "rb") as f:
+            h.update(("%s %s\n" % (n, hashlib.sha256(f.read()).hexdigest())).encode())
+    s = getattr(ctx, "spec", None) or {}
+    return {"name": s.get("package") or os.path.basename(here), "version": str(s.get("package_version") or ""), "code_sha256": h.hexdigest()}
 
 
 def _dump(path, obj):
@@ -94,6 +105,6 @@ def batch(params, ctx, engine=None):
     complete = len(prog["done"]) == (len(items) + shard - 1) // shard
     run = {"format": FORMAT, "run": spec.get("run"), "model": model, "config": {k: cfg[k] for k in ("backend", "dtype", "threshold", "mask_threshold")},
            "items": len(items), "images": prog["images"], "proposals": prog["proposals"], "failed": prog["failed"], "complete": complete,
-           "seconds": round(time.time() - t0, 1), "stats": engine.stats.summary(), "shards": sorted(prog["done"])}
+           "seconds": round(time.time() - t0, 1), "stats": engine.stats.summary(), "shards": sorted(prog["done"]), "package": _code(ctx)}
     _dump(os.path.join(out, "run.json"), run)
     return run

@@ -183,6 +183,7 @@
     if (F.in_version) c.push(['in_version', 'também noutra versão']);
     if (F.not_in_version) c.push(['not_in_version', 'ausentes noutra versão']);
     if (F.similar) c.push(['similar', 'semelhantes a ' + (F.similar.name || F.similar.sha256.slice(0, 10))]);
+    if (F.errors) c.push(['errors', ({fp: 'falsos positivos', fn: 'objectos falhados', hard: 'certos por pouco'}[F.errors.kind] || 'erros') + ' do modelo']);
     if (F.wf_task) c.push(['wf_task', 'tarefa #' + F.wf_task]);
     if (F.wf_assignee && F.wf_assignee !== 'me') c.push(['wf_assignee', 'atribuídas a #' + F.wf_assignee]);
     if (F.q) c.push(['q', '«' + F.q + '»']);

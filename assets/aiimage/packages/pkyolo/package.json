@@ -1,0 +1,175 @@
+{
+  "name": "pkyolo",
+  "version": "1.0.0",
+  "description": "Treino, avaliação e inferência de detectores YOLO (Ultralytics), lançados pelo Training Manager do PK. Licença da implementação: AGPL-3.0 ou licença Enterprise. Não inclui pesos nem código de terceiros: ver LICENSE_NOTICE.md.",
+  "requires": {
+    "python": "3.9",
+    "agent": "2.8.0",
+    "min_free_mb": 5000
+  },
+  "models": {
+    "Detector": {
+      "module": "adapters",
+      "class": "Detector",
+      "tasks": [
+        "detect"
+      ],
+      "description": "Adaptador do Model Runtime: detecção com YOLO (Ultralytics)"
+    }
+  },
+  "plugins": {
+    "train": {
+      "module": "tr_plugin",
+      "function": "train",
+      "kind": "train",
+      "runtime": "venv",
+      "venv": {
+        "name": "pk-ai",
+        "create": false
+      },
+      "description": "Treina YOLO (Ultralytics) a partir de um pedido congelado do Training Manager, com checkpoints e retoma",
+      "params": {
+        "epochs": {
+          "type": "int",
+          "min": 1,
+          "max": 3000,
+          "default": 100,
+          "description": "Épocas"
+        },
+        "imgsz": {
+          "type": "int",
+          "min": 64,
+          "max": 2048,
+          "default": 640,
+          "description": "Tamanho da imagem (múltiplo de 32)"
+        },
+        "batch": {
+          "type": "int",
+          "min": 1,
+          "max": 512,
+          "default": 16,
+          "description": "Imagens por lote"
+        },
+        "optimizer": {
+          "type": "enum",
+          "values": [
+            "auto",
+            "SGD",
+            "AdamW"
+          ],
+          "default": "auto",
+          "description": "Optimizador (auto escolhe também a taxa)"
+        },
+        "lr0": {
+          "type": "float",
+          "min": 1e-06,
+          "max": 1,
+          "default": 0.01,
+          "description": "Taxa de aprendizagem inicial (ignorada com auto)"
+        },
+        "weight_decay": {
+          "type": "float",
+          "min": 0,
+          "max": 0.1,
+          "default": 0.0005,
+          "description": "Weight decay"
+        },
+        "patience": {
+          "type": "int",
+          "min": 0,
+          "max": 3000,
+          "default": 50,
+          "description": "Parar após estas épocas sem melhorar (0 = nunca)"
+        },
+        "freeze": {
+          "type": "int",
+          "min": 0,
+          "max": 50,
+          "default": 0,
+          "description": "Camadas iniciais congeladas"
+        },
+        "mosaic": {
+          "type": "float",
+          "min": 0,
+          "max": 1,
+          "default": 1.0,
+          "description": "Aumento: mosaico (probabilidade)"
+        },
+        "fliplr": {
+          "type": "float",
+          "min": 0,
+          "max": 1,
+          "default": 0.5,
+          "description": "Aumento: espelho horizontal"
+        },
+        "flipud": {
+          "type": "float",
+          "min": 0,
+          "max": 1,
+          "default": 0.0,
+          "description": "Aumento: espelho vertical"
+        },
+        "amp": {
+          "type": "bool",
+          "default": true,
+          "description": "Precisão mista (menos VRAM)"
+        },
+        "workers": {
+          "type": "int",
+          "min": 0,
+          "max": 32,
+          "default": 4,
+          "description": "Processos de leitura de imagens"
+        },
+        "seed": {
+          "type": "int",
+          "min": 0,
+          "max": 2147483000,
+          "default": 0,
+          "description": "Semente"
+        },
+        "checkpoint_every": {
+          "type": "int",
+          "min": 0,
+          "max": 1000,
+          "default": 10,
+          "description": "Guardar checkpoint no MinIO a cada N épocas (0 = nunca)"
+        }
+      },
+      "resources": {
+        "cpus": 4,
+        "mem_mb": 16384,
+        "gpus": 1,
+        "vram_mb": 8192
+      },
+      "timeout": 1209600
+    },
+    "evaluate": {
+      "module": "tr_plugin",
+      "function": "evaluate",
+      "kind": "infer",
+      "runtime": "venv",
+      "venv": {
+        "name": "pk-ai",
+        "create": false
+      },
+      "description": "Mede um modelo treinado na validação ou no teste (mAP, precisão, recall)",
+      "params": {
+        "conf": {
+          "type": "float",
+          "min": 0,
+          "max": 0.99,
+          "default": 0.0,
+          "description": "Limiar de confiança (0 = escolher na validação)"
+        }
+      },
+      "resources": {
+        "cpus": 2,
+        "mem_mb": 8192,
+        "gpus": 1,
+        "vram_mb": 4096
+      },
+      "timeout": 86400
+    }
+  }
+}

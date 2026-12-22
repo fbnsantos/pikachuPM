@@ -1,0 +1,121 @@
+{
+  "id": "yolo11m",
+  "version": "1.0",
+  "name": "YOLO11 médio (Ultralytics)",
+  "description": "Detector YOLO pré-treinado em COCO, para usar como modelo base de treino. Ficheiro yolo11m.pt obtido da Ultralytics.",
+  "license": {
+    "spdx": "AGPL-3.0",
+    "url": "https://www.ultralytics.com/license",
+    "commercial": null
+  },
+  "source": {
+    "kind": "url",
+    "url": "https://docs.ultralytics.com/models/yolo11/",
+    "ref": "yolo11m.pt",
+    "citation": "Jocher & Qiu, Ultralytics YOLO11"
+  },
+  "weights": [
+    {
+      "name": "yolo11m.pt",
+      "sha256": "<sha256>",
+      "size": 0,
+      "ref": "ai-models/models/yolo11m/1.0/yolo11m.pt"
+    }
+  ],
+  "entry": {
+    "package": "pkyolo",
+    "module": "adapters",
+    "class": "Detector"
+  },
+  "runtime": {
+    "type": "venv",
+    "venv": {
+      "name": "pk-ai"
+    }
+  },
+  "dependencies": {
+    "python": ">=3.9",
+    "packages": [
+      "torch>=2.1",
+      "ultralytics-opencv-headless>=8.4",
+      "Pillow>=9.1"
+    ],
+    "recipe": "ultralytics"
+  },
+  "requirements": {
+    "gpu": true,
+    "gpu_count": 1,
+    "vram_mb": 2048,
+    "ram_mb": 8192
+  },
+  "tasks": [
+    "detect"
+  ],
+  "io": {
+    "detect": {
+      "input": {
+        "type": "object",
+        "required": [
+          "image"
+        ],
+        "properties": {
+          "image": {
+            "type": "image"
+          },
+          "conf": {
+            "type": "number",
+            "min": 0,
+            "max": 1
+          },
+          "max_results": {
+            "type": "integer",
+            "min": 1,
+            "max": 300
+          }
+        }
+      },
+      "output": {
+        "type": "object",
+        "additional": true,
+        "properties": {
+          "detections": {
+            "type": "array",
+            "max_items": 300,
+            "items": {
+              "type": "any"
+            }
+          },
+          "annotations": {
+            "type": "array",
+            "max_items": 300,
+            "items": {
+              "type": "any"
+            }
+          }
+        }
+      }
+    }
+  },
+  "params": {
+    "type": "object",
+    "properties": {
+      "imgsz": {
+        "type": "integer",
+        "min": 64,
+        "max": 2048,
+        "default": 640
+      },
+      "conf": {
+        "type": "number",
+        "min": 0,
+        "max": 1,
+        "default": 0.25
+      }
+    }
+  },
+  "policy": {
+    "idle_unload_s": 1800,
+    "keep_loaded": false,
+    "max_concurrency": 1
+  }
+}

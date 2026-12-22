@@ -18,7 +18,7 @@ os.environ.update(PK_GD_ALLOW_FAKE="1", PYTHONDONTWRITEBYTECODE="1")
 sys.dont_write_bytecode = True
 for p in ("", "packages/pkgrounding", "packages/pkactive"):
     sys.path.insert(0, os.path.join(A, p))
-import al_eval, al_geom, al_select, al_vec      # noqa: E401,E402
+import al_analyze, al_eval, al_geom, al_select, al_vec      # noqa: E401,E402
 import gd_batch, gd_core                        # noqa: E401,E402
 
 FAILS = []
@@ -188,7 +188,7 @@ for i in range(40):
     s = hashlib.sha256(b).hexdigest()
     IMG[s] = b
     k = "sha256/%s/%s/%s" % (s[:2], s[2:4], s)
-    sql("INSERT INTO aiimg_store_objects VALUES ('ai-raw','%s','%s','%s',%d,'voo/%02d.jpg')" % (k, hashlib.sha256(k.encode()).hexdigest(), s, len(b), i))
+    sql("INSERT INTO aiimg_store_objects (bucket, okey, key_hash, sha256, size, name) VALUES ('ai-raw','%s','%s','%s',%d,'voo/%02d.jpg')" % (k, hashlib.sha256(k.encode()).hexdigest(), s, len(b), i))
 SH = list(IMG)
 C = api(RES, "collection_save", project_id=P, name="Voo", modality="rgb")[1]["id"]
 api(RES, "collection_import", id=C, mode="store", prefix="voo/")
@@ -292,6 +292,8 @@ def work():
             if sp["type"] == "pkgrounding.batch":
                 k = dict(gd_core.DEFAULTS, backend="fake")
                 gd_batch.batch({}, c, gd_core.Engine(gd_core.make_backend(k, T, "cpu"), k, "1.0", "s3:x/"))
+            elif sp["type"] == "pkactive.analyze":
+                al_analyze.analyze({}, c)
             elif sp["type"].startswith("pkactive.select"):
                 al_select.select({}, c)
             else:
@@ -351,6 +353,17 @@ g = api(RES, "al_get", {"uuid": U1})[1]
 ok(g["evals"][0]["status"] == "ready" and near(g["evals"][0]["total"]["ap50"], 1.0) and g["compare"] is None, "o modelo processa a validação e é medido contra as anotações", g["evals"])
 ok(set().union(*[seen_imgs(x) for x in JOBS if x["type"] == "pkgrounding.batch"]) == set(VAL), "o modelo só correu nas imagens de validação, nunca nas de teste")
 ok(api(ANN, "al_eval_create", uuid=U1, phase="after", model={"id": "x", "version": "1"})[0] == 403, "anotador não lança medições")
+# o mesmo lote na página Experiments: a referência e o limiar do ciclo, os mesmos números
+gb = "gd:" + one("SELECT uuid FROM aiimg_gd_batches ORDER BY id DESC LIMIT 1")
+c, r = api(RES, "xp_analyze", ref=gb)
+ok(c == 200, "o lote medido num ciclo analisa-se sem declarar nada", r)
+sql("UPDATE jobs SET run_id='r1' WHERE status='queued'")
+work()
+an_ = os.path.join(S3, "ai-derived/experiments/%s" % r["analyses"]["val"])
+os.rename(an_ + "/{run_id}", an_ + "/r1")
+x = api(RES, "xp_get", {"ref": gb})[1]
+e_, m_ = x["experiment"]["evals"]["val"], g["evals"][0]["total"]
+ok(e_["total"]["f1"] == m_["f1"] and e_["total"]["iou"] == 1.0 and x["analysis"]["val"]["confusion"]["m"][0][0] == m_["tp"] and e_["conf"] == .5, "a análise usa a referência congelada do ciclo", (x["experiment"], m_))
 half = {s: [O(1, B1, .9)] + ([O(1, [70, 70, 90, 90], .8)] if n < 3 else []) for n, s in enumerate(VAL)}
 batch("gd", "00000000-0000-4000-8000-000000000003", 0, "2.0", half, ((1, "cacho"),))
 c, r = api(RES, "al_eval_create", uuid=U1, phase="after", source="gd:00000000-0000-4000-8000-000000000003", conf=.9)

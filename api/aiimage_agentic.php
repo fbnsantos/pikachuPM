@@ -13,6 +13,7 @@
 //     nenhuma ferramenta que apague.
 // Proveniência: cada anotação leva ext.agentic (execução, plano, passo, chamada, ferramentas) e uma linha em aiimg_ag_anns.
 require_once __DIR__ . '/aiimage_projects.php';
+require_once __DIR__ . '/aiimage_training.php';
 
 const AI_AG_PKG = 'pkagentic';
 const AI_AG_VLM_PKG = 'pkvlm';
@@ -788,10 +789,11 @@ function ai_ag_sync(PDO $pdo, array $r, array $deps): array {
 }
 // ───────────────────────── recursos e confirmações ─────────────────────────
 const AI_AG_CONFIRM = ['publish' => 'publicar a versão do dataset', 'train' => 'lançar um treino', 'heavy' => 'tarefa com elevado consumo de recursos'];
-// Pacotes de treino (kind train) instalados nos servidores que a pessoa pode usar → [id do plugin => plugin]
+// O que se pode treinar: modelos base aprovados das implementações do Training Manager instaladas nos servidores que a pessoa pode usar → ["implementação|modelo|versão" => …]
 function ai_ag_trainers(PDO $pdo, int $uid, bool $adm): array {
-    $o = [];
-    foreach (ai_ag_servers($pdo, $uid, $adm) as $s) foreach ($s['plugins'] as $id => $p) if (($p['kind'] ?? '') === 'train' && empty($p['unavailable'])) $o[$id] = $o[$id] ?? $p;
+    $o = []; $srv = ai_tr_servers($pdo, $uid, $adm);
+    foreach (AI_TR_FW as $fw => $f) if (array_filter($srv, fn($s) => $s['missing'][$fw] === null)) foreach (ai_tr_bases($pdo, $fw) as $b)
+        $o["$fw|{$b['id']}|{$b['version']}"] = ['id' => "$fw|{$b['id']}|{$b['version']}", 'framework' => $fw, 'base' => ['id' => $b['id'], 'version' => $b['version']], 'label' => "{$f['label']}: {$b['name']} {$b['version']}", 'license' => $f['license']['spdx'], 'plugin' => $f['pkg'] . '.train'];
     return $o;
 }
 function ai_ag_servers(PDO $pdo, int $uid, bool $adm): array {
@@ -835,10 +837,10 @@ function ai_ag_estimate(array $x, array $plan): array {
         $n[$s['id']] = $img;
         $e = ['id' => $s['id'], 'tool' => $t, 'images' => $img, 'jobs' => empty($spec['job']) ? 0 : ($t === 'dino_index' ? 2 : 1), 'image_ops' => $ops];
         if ($e['jobs']) {
-            $need = $spec['need']; $pid = $need === 'train' ? $cfg['train']['id'] : $plug[$need];
+            $need = $spec['need']; $pid = $need === 'train' ? AI_TR_FW[$cfg['train']['framework']]['pkg'] . '.train' : $plug[$need];
             $vram = 0;
             if (isset($cfg[$need]['version']) && ($v = ai_mr_version($pdo, $cfg[$need]['id'], $cfg[$need]['version']))) { $vram = (int)((json_decode($v['manifest'], true) ?: [])['requirements']['vram_mb'] ?? 0); $e['model'] = $cfg[$need]['id']; }
-            if ($need === 'train') { $e['model'] = $pid; $vram = (int)max(array_merge([0], array_map(fn($q) => (int)($q['plugins'][$pid]['resources']['vram_mb'] ?? 0), $srv))); }
+            if ($need === 'train') { $e['model'] = AI_TR_FW[$cfg['train']['framework']]['label'] . ' (' . $cfg['train']['base']['id'] . ')'; $vram = (int)max(array_merge([0], array_map(fn($q) => (int)($q['plugins'][$pid]['resources']['vram_mb'] ?? 0), $srv))); }
             $e['vram_mb'] = $vram;
             $can = array_filter($srv, fn($q) => isset($q['plugins'][$pid]) && empty($q['plugins'][$pid]['unavailable']) && (!$vram || $q['gpus'] === null || array_filter($q['gpus'], fn($g) => $g >= $vram)));
             $e['servers'] = array_values(array_column($can, 'name'));
@@ -846,7 +848,7 @@ function ai_ag_estimate(array $x, array $plan): array {
             $tot['jobs'] += $e['jobs']; $tot['image_ops'] += $ops; $tot['vram_mb'] = max($tot['vram_mb'], $vram);
         }
         if ($t === 'publish_dataset') $cf[] = ['code' => 'publish', 'msg' => "Publicar «{$S['name']}» ($all imagens): a versão fica imutável e não se pode desfazer"];
-        if ($t === 'train') $cf[] = ['code' => 'train', 'msg' => "Treinar com {$e['model']} em $img imagens: pode ocupar uma GPU durante horas"];
+        if ($t === 'train') $cf[] = ['code' => 'train', 'msg' => "Treinar com {$e['model']} em $img imagens: pode ocupar uma GPU durante horas. Aceito a licença " . AI_TR_FW[$cfg['train']['framework']]['license']['spdx'] . " desta implementação"];
         $steps[] = $e;
     }
     if ($tot['image_ops'] >= AI_AG_HEAVY['image_ops'] || $tot['jobs'] >= AI_AG_HEAVY['jobs']) $cf[] = ['code' => 'heavy', 'msg' => "Até {$tot['image_ops']} imagens a passar por modelos, em {$tot['jobs']} tarefas"];
@@ -930,47 +932,36 @@ function ai_ag_train_counts(PDO $pdo, int $vid): array {
     $st = $pdo->prepare("SELECT split, COUNT(*) AS n FROM aiimg_ds_members WHERE version_id=? AND split IN ('train','val') GROUP BY split"); $st->execute([$vid]);
     return array_map('intval', array_column($st->fetchAll(PDO::FETCH_ASSOC), 'n', 'split')) + ['train' => 0, 'val' => 0];
 }
-// Treino: tarefa do Job Manager com o pacote de treino escolhido. Recebe só o conjunto de treino e o de validação (o de teste nunca sai do PK) e as
-// anotações validadas. O passo termina ao lançar a tarefa: um treino pode durar mais do que o motor; o estado vê-se na conversa e em Jobs.
-// Contrato (pktrain-request/1): entradas pedido/{spec.json, annotations.jsonl} e imagens (manifesto); saída out/result.json {"metrics": {nome: número}} e o que o pacote quiser.
+// Treino: pedido ao Training Manager (as mesmas regras da página Training: versão publicada, só imagens verificadas, o teste nunca entra no treino). Os objectos são das classes com
+// anotações validadas no treino. O passo termina ao lançar: um treino pode durar mais do que o motor; o estado vê-se na conversa e em Training.
+// Quem confirmou o plano viu a licença na confirmação: é essa pessoa que fica registada como tendo-a aceite.
 function ai_ag_train(array $x, array $call, array $a): array {
-    ['pdo' => $pdo, 'S' => $S, 'deps' => $deps, 'cfg' => $cfg, 'classes' => $classes] = $x;
-    $vid = (int)$S['id']; $v = $S['c']['v'];
-    if ($v['status'] !== 'published') ai_pj_fail(422, 'Treina-se com uma versão publicada (imutável): publica primeiro esta versão');
-    $n = ai_ag_train_counts($pdo, $vid);
-    if (!$n['train'] || !$n['val']) ai_pj_fail(422, 'A versão precisa de imagens de treino e de validação: divide-a em Datasets antes de publicar');
-    $plug = ai_ag_trainers($pdo, $x['uid'], $x['adm'])[$cfg['train']['id']] ?? null;
-    if (!$plug) ai_pj_fail(422, 'O pacote de treino já não está instalado em nenhum dos teus servidores');
-    if (empty($deps['store']['put']) || empty($deps['job'])) ai_pj_fail(409, 'Armazenamento (MinIO) ou Job Manager indisponível');
-    $st = $pdo->prepare("SELECT i.*, m.split FROM aiimg_ds_members m JOIN aiimg_items i ON i.id=m.item_id WHERE m.version_id=? AND m.split IN ('train','val') ORDER BY m.item_id"); $st->execute([$vid]);
-    $mf = ''; $split = [];
-    while ($i = $st->fetch(PDO::FETCH_ASSOC)) { $mf .= ai_ds_manifest_line($i); $split[$i['sha256']] = $i['split']; }
-    $an = ''; $boxes = 0;
-    foreach (array_chunk(array_keys($split), 400) as $ch) foreach (ai_cov_lines($pdo, $S['c'], ['validated'], true, array_map('strval', $ch)) as [$sha, $doc]) if (!empty($doc['annotations']) && isset($split[$sha])) {
-        $an .= ai_ds_json(['sha256' => $sha, 'split' => $split[$sha]] + $doc) . "\n"; $boxes += count($doc['annotations']);
+    ['pdo' => $pdo, 'S' => $S, 'deps' => $deps, 'cfg' => $cfg] = $x; $t = $cfg['train']; $df = fn(int $u) => $deps; $ad = fn(int $u) => $x['adm'];
+    if ($S['c']['v']['status'] !== 'published') ai_pj_fail(422, 'Treina-se com uma versão publicada (imutável): publica primeiro esta versão');
+    if (!isset(ai_ag_trainers($pdo, $x['uid'], $x['adm'])[$t['id']])) ai_pj_fail(422, 'Esse modelo base ou o pacote de treino já não está disponível nos teus servidores');
+    $o = ai_tr_api($pdo, 'tr_options', 'GET', $x['uid'], $x['adm'], [], [], ['version_id' => (int)$S['id']], $deps, $df, $ad);
+    if (empty($o['selected'])) ai_pj_fail(422, 'Nenhuma anotação validada nas imagens de treino: as propostas por validar não servem para treinar');
+    $r = ai_tr_api($pdo, 'tr_create', 'POST', $x['uid'], $x['adm'], [], ['version_id' => (int)$S['id'], 'framework' => $t['framework'], 'base' => $t['base'], 'classes' => $o['selected'], 'params' => isset($a['epochs']) ? ['epochs' => $a['epochs']] : [],
+        'server_id' => $cfg['server_id'] ?: null, 'name' => 'Agente: ' . $x['run']['name'], 'accept_license' => true, 'eval_test' => false], [], $deps, $df, $ad);
+    $by = (int)(ai_pj_row($pdo, 'SELECT decided_by FROM aiimg_ag_plans WHERE run_id=? AND rev=?', [$x['run']['id'], $call['plan_rev']])['decided_by'] ?? 0);
+    if ($by && $by !== $x['uid']) {
+        $c = json_decode(ai_pj_row($pdo, 'SELECT config_json FROM aiimg_tr_runs WHERE uuid=?', [$r['uuid']])['config_json'], true); $c['license']['accepted_by'] = $by;
+        $pdo->prepare('UPDATE aiimg_tr_runs SET config_json=? WHERE uuid=?')->execute([ai_ds_json($c), $r['uuid']]);
     }
-    if (!$boxes) ai_pj_fail(422, 'Nenhuma anotação validada no treino e na validação: as propostas por validar não servem para treinar');
-    $u = ai_io_uuid(); $pre = "agentic/{$x['run']['uuid']}/$u";
-    ai_emb_put($deps, 'ai-derived', "$pre/request/spec.json", ai_ds_json(['format' => 'pktrain-request/1', 'run' => $u, 'dataset' => ['id' => (int)$S['dataset_id'], 'version_id' => $vid, 'number' => (int)$v['number'], 'manifest_sha256' => $v['manifest_sha256']],
-        'classes' => array_map(fn($k, $c) => ['id' => $k, 'name' => $c], array_keys($classes ?? []), array_values($classes ?? [])), 'images' => $n, 'annotations' => $boxes, 'test_excluded' => true]), 'application/json');
-    ai_emb_put($deps, 'ai-derived', "$pre/request/annotations.jsonl", $an, 'application/x-ndjson');
-    ai_emb_put($deps, 'ai-datasets', "$pre/train-val.jsonl", $mf, 'application/x-ndjson');
-    ($deps['job'])(['uuid' => $u, 'type' => $cfg['train']['id'], 'name' => mb_substr('Treino: ' . $x['run']['name'], 0, 80), 'params' => (object)(isset($a['epochs'], $plug['params']['epochs']) ? ['epochs' => $a['epochs']] : []),
-        'inputs' => [['kind' => 's3', 'ref' => "ai-derived/$pre/request/", 'name' => 'pedido'], ['kind' => 's3', 'ref' => "ai-datasets/$pre/train-val.jsonl", 'name' => 'imagens']], 'outputs' => [['kind' => 's3', 'ref' => "ai-derived/$pre/out/", 'name' => 'modelo']],
-        'server_id' => $cfg['server_id'] ?: null, 'category' => 'training', 'timeout' => 604800]);
-    return ['status' => 'done', 'job_uuid' => $u, 'data' => ['train' => "$pre/out"], 'result' => ['launched' => true, 'images' => $n, 'annotations' => $boxes] + (isset($a['epochs']) && !isset($plug['params']['epochs']) ? ['ignored' => 'epochs: o pacote não aceita este parâmetro'] : [])];
+    return ['status' => 'done', 'job_uuid' => $r['job_uuid'], 'data' => ['training' => $r['uuid']], 'result' => ['launched' => true, 'images' => $r['images'], 'annotations' => $r['boxes'], 'training' => $r['uuid']]];
 }
 // Chamadas com o estado da tarefa no servidor: progresso das que correm e, nos treinos, as métricas no fim
-function ai_ag_calls_live(array $run, array $calls, array $deps): array {
+function ai_ag_calls_live(PDO $pdo, array $run, array $calls, array $deps): array {
     $live = array_values(array_filter(array_map(fn($c) => $c['job_uuid'] && (in_array($c['status'], ['queued', 'running'], true) || $c['tool'] === 'train') ? $c['job_uuid'] : null, $calls)));
     $ji = $live && !empty($deps['job_info']) ? ($deps['job_info'])($live) : [];
-    return array_map(function ($c) use ($deps, $ji, $live) {
+    return array_map(function ($c) use ($pdo, $deps, $ji, $live) {
         $o = ai_ag_call_public($c) + ['has_items' => $c['shas_json'] !== null && $c['shas_json'] !== '[]'];
         if (!in_array($c['job_uuid'], $live, true)) return $o;
         $o['job'] = $ji[$c['job_uuid']] ?? ['status' => !empty($deps['job_status']) ? ($deps['job_status'])($c['job_uuid']) : null];
         if ($c['tool'] === 'train' && $o['job']['status'] === 'completed') {
-            $m = ai_emb_get_json($deps, json_decode((string)$c['data_json'], true)['train'] . '/result.json')['metrics'] ?? null;
-            $o['metrics'] = (object)array_slice(array_filter(is_array($m) ? $m : [], fn($v) => is_int($v) || is_float($v)), 0, 20, true);
+            $t = ai_pj_row($pdo, 'SELECT id, summary_json FROM aiimg_tr_runs WHERE uuid=?', [json_decode((string)$c['data_json'], true)['training'] ?? '']); $m = [];
+            foreach ($t ? ['val' => 'validação', 'test' => 'teste'] : [] as $k => $l) if ($e = ai_tr_evals($pdo, (int)$t['id'])[$k]) $m += ["mAP50 ($l)" => $e['total']['ap50'], "mAP50-95 ($l)" => $e['total']['ap']];
+            $o['metrics'] = (object)array_filter($m, fn($v) => $v !== null);
         }
         return $o;
     }, $calls);
@@ -1061,8 +1052,8 @@ function ai_ag_new_run(PDO $pdo, array $P, int $uid, bool $isAdmin, array $deps,
     $cfg['train'] = null;
     if (!empty($k['train'])) {
         $tid = (string)(is_array($k['train']) ? ($k['train']['id'] ?? '') : $k['train']);
-        if (!isset(ai_ag_trainers($pdo, $uid, $isAdmin)[$tid])) ai_pj_fail(422, 'Esse pacote de treino não está instalado em nenhum dos teus servidores');
-        $cfg['train'] = ['id' => $tid];
+        if (!($t = ai_ag_trainers($pdo, $uid, $isAdmin)[$tid] ?? null)) ai_pj_fail(422, 'Esse modelo base não está aprovado ou nenhum dos teus servidores tem o pacote para o treinar');
+        $cfg['train'] = array_intersect_key($t, ['id' => 1, 'framework' => 1, 'base' => 1]);
     }
     $cfg['prompts'] = [];
     foreach (is_array($k['prompts'] ?? null) ? $k['prompts'] : [] as $cid => $t) {
@@ -1101,7 +1092,7 @@ function ai_ag_full(PDO $pdo, string $uuid, int $uid, bool $isAdmin, array $name
     return ['run' => ai_ag_public($pdo, $r, $names), 'chat' => ai_ag_chat_of($pdo, $rid)['uuid'] ?? null, 'caps' => $S['caps'], 'dataset' => $S['name'], 'classes' => (object)(ai_an_classes($c['d']) ?? []),
             'plans' => array_map(fn($p) => ['rev' => (int)$p['rev'], 'status' => $p['status'], 'planner' => $p['planner'], 'plan' => json_decode($p['plan_json'], true), 'sha256' => $p['sha'], 'note' => $p['note'],
                 'decided_by' => $p['decided_by'] ? ($names[$p['decided_by']] ?? null) : null, 'created_at' => $p['created_at'], 'estimate' => $est[(int)$p['rev']] ?? null], $pdo->query("SELECT * FROM aiimg_ag_plans WHERE run_id=$rid ORDER BY rev")->fetchAll(PDO::FETCH_ASSOC)),
-            'calls' => ai_ag_calls_live($r, $calls, $deps)];
+            'calls' => ai_ag_calls_live($pdo, $r, $calls, $deps)];
 }
 function ai_ag_cancel(PDO $pdo, array $r, int $uid, array $names, callable $depsFor): void {
     $now = ai_pj_now();
@@ -1139,7 +1130,7 @@ function ai_ag_api(PDO $pdo, string $action, string $method, int $uid, bool $isA
             $srv[] = ['id' => (int)$s['id'], 'name' => $s['name'], 'builtin' => $has(AI_AG_PKG . '.run'), 'langgraph' => $has(AI_AG_PKG . '.run_langgraph'), 'tools' => array_values(array_filter(array_keys($kind), fn($k) => $has($k . ($k === AI_EMB_PKG ? '.embed' : '.batch'))))];
         }
         return ['caps' => $S['caps'], 'agg' => ai_ex_is_agg($pdo, $S), 'classes' => array_map(fn($k, $n) => ['id' => $k, 'name' => $n], array_keys(ai_an_classes($c['d']) ?? []), array_values(ai_an_classes($c['d']) ?? [])), 'images' => ai_md_count($pdo, $S),
-                'models' => $models, 'version_status' => $S['c']['v']['status'], 'heavy' => AI_AG_HEAVY, 'trainers' => array_values(array_map(fn($p) => ['id' => $p['id'], 'description' => $p['description'] ?? ''], ai_ag_trainers($pdo, $uid, $isAdmin))), 'indexes' => $ix->fetchAll(PDO::FETCH_ASSOC), 'servers' => $srv, 'tools' => ai_ag_tools_public(array_keys(AI_AG_TOOLS)),
+                'models' => $models, 'version_status' => $S['c']['v']['status'], 'heavy' => AI_AG_HEAVY, 'trainers' => array_values(array_map(fn($p) => ['id' => $p['id'], 'label' => $p['label'], 'license' => $p['license']], ai_ag_trainers($pdo, $uid, $isAdmin))), 'indexes' => $ix->fetchAll(PDO::FETCH_ASSOC), 'servers' => $srv, 'tools' => ai_ag_tools_public(array_keys(AI_AG_TOOLS)),
                 'tool_needs' => array_map(fn($t) => ['cap' => $t['cap'], 'need' => $t['need'] ?? null], AI_AG_TOOLS), 'limits' => AI_AG_LIMITS];
     }
     case 'ag_create': {   // {version_id, instruction, name?, config{detect,segment,embed,vlm: {id,version}, index_version_id, prompts{class_id: texto}, tools[], planner, engine, approve, server_id}, limits}

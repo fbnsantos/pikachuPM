@@ -661,12 +661,12 @@ A página `#/assistant` é uma conversa por cima do Agentic Labeling (§4.28): *
 - **Treino**: `train` lança um treino no Training Manager (§4.31) com as mesmas regras: versão publicada, modelo base aprovado, só imagens verificadas, teste de fora. O pedido de confirmação mostra a licença e quem decide o plano fica registado como quem a aceitou. Não mede no conjunto de teste (isso pede-se na página Training). O passo termina ao lançar a tarefa.
 - **Não validado**: MySQL real, GPU/VLM reais, um treino verdadeiro (ver §4.31).
 
-### 4.31 Training Manager (PK schema 31, pacotes `pkyolo` e `pkrtdetr`)
+### 4.31 Training Manager (PK schema 31, pacotes `pkyolo`, `pklibre`, `pkrtdetr` e `pkh2detr`)
 
 `api/aiimage_training.php` (`tr_*`; tabelas `aiimg_tr_runs|jobs|metrics`) e a página `app/training.js`. Um treino = versão **publicada** do dataset + modelo base aprovado + classes + hiperparâmetros + servidor (ou automático). O PK prepara, valida e regista; todo o cálculo corre nos servidores, como tarefa `training` do Job Manager.
 
 - **Distribuído** quer dizer vários treinos em vários servidores, pelo escalonador. Cada treino usa **uma GPU**: não há treino em várias GPUs ou máquinas, e nunca se soma VRAM.
-- **Implementações** (`AI_TR_FW`): dois pacotes independentes com os plugins `train` e `evaluate` e o adaptador `Detector` do Model Runtime. `tr_core.py`, `tr_plugin.py` e `adapters.py` são cópias iguais (cada pacote é assinado sozinho; o teste compara-as); só `backend.py` muda. Os hiperparâmetros têm uma só definição, o `package.json`: a página desenha o formulário e o PK valida a partir dele. Para juntar outra implementação: um pacote com `backend.py`, uma linha em `AI_TR_FW` e a receita.
+- **Implementações** (`AI_TR_FW`): quatro pacotes independentes com os plugins `train` e `evaluate` e o adaptador `Detector` do Model Runtime. `tr_core.py`, `tr_plugin.py`, `tr_export.py`, `adapters.py` e `edge_run.py` são cópias iguais (cada pacote é assinado sozinho; o teste compara-as); muda o `backend.py`. `pkrtdetr` e `pkh2detr` partilham também o ciclo de treino (`loop.py`). Os hiperparâmetros têm uma só definição, o `package.json`: a página desenha o formulário e o PK valida a partir dele. Para juntar outra implementação: um pacote com `backend.py`, uma linha em `AI_TR_FW` e a receita.
 - **Dados** (`ai_tr_splits`, `ai_tr_rows`): uma imagem que seja teste em **qualquer** versão do dataset sai do treino e da validação; o plugin recusa linhas `test`. Só entram imagens com todas as classes escolhidas verificadas, ou, por declaração explícita e registada de quem lança, as anotadas. Uma imagem que ninguém anotou nunca é tomada como vazia. Propostas por validar não treinam. A referência (treino, validação e teste) é congelada ao criar.
 - **Ficheiros**: `ai-experiments/training/<uuid>/request/{spec.json,items.jsonl}`, `<run_id>/checkpoints/eNNNNN/` (durante o treino), `<run_id>/out/{config,environment,result}.json, metrics.jsonl, train.log, model/` e `eval-<conjunto>/…/metrics.json`. As listas de imagens ficam em `ai-datasets/training/<uuid>/`.
 - **Reprodutibilidade**: semente, hiperparâmetros completos, SHA-256 do manifesto do dataset e do código do pacote, versões das bibliotecas, GPU e SHA-256 do modelo base. A mesma semente não garante resultados bit a bit iguais em GPU.
@@ -676,17 +676,35 @@ A página `#/assistant` é uma conversa por cima do Agentic Labeling (§4.28): *
 - **Permissões**: ver exige ver o dataset; lançar, `run`; retomar, só quem lançou; cancelar, quem lançou ou quem gere.
 - **Avanço**: `ai_tr_sync` no heartbeat e ao abrir a página, com mudanças de estado condicionais.
 
-**Licenças** (verificadas em 2026-12-21; pormenores no `LICENSE_NOTICE.md` de cada pacote):
+**Modelos base do catálogo** (`packages/<pacote>/models/`, menu Models → «Enviar pesos e activar»):
+
+| Pacote | Modelos | Ambiente e receita |
+|---|---|---|
+| `pkyolo` | YOLO11 n, m (serve qualquer `.pt` de detecção da Ultralytics) | `pk-ai`, `ultralytics` |
+| `pklibre` (LibreYOLO, alternativa à Ultralytics) | YOLOv9 t/s, YOLOX nano/tiny/s, RTMDet tiny, PP-PicoDet S/M, D-FINE N/S, RF-DETR nano, DEIMv2 pico/N/S, EdgeCrafter S | `pk-libre`, `libreyolo` (Python ≥ 3.10) |
+| `pkrtdetr` | RT-DETR R50, RT-DETRv2 R18; LW-DETR tiny; EfficientDet-Lite0 | `pk-ai`, `rtdetr`; `lwdetr` (transformers 5); `effdet` |
+| `pkh2detr` | H2-DETR S, **só uso não comercial** | `pk-ai`, `h2detr` |
+
+- **LibreYOLO** tem ambiente próprio porque instala o seu OpenCV, que estragaria o da Ultralytics. O nome do ficheiro tem de ser o do manifesto: cada modelo tem a sua licença. Nas épocas finais a biblioteca fixava a média móvel em 0,9999, o que em treinos curtos entregava os pesos iniciais; `final_decay` ajusta-a ao número de passos. A biblioteca devolve alguns modelos em modo de treino e o `predict` não o muda (cada previsão alterava o modelo): `_open` põe-nos sempre em avaliação.
+- **H2-DETR** precisa do código oficial, que não vem no pacote: o administrador envia o `.zip` com os pesos. `backend.source` confirma o conteúdo por SHA-256 antes de o importar e ignora tudo o que não seja `engine/`, `configs/` e a licença. O modelo treinado leva o `.zip` consigo e fica sempre `commercial: false`.
+- **Tamanho da imagem**: cada modelo base tem o seu (`params.properties.imgsz.default` do manifesto): a página preenche-o e o modelo treinado fica com o do treino.
+- **Taxa de aprendizagem**: 0 = a recomendada para o modelo (`LoopBackend.rate`, ou a da família no LibreYOLO).
+- **NanoDet-Plus** ficou de fora: o código oficial exige PyTorch anterior ao 2. O PP-PicoDet é o equivalente mais próximo.
+
+**Licenças** (verificadas em 2026-12-21 e 22; pormenores no `LICENSE_NOTICE.md` de cada pacote):
 
 | Implementação | Código | Pesos | Consequência |
 |---|---|---|---|
 | YOLO (Ultralytics) | AGPL-3.0 ou licença Enterprise paga | sem licença separada; tratados como AGPL-3.0 | a Ultralytics declara que os modelos treinados também ficam AGPL-3.0; para um produto fechado é precisa a licença Enterprise |
-| RT-DETR (`transformers`) | Apache-2.0 | `PekingU/rtdetr_*`: Apache-2.0 | uso comercial permitido, mantendo os avisos |
+| LibreYOLO | MIT | YOLOv9: MIT; os outros: Apache-2.0; **DEIMv2 S: DINOv3 License** | uso comercial permitido, mantendo os avisos, excepto o DEIMv2 S, que tem as restrições da DINOv3 License |
+| RT-DETR, LW-DETR (`transformers`), EfficientDet-Lite (`effdet`) | Apache-2.0 | Apache-2.0 | uso comercial permitido, mantendo os avisos |
+| H2-DETR | H2-DETR License | H2-DETR License | **só uso não comercial**, também dos modelos treinados |
 
-Os pesos de ambos foram treinados em COCO, cujos termos não se conseguiram ler: por verificar. Quem lança um treino tem de aceitar a licença, e isso fica registado.
+Os pesos foram treinados em COCO, cujos termos não se conseguiram ler: por verificar. Quem lança um treino tem de aceitar a licença, e isso fica registado.
 
 - **`transformers` ≥ 5.27** liga por omissão os «kernels» do hub (código optimizado que `model.train()` descarrega) e falha offline: o `pkrtdetr` (≥ 1.1.1) desliga-os com `USE_HUB_KERNELS=0`, sempre antes de importar o `transformers`.
-- **Não validado**: treino real (GPU, Ultralytics, `transformers`); os testes usam um backend simulado (`PK_TR_FAKE`). Também não: MySQL e a cópia entre buckets no MinIO real. Os aumentos do RT-DETR são menos do que os do original e o seu teste só corre com Pillow instalado.
+- **Validado com treinos reais curtos** (2026-12-22, só CPU, sem rede, 40 imagens sintéticas, com interrupção e retoma): RT-DETRv2, LW-DETR, EfficientDet-Lite0, H2-DETR S e, em `pklibre`, um modelo de cada família. Os modelos treinados foram exportados pelo plugin verdadeiro para ONNX (mesmas detecções do original; no RTMDet e no PP-PicoDet há diferenças em detecções de baixa confiança) e para ONNX INT8 (perde algumas). Prova que aprendem, retomam, prevêem e exportam; não diz nada sobre a precisão em dados reais.
+- **Não validado**: treino em GPU e a Ultralytics real; os testes do projecto usam um backend simulado (`PK_TR_FAKE`). Também não: MySQL e a cópia entre buckets no MinIO real. Os aumentos do RT-DETR são menos do que os do original e o seu teste só corre com Pillow instalado.
 - **Espaço**: o PK não apaga ficheiros, por isso os checkpoints acumulam-se no MinIO; `checkpoint_every` controla quantos.
 
 ### 4.32 Experiments: consultar e comparar treinos e inferências (PK schema 32, `pkactive` 1.1)
@@ -704,7 +722,7 @@ Os pesos de ambos foram treinados em COCO, cujos termos não se conseguiram ler:
 - **MLflow: não se usa.** Execuções, parâmetros, métricas por época, ficheiros, modelos e origem já estão no PK e no MinIO. O MLflow seria outro serviço, outra base de dados e outro registo de modelos a manter iguais, sem as permissões por projecto do PK nem a ligação a imagens e anotações. Reavaliar se for preciso receber treinos feitos fora do PK.
 - **Limites**: compara caixas (as máscaras do SAM 3 entram pela caixa); sem memória da GPU nas avaliações feitas antes de `peak_vram_mb`. **Não validado**: MySQL e MinIO reais, modelos reais, datasets grandes.
 
-### 4.33 Teacher–Student: pseudo-labels, destilação, exportação e dispositivos edge (PK schema 33, `pkactive` 1.2, `pkyolo` e `pkrtdetr` 1.1, `pkedge` 1.0)
+### 4.33 Teacher–Student: pseudo-labels, destilação, exportação e dispositivos edge (PK schema 33, `pkactive` 1.2, pacotes de treino, `pkedge` 1.0)
 
 `api/aiimage_teacher.php` (`ts_*`; tabelas `aiimg_ts_studies|rounds|items|trains|exports|measures`) e a página `app/teacher-student.js`. Um estudo = versão **publicada** + classes + 1 a 5 professores + estudante + regras.
 
@@ -721,13 +739,13 @@ As duas podem juntar-se no mesmo treino e ficam registadas em separado (`sources
 - **Regras das anotações**: o que uma pessoa anotou, verificou ou rejeitou ganha sempre; uma imagem sem detecções não se trata como vazia; pseudo-labels aceites ficam só no pedido de treino, nunca como anotações validadas; `ts_review` grava propostas pendentes e cria uma tarefa pelo caminho normal (`wf_task_create`).
 - **Teste**: não serve para comparar professores, escolher limiares, receber pseudo-labels, calibrar ou medir variantes. A avaliação no teste no fim de um treino é opcional e vem desligada. Um professor que treinou com imagens da validação aparece com aviso.
 - **Treino** (`ts_train`): é um treino do Training Manager; os campos de origem e professor entram por `$deps['tr_ext']`, só do servidor. `tr_create` ignora-os se vierem do browser.
-- **Destilação**: YOLO usa a implementação da Ultralytics (`distill_model`), só características e só na mesma família. RT-DETR (`kd.py`): logits (emparelhamento húngaro, BCE + L1 + GIoU), características (KL por canal nos 3 mapas do codificador, com adaptador 1×1) ou ambos. `ai_ts_kd` decide e explica quando não é possível; o plugin volta a verificar.
+- **Destilação**: YOLO usa a implementação da Ultralytics (`distill_model`), só características e só na mesma família. RT-DETR (`kd.py`): logits (emparelhamento húngaro, BCE + L1 + GIoU), características (KL por canal nos 3 mapas do codificador, com adaptador 1×1) ou ambos. LW-DETR, EfficientDet, LibreYOLO e H2-DETR não destilam: servem de professores só para pseudo-labels. `ai_ts_kd` decide e explica quando não é possível; o plugin volta a verificar.
 - **Ciclos seguintes**: os professores e as regras podem mudar; um estudante já treinado pode ser professor.
-- **Exportação** (`<pacote>.export`, `tr_export.py`): YOLO → ONNX, ONNX INT8, NCNN e NCNN FP16; RT-DETR → ONNX e ONNX INT8. INT8 é quantização estática do ONNX Runtime, calibrada só com imagens de treino. Cada variante é comparada com o original nas imagens de calibração (detecções em comum) e sai num `.zip` com modelo, `edge.json`, `edge_run.py` (sem PyTorch) e `LEIA-ME.txt`. Uma variante que falhe não estraga as outras.
+- **Exportação** (`<pacote>.export`, `tr_export.py`): YOLO → ONNX, ONNX INT8, NCNN e NCNN FP16; os outros → ONNX e ONNX INT8. O `edge.json` diz como a imagem encaixa na entrada (`fit`: `letterbox`, `topleft` ou `stretch`) e o IoU das repetidas; esses ficheiros são `pkedge-model/2` e pedem o `pkedge` ≥ 1.0.1. INT8 é quantização estática do ONNX Runtime, calibrada só com imagens de treino. Cada variante é comparada com o original nas imagens de calibração (detecções em comum) e sai num `.zip` com modelo, `edge.json`, `edge_run.py` (sem PyTorch) e `LEIA-ME.txt`. Uma variante que falhe não estraga as outras.
 - **Medição** (`pkedge.measure`, só CPU): corre no dispositivo escolhido, servidor ou Raspberry Pi de 64 bits emparelhado com o agente do PK, e regista mAP na validação congelada do treino, latência p50 e p95, pico de memória, tempo de carga, dimensão, dispositivo, threads e temperatura.
 - **Comparação** (`ts_compare`): só entre medições do mesmo dispositivo, com os mesmos threads e a mesma validação. Mostra a frente de Pareto (precisão contra latência) e o mais preciso dentro dos limites de latência, dimensão e memória.
-- **Cópias iguais**: `tr_core.py` (`pkyolo`, `pkrtdetr`, `pkedge`), `edge_run.py` (os três), `tr_plugin.py` e `tr_export.py` (`pkyolo`, `pkrtdetr`).
-- **Instalar**: publicar os quatro pacotes; receita `edge-export` no ambiente `pk-ai` de quem exporta e `edge-runtime` (`pk-edge`) em quem mede.
+- **Cópias iguais**: `tr_core.py` e `edge_run.py` (quatro pacotes de treino e `pkedge`), `tr_plugin.py`, `tr_export.py` e `adapters.py` (pacotes de treino).
+- **Instalar**: publicar os pacotes; receita `edge-export` no ambiente `pk-ai` de quem exporta (o `pk-libre` já traz o ONNX) e `edge-runtime` (`pk-edge`) em quem mede.
 - **Ficheiros**: `ai-experiments/teacher/<ciclo>/…`, `ai-experiments/exports/<uuid>/<run_id>/<variante>/` e `…/measures/<uuid>/`.
 - **Licenças**: quem cria o estudo confirma que as dos professores permitem treinar outro modelo com os resultados deles; fica registado. Exportar não muda a licença do modelo (YOLO continua AGPL-3.0).
 - **Não validado**: destilação, exportação e quantização com as bibliotecas reais (GPU, Ultralytics, `transformers`, ONNX Runtime, NCNN); Raspberry Pi; MySQL e MinIO reais. A leitura das saídas ONNX não foi testada por falta do `numpy`. Sem formatos para NPU (Hailo, Coral, TensorRT).

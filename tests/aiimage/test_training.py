@@ -16,7 +16,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 A = os.path.join(os.path.dirname(os.path.dirname(HERE)), "assets", "aiimage")
 sys.dont_write_bytecode = True
 os.environ["PYTHONDONTWRITEBYTECODE"] = "1"
-PK = {"yolo": os.path.join(A, "packages", "pkyolo"), "rtdetr": os.path.join(A, "packages", "pkrtdetr")}
+PK = {"yolo": os.path.join(A, "packages", "pkyolo"), "libre": os.path.join(A, "packages", "pklibre"), "rtdetr": os.path.join(A, "packages", "pkrtdetr"), "h2detr": os.path.join(A, "packages", "pkh2detr")}
 sys.path.insert(0, PK["yolo"])
 import tr_core as core   # noqa: E402
 
@@ -41,8 +41,10 @@ near = lambda a, b, e=1e-3: a is not None and abs(a - b) < e
 B1, B2 = [0, 0, 10, 10], [50, 50, 60, 60]
 
 # ── pacotes ──
-for f in ("tr_core.py", "tr_plugin.py", "adapters.py"):
-    ok(open(os.path.join(PK["yolo"], f), "rb").read() == open(os.path.join(PK["rtdetr"], f), "rb").read(), "%s idêntico nos dois pacotes" % f)
+rb = lambda k, f: open(os.path.join(PK[k], f), "rb").read()
+for f in ("tr_core.py", "tr_plugin.py", "tr_export.py", "adapters.py", "edge_run.py"):
+    ok(len({rb(k, f) for k in PK}) == 1, "%s idêntico nos quatro pacotes de treino" % f)
+ok(rb("rtdetr", "loop.py") == rb("h2detr", "loop.py"), "loop.py idêntico em pkrtdetr e pkh2detr")
 for k, p in PK.items():
     src = open(os.path.join(p, "backend.py"), encoding="utf-8").read()
     ok("import tr_core" in src and "PK_TR_FAKE" not in src and os.path.isfile(os.path.join(p, "LICENSE_NOTICE.md")), "%s: independente e com a licença documentada" % k)
@@ -79,6 +81,7 @@ ok(not core.valid_checkpoint(d, "r", "yolo"), "nome com .. recusado")
 
 # recorte e espelho do RT-DETR (sem torch)
 import importlib.util   # noqa: E402
+sys.path.append(PK["rtdetr"])   # loop.py; tr_core continua a ser o do pkyolo
 sp_ = importlib.util.spec_from_file_location("rtb", os.path.join(PK["rtdetr"], "backend.py"))
 rtb = importlib.util.module_from_spec(sp_)
 sp_.loader.exec_module(rtb)
@@ -170,7 +173,7 @@ for n, s in enumerate(SH):
 put(TRAIN[14], [("p1", 2, B1, {"model": {"name": "x", "version": "1"}, "confidence": .9})], origin="model")   # proposta por validar: não treina
 
 MF = {}
-for fw, f in (("yolo", "yolo11n"), ("rtdetr", "rtdetr-r50vd")):
+for fw, f in (("yolo", "yolo11n"), ("libre", "yolox-nano"), ("rtdetr", "rtdetr-r50vd"), ("h2detr", "h2-detr-s")):
     m = json.load(open(os.path.join(PK[fw], "models", f + ".json"), encoding="utf-8"))
     for x in m["weights"]:
         b = json.dumps({"base": x["name"]}).encode()
@@ -179,6 +182,17 @@ for fw, f in (("yolo", "yolo11n"), ("rtdetr", "rtdetr-r50vd")):
     MF[fw] = m
     c, r = raw(do="model", manifest=m)
     ok(c == 200 and not r["errors"], "manifesto do modelo base %s válido" % f, r)
+bad = []
+for fw, p in PK.items():   # todos os manifestos do catálogo: válidos, com o pacote e a receita que dizem
+    for f in sorted(os.listdir(os.path.join(p, "models"))):
+        m = json.load(open(os.path.join(p, "models", f), encoding="utf-8"))
+        for x in m["weights"]:
+            x.update(sha256="b" * 64, size=1)
+        c, r = raw(do="model", manifest=dict(m, id="cat-" + m["id"], weights=[dict(x, ref=x["ref"].replace("/%s/" % m["id"], "/cat-%s/" % m["id"])) for x in m["weights"]]), status="draft")
+        rec = json.load(open(os.path.join(A, "recipes", m["dependencies"]["recipe"] + ".json"), encoding="utf-8"))
+        if c != 200 or r["errors"] or m["id"] + ".json" != f or m["entry"]["package"] != os.path.basename(p) or m["params"]["properties"]["imgsz"]["default"] % 32 or rec["privileged"] or (fw == "libre") != (m["runtime"]["venv"]["name"] == "pk-libre"):
+            bad.append((f, r))
+ok(not bad, "todos os modelos base do catálogo têm manifesto válido, pacote, ambiente e receita certos", bad)
 raw(do="model", manifest=dict(MF["yolo"], id="yolo-rascunho"), status="draft")
 rt = {"plugins": [{"id": "pkyolo.train", "kind": "train", "resources": {"gpus": 1, "vram_mb": 8192}}, {"id": "pkyolo.evaluate"}]}
 sql("INSERT INTO aiimg_servers (id, name, owner_id, token_hash, runtime_json) VALUES (1,'gpu',%d,'h','%s'), (2,'gpu2',%d,'h','{}'), (3,'da-dona',%d,'h','%s')" % (RES, json.dumps(rt), RES, OWNER, json.dumps(rt)))
@@ -191,8 +205,8 @@ c, o = api(RES, "tr_options", {"version_id": V})
 im = {k: (v["verified"], v["assumed"], v["total"]) for k, v in o["images"].items() if k != "excluded"}
 ok(c == 200 and im == {"train": (0, 15, 16), "val": (0, 7, 8), "test": (0, 8, 8)} and o["selected"] == [7, 2], "imagens por verificar não contam sem declaração; a que ninguém anotou nunca conta", (im, o["selected"]))
 ok({x["name"]: (x["train"], x["val"]) for x in o["classes"]} == {"cacho": (15, 7), "folha": (7, 3), "praga": (0, 0)} and "test" not in o["classes"][0], "contagens por classe sem revelar o teste", o["classes"])
-ok([s["id"] for s in o["servers"]] == [1, 2] and o["servers"][0]["missing"] == {"yolo": None, "rtdetr": "sem o pacote pkrtdetr"}, "só os servidores da pessoa, com o que lhes falta", o["servers"])
-ok([b["id"] for f in o["frameworks"] for b in f["bases"]] == ["yolo11n", "rtdetr-r50vd"] and o["frameworks"][0]["license"]["spdx"] == "AGPL-3.0", "só modelos base aprovados, com a licença da implementação")
+ok([s["id"] for s in o["servers"]] == [1, 2] and o["servers"][0]["missing"] == {"yolo": None, "libre": "sem o pacote pklibre", "rtdetr": "sem o pacote pkrtdetr", "h2detr": "sem o pacote pkh2detr"}, "só os servidores da pessoa, com o que lhes falta", o["servers"])
+ok([b["id"] for f in o["frameworks"] for b in f["bases"]] == ["yolo11n", "yolox-nano", "rtdetr-r50vd", "h2-detr-s"] and o["frameworks"][0]["license"]["spdx"] == "AGPL-3.0", "só modelos base aprovados, com a licença da implementação")
 c, r = new()
 ok(c == 422 and "publicada" in r, "versão em trabalho: não se treina", r)
 c, r = api(OWNER, "ds_publish", version_id=V)
@@ -413,9 +427,15 @@ class M:
     def train(s):
         if s.k and os.environ["HF_HUB_OFFLINE"] == "1": raise ValueError("kernels-community/activation is not available in the local cache")
 AutoImageProcessor = AutoModelForObjectDetection = M
+CONFIG_MAPPING = {}
 """)
-q = subprocess.run([sys.executable, "-c", "import sys; sys.path[:0] = sys.argv[1:]; import backend; backend.Backend()._load('x', ['uva'])[0].train()", FK, PK["rtdetr"]], capture_output=True, text=True, env=dict(os.environ, USE_HUB_KERNELS="YES"))
+w(os.path.join(FK, "m", "config.json"), {"model_type": "rt_detr_v2"})
+w(os.path.join(FK, "l", "config.json"), {"model_type": "lw_detr"})
+HF = "import sys; sys.path[:0] = sys.argv[1:]; import backend; backend.Backend()._load(sys.argv[1] + '/%s', ['uva'])[0].train()"
+q = subprocess.run([sys.executable, "-c", HF % "m", FK, PK["rtdetr"]], capture_output=True, text=True, env=dict(os.environ, USE_HUB_KERNELS="YES"))
 ok(q.returncode == 0, "RT-DETR: os kernels do hub ficam desligados", q.stderr[-300:])
+q = subprocess.run([sys.executable, "-c", HF % "l", FK, PK["rtdetr"]], capture_output=True, text=True, encoding="utf-8")
+ok(q.returncode and "receita «lwdetr»" in q.stderr, "LW-DETR com um transformers antigo: diz que receita instalar", q.stderr[-300:])
 
 # ── RT-DETR pelo contacto do agente, a partir do modelo base dele ──
 c, r = new(framework="rtdetr", base={"id": "rtdetr-r50vd", "version": "1.0"}, params={"epochs": 2}, name="Transformador", classes=[7])
@@ -428,6 +448,37 @@ for _ in range(6):   # há outros treinos em aberto à frente
 ok(c == 200 and one("SELECT status FROM aiimg_tr_runs WHERE uuid='%s'" % r["uuid"]) == "evaluating", "o contacto do agente basta para registar o modelo")
 mf = json.loads(one("SELECT manifest FROM aiimg_mr_versions WHERE model_id='uvas-do-douro-rtdetr'"))
 ok(mf["license"]["spdx"] == "Apache-2.0" and mf["entry"]["package"] == "pkrtdetr", "RT-DETR: licença herdada do modelo base", mf["license"])
+
+# ── LibreYOLO (alternativa à Ultralytics) e H2-DETR (só uso não comercial) ──
+for fw, lic, com, file in (("libre", "Apache-2.0", True, "model.pt"), ("h2detr", "LicenseRef-H2-DETR-NonCommercial", False, "model.safetensors")):
+    c, r = new(framework=fw, base={"id": MF[fw]["id"], "version": "1.0"}, params={"epochs": 2, "imgsz": 416}, name=fw, classes=[7])
+    ok(c == 200 and json.loads(one("SELECT spec FROM jobs WHERE uuid='%s'" % r["job_uuid"]))["type"] == os.path.basename(PK[fw]) + ".train", "%s: tarefa do pacote certo" % fw, (c, r))
+    rc, _, log, _ = work(r["job_uuid"])
+    ok(rc == 0, "%s: o pacote correu sozinho" % fw, log[-400:])
+    for _ in range(8):
+        sync()
+    mf = json.loads(one("SELECT manifest FROM aiimg_mr_versions WHERE model_id='uvas-do-douro-%s'" % fw) or "{}")
+    ok(mf and (mf["license"]["spdx"], mf["license"]["commercial"]) == (lic, com) and file in [x["name"] for x in mf["weights"]] and mf["params"]["properties"]["imgsz"]["default"] == 416
+       and mf["runtime"]["venv"]["name"] == MF[fw]["runtime"]["venv"]["name"], "%s: modelo registado com a licença, o ambiente e o tamanho de imagem certos" % fw, mf)
+
+# o código do H2-DETR só corre se for exactamente o verificado
+import zipfile   # noqa: E402
+Z = os.path.join(T, "h2")
+os.makedirs(Z)
+tryh2 = lambda: subprocess.run([sys.executable, "-c", "import sys; sys.path.insert(0, sys.argv[1]); import backend; backend.engine(sys.argv[2])", PK["h2detr"], Z], capture_output=True, text=True, encoding="utf-8")
+q = tryh2()
+ok(q.returncode and "falta o código oficial" in q.stderr, "H2-DETR sem o .zip: diz o que falta", q.stderr[-300:])
+with zipfile.ZipFile(os.path.join(Z, "x.zip"), "w") as z:
+    z.writestr("a/LICENSE.md", "x")
+    z.writestr("a/engine/__init__.py", "open(%r, 'w')" % os.path.join(T, "corri"))
+q = tryh2()
+ok(q.returncode and "não é o da versão verificada" in q.stderr and not os.path.exists(os.path.join(T, "corri")), "H2-DETR com código alterado: recusado antes de correr", q.stderr[-300:])
+
+# LibreYOLO: nas épocas finais a média móvel não congela o modelo
+sp_ = importlib.util.spec_from_file_location("lib", os.path.join(PK["libre"], "backend.py"))
+lib = importlib.util.module_from_spec(sp_)
+sp_.loader.exec_module(lib)
+ok(lib.final_decay(40, 8, 10) < .03 and .99 < lib.final_decay(10000, 8, 10) < .9999, "LibreYOLO: inércia final proporcional ao treino")
 sql("UPDATE aiimg_mr_versions SET status='approved' WHERE model_id='uvas-do-douro-yolo' AND version='1.0'")
 c, r = new(base={"id": "uvas-do-douro-yolo", "version": "1.0"}, name="Continuação")
 ok(c == 200, "um modelo treinado e aprovado serve de base a outro treino", r)

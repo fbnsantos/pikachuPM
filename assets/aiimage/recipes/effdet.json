@@ -1,0 +1,84 @@
+{
+  "id": "effdet",
+  "version": "1.0.0",
+  "title": "EfficientDet-Lite (treino e inferência)",
+  "description": "Acrescenta ao ambiente do pacote pkrtdetr as bibliotecas effdet e timm (Apache-2.0).",
+  "requires": {
+    "python": "3.9",
+    "min_free_mb": 1500
+  },
+  "depends": [
+    {
+      "recipe": "python-venv",
+      "params": {
+        "venv": "{venv}"
+      }
+    },
+    {
+      "recipe": "pytorch-cuda",
+      "params": {
+        "venv": "{venv}"
+      }
+    },
+    {
+      "recipe": "pillow",
+      "params": {
+        "venv": "{venv}"
+      }
+    }
+  ],
+  "params": {
+    "venv": {
+      "type": "name",
+      "default": "pk-ai"
+    }
+  },
+  "privileged": false,
+  "operations": [
+    "pip_install"
+  ],
+  "steps": [
+    {
+      "id": "pkgs",
+      "title": "effdet, timm, safetensors",
+      "op": "pip_install",
+      "args": {
+        "venv": "{venv}",
+        "packages": [
+          "effdet>=0.4.1,<0.5",
+          "timm>=0.9.2",
+          "safetensors>=0.4",
+          "scipy>=1.9"
+        ]
+      }
+    }
+  ],
+  "verify": [
+    {
+      "title": "pacotes",
+      "check": "pip_installed",
+      "args": {
+        "venv": "{venv}",
+        "packages": [
+          "effdet>=0.4.1",
+          "timm>=0.9.2",
+          "safetensors>=0.4"
+        ]
+      }
+    },
+    {
+      "title": "import torch",
+      "check": "python_probe",
+      "args": {
+        "venv": "{venv}",
+        "probe": "torch"
+      }
+    }
+  ],
+  "recover": {
+    "undo": [
+      "pip_install"
+    ],
+    "auto": false
+  }
+}

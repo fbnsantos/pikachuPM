@@ -36,7 +36,7 @@ python3 -I tests/aiimage/test_agentic.py || rc=1
 echo "== Active Learning (estratégias, motivos, exclusão do conjunto de teste, tarefas, medição antes/depois; PK real sobre SQLite) =="
 php -l api/aiimage_active.php >/dev/null || rc=1
 python3 -I tests/aiimage/test_active.py || rc=1
-echo "== Training Manager (pkyolo, pkrtdetr: métricas, checkpoints, retoma, avaliação, registo; PK real em SQLite, runner real) =="
+echo "== Training Manager (pkyolo, pklibre, pkrtdetr, pkh2detr: métricas, checkpoints, retoma, avaliação, registo; PK real em SQLite, runner real) =="
 python3 -I tests/aiimage/test_training.py || rc=1
 python3 -I tests/aiimage/test_experiments.py || rc=1
 echo "== Teacher–Student (pseudo-labels, destilação, exportação, medição, comparação; PK real em SQLite, runner real) =="

@@ -1,4 +1,4 @@
-// AI Image → Training: treinar detectores (YOLO, RT-DETR) nos servidores emparelhados com uma versão publicada do dataset (api/aiimage_training.php).
+// AI Image → Training: treinar detectores (YOLO, LibreYOLO, RT-DETR…) nos servidores emparelhados com uma versão publicada do dataset (api/aiimage_training.php).
 //   #/training              treinos do dataset do contexto
 //   #/training?new=1        treino novo: implementação e licença, modelo base, classes, imagens utilizáveis, hiperparâmetros, servidor
 //   #/training?run=<uuid>   um treino: progresso, métricas por época, avaliação na validação e no teste, checkpoints, tarefas, ficheiros
@@ -90,11 +90,12 @@
   }
   function framework() {   // o que depende da implementação escolhida
     const f = fw(), F = el.querySelector('#trF');
-    el.querySelector('#trBase').innerHTML = f.bases.length ? `<select class="form-select form-select-sm" name="base" aria-label="Modelo base">${f.bases.map((b, i) => `<option value="${i}">${esc(b.name)} ${esc(b.version)}${b.trained ? ' (treinado no PK)' : ''}</option>`).join('')}</select>`
+    el.querySelector('#trBase').innerHTML = f.bases.length ? `<select class="form-select form-select-sm" name="base" aria-label="Modelo base">${f.bases.map((b, i) => `<option value="${i}">${esc(b.name)} ${esc(b.version)}${b.trained ? ' (treinado no PK)' : ''}${b.license?.spdx ? ' · ' + esc(b.license.spdx) : ''}</option>`).join('')}</select>`
       : `<div class="alert alert-info py-2 mb-0">Ainda não há um modelo base ${esc(f.label)} aprovado. Um administrador envia os pesos em <a href="#/models">Models</a> → «Enviar pesos e activar».</div>`;
     el.querySelector('#trPar').innerHTML = `<div class="row g-2 mt-1">${Object.entries(f.params).map(([k, d]) => `<div class="col-md-4 col-6">${d.type === 'bool' ? `<label class="small mt-4"><input type="checkbox" class="form-check-input me-1" data-p="${esc(k)}" ${d.default ? 'checked' : ''}>${esc(d.description)}</label>`
       : `<label class="form-label small mb-0" for="tp_${esc(k)}">${esc(d.description)}</label>${d.type === 'enum' ? `<select class="form-select form-select-sm" id="tp_${esc(k)}" data-p="${esc(k)}">${d.values.map(v => `<option ${v === d.default ? 'selected' : ''}>${esc(v)}</option>`).join('')}</select>`
         : `<input type="number" class="form-control form-control-sm" id="tp_${esc(k)}" data-p="${esc(k)}" min="${d.min}" max="${d.max}" step="${d.type === 'int' ? 1 : 'any'}" value="${d.default}">`}`}</div>`).join('')}</div>`;
+    size0();
     F.server_id.innerHTML = `<option value="">automático (o primeiro com GPU livre)</option>${O.servers.map(s => `<option value="${s.id}" ${s.missing[f.id] ? 'disabled' : ''}>${esc(s.name)}${s.vram_mb ? ` · GPU ${size(s.vram_mb * 1048576)}` : ''}${s.missing[f.id] ? ' · ' + esc(s.missing[f.id]) : ''}</option>`).join('')}`;
     F.vram_mb.value = f.vram_mb || '';
     F.model_id.placeholder = `${O.model_id}-${f.id}`;
@@ -102,6 +103,10 @@
     el.querySelector('#trLic').innerHTML = `Li e aceito as condições de licença desta implementação (${link(f.license.url, f.license.spdx)}). Fica registado quem aceitou e quando.`;
     const bad = O.servers.every(s => s.missing[f.id]);
     el.querySelector('#trMsg').textContent = bad ? `Nenhum dos teus servidores tem o pacote ${f.package}: o treino fica em fila até um ter.` : '';
+  }
+  function size0() {   // cada modelo base tem o seu tamanho de imagem
+    const F = el.querySelector('#trF'), z = fw().bases[+F.base?.value || 0]?.imgsz, i = F.querySelector('[data-p="imgsz"]');
+    if (z && i) i.value = z;
   }
   function images() {
     const I = O.images, as = el.querySelector('[name="assume"]')?.checked || false, k = as ? 'assumed' : 'verified', extra = ['train', 'val', 'test'].some(s => I[s].assumed > I[s].verified);
@@ -220,6 +225,7 @@
   function onChange(ev) {
     const t = ev.target;
     if (t.name === 'framework') framework();
+    if (t.name === 'base') size0();
     else if (t.name === 'assume') images();
     else if (t.dataset.cl) reclass();
   }

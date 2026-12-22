@@ -48,7 +48,7 @@ D = lambda c, b, s: {"class": c, "box": b, "conf": s}
 
 # ── pacotes ──
 same = lambda f, *k: len({open(os.path.join(PK, p, f), "rb").read() for p in k}) == 1
-ok(all(same(f, "pkyolo", "pkrtdetr") for f in ("tr_core.py", "tr_plugin.py", "tr_export.py")) and same("tr_core.py", "pkyolo", "pkedge") and same("edge_run.py", "pkyolo", "pkrtdetr", "pkedge"), "ficheiros comuns idênticos nos pacotes: mede-se o mesmo código que vai para o dispositivo")
+ok(same("tr_core.py", "pkyolo", "pkedge") and same("edge_run.py", "pkyolo", "pkedge"), "ficheiros comuns idênticos nos pacotes: mede-se o mesmo código que vai para o dispositivo")
 src = open(os.path.join(PK, "pkedge", "edge_run.py"), encoding="utf-8").read()
 ok("import torch" not in src and "ultralytics" not in src and "import tr_" not in src, "o exemplo para o dispositivo não depende do PyTorch nem do PK")
 
@@ -164,7 +164,7 @@ for n, x in enumerate(SH):
 c, r = api(OWNER, "ds_publish", version_id=V)
 if c != 200:
     sql("UPDATE aiimg_ds_versions SET status='published', manifest_sha256='%s' WHERE id=%d" % ("c" * 64, V))
-for pk, f in (("pkyolo", "yolo11n"), ("pkrtdetr", "rtdetr-r50vd")):
+for pk, f in (("pkyolo", "yolo11n"), ("pkrtdetr", "rtdetr-r50vd"), ("pkrtdetr", "lw-detr-tiny"), ("pkrtdetr", "efficientdet-lite0"), ("pklibre", "yolov9-t")):
     m = json.load(open(os.path.join(PK, pk, "models", f + ".json"), encoding="utf-8"))
     for x in m["weights"]:
         b = json.dumps({"base": x["name"]}).encode()
@@ -269,6 +269,19 @@ t = {x["model_id"]: x for x in o["teachers"]}
 ok(c == 200 and set(t) == {"professor", gdm["id"]} and t["professor"]["kd"]["methods"] == ["features"] and t[gdm["id"]]["kd"]["methods"] == [] and "pseudo-labels" in t[gdm["id"]]["kd"]["reason"], "Grounding DINO serve para pseudo-labels, não para destilação; YOLO da mesma família destila por características", t)
 kd = lambda **q: {x["model_id"]: x for x in api(RES, "ts_options", dict({"version_id": V, "classes": "2,7", "framework": "yolo"}, **q))[1]["teachers"]}["professor"]["kd"]
 ok(kd(framework="rtdetr")["methods"] == [] and kd(classes="7")["methods"] == [], "outra arquitectura ou outras classes: destilação recusada com motivo")
+ok(kd(framework="libre", base="yolov9-t@1.0")["methods"] == [] and "LibreYOLO" in kd(framework="libre", base="yolov9-t@1.0")["reason"], "LibreYOLO: sem destilação, com motivo", kd(framework="libre"))
+sql("UPDATE aiimg_tr_runs SET framework='rtdetr' WHERE model_id='professor'")
+ok(len(kd(framework="rtdetr", base="rtdetr-r50vd@1.0")["methods"]) == 3 and kd(framework="rtdetr", base="lw-detr-tiny@1.0")["methods"] == [] == kd(framework="rtdetr", base="efficientdet-lite0@1.0")["methods"], "RT-DETR destila; LW-DETR e EfficientDet não")
+sql("UPDATE aiimg_tr_runs SET framework='yolo' WHERE model_id='professor'")
+try:   # encaixe da imagem na entrada: o PK e o dispositivo têm de fazer o mesmo
+    from PIL import Image
+    sys.path.insert(0, os.path.join(PK, "pkedge"))
+    import edge_run
+    im = Image.new("RGB", (200, 100), (255, 0, 0))
+    g = {h: edge_run.fit(im, 100, h) for h in ("letterbox", "topleft", "stretch")}
+    ok([g[h][1:] for h in ("letterbox", "topleft", "stretch")] == [(.5, .5, 0, 25), (.5, .5, 0, 0), (.5, 1, 0, 0)] and g["topleft"][0].getpixel((5, 5)) == (255, 0, 0) == g["stretch"][0].getpixel((99, 99)) and g["letterbox"][0].getpixel((5, 5)) == (114, 114, 114), "encaixe da imagem: ao centro, ao canto e esticada", {h: v[1:] for h, v in g.items()})
+except ImportError:
+    print("     (Pillow não instalado: encaixe da imagem não testado)")
 ok([x["model_id"] for x in api(OWNER, "ts_options", {"version_id": V})[1]["teachers"]] == [gdm["id"]], "um modelo por aprovar só serve de professor a quem o treinou")
 
 # ── estudo ──

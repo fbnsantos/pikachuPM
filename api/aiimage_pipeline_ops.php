@@ -78,7 +78,7 @@ function ai_pl_ops(): array {
         'review' => ['v' => 1, 'label' => 'Revisão humana', 'icon' => 'person-check', 'group' => 'Anotação', 'cap' => 'review', 'human' => true, 'desc' => 'Cria uma tarefa e espera que as pessoas a acabem. Seguem as imagens aprovadas.',
             'in' => ['images' => ['images', true]], 'out' => ['images' => 'images', 'version' => 'version'], 'params' => ['name' => $text('Nome da tarefa', 100), 'assignees' => ['t' => 'users', 'label' => 'Quem anota', 'def' => []], 'reviewer_id' => ['t' => 'user', 'label' => 'Quem revê', 'def' => 0],
                 'priority' => ['t' => 'enum', 'label' => 'Prioridade', 'values' => ['0' => 'baixa', '1' => 'normal', '2' => 'alta', '3' => 'urgente'], 'def' => '1'], 'four_eyes' => $bool('Quem anota não pode aprovar', false), 'notes' => ['t' => 'long', 'label' => 'Indicações', 'max' => 800, 'def' => '']]],
-        'train' => ['v' => 1, 'label' => 'Treino', 'icon' => 'cpu', 'group' => 'Treino', 'server' => true, 'cap' => 'run', 'cache' => true, 'heavy' => 'train', 'confirm' => 'train', 'desc' => 'Treina um detector (YOLO, RT-DETR) com as anotações validadas de uma versão publicada.',
+        'train' => ['v' => 1, 'label' => 'Treino', 'icon' => 'cpu', 'group' => 'Treino', 'server' => true, 'cap' => 'run', 'cache' => true, 'heavy' => 'train', 'confirm' => 'train', 'desc' => 'Treina um detector (YOLO, LibreYOLO, RT-DETR…) com as anotações validadas de uma versão publicada.',
             'in' => ['dataset' => ['published', true]], 'out' => ['model' => 'model'], 'params' => ['base' => $model('Modelo de partida', 'base'), 'classes' => ['t' => 'classes', 'label' => 'Classes', 'def' => [], 'help' => 'Vazio: todas as que têm anotações validadas.'],
                 'epochs' => $int('Épocas', 1, 1000, 100), 'imgsz' => $int('Dimensão da imagem', 64, 2048, 640, ['step' => 32]), 'batch' => $int('Imagens por passo', 1, 256, 8), 'assume_complete' => $bool('As imagens anotadas estão completas', false, ['help' => 'Sem isto, só contam as imagens com a cobertura verificada.'])]],
         'distill' => ['v' => 1, 'label' => 'Distillation', 'icon' => 'mortarboard', 'group' => 'Treino', 'server' => true, 'cap' => 'annotate', 'cache' => true, 'heavy' => 'train', 'confirm' => 'train', 'desc' => 'Um modelo professor ajuda a treinar um estudante mais leve: pseudo-labels, destilação, ou as duas.',
@@ -98,7 +98,7 @@ function ai_pl_ops(): array {
     }
     return $o;
 }
-const AI_PL_MODEL_PKG = ['detect' => [AI_GD_PKG], 'segment' => [AI_SAM_PKG], 'embed' => [AI_EMB_PKG], 'vlm' => [AI_AG_VLM_PKG], 'teacher' => [AI_GD_PKG, AI_SAM_PKG], 'base' => ['pkyolo', 'pkrtdetr']];
+const AI_PL_MODEL_PKG = ['detect' => [AI_GD_PKG], 'segment' => [AI_SAM_PKG], 'embed' => [AI_EMB_PKG], 'vlm' => [AI_AG_VLM_PKG], 'teacher' => [AI_GD_PKG, AI_SAM_PKG], 'base' => ['pkyolo', 'pkrtdetr', 'pklibre', 'pkh2detr']];
 function ai_pl_model_kind(PDO $pdo, array $m): ?string {   // pacote do modelo, ou null se não existe ou não está aprovado
     $v = ai_mr_version($pdo, (string)$m['id'], (string)$m['version']);
     return $v && $v['status'] === 'approved' ? (json_decode($v['manifest'], true)['entry']['package'] ?? '') : null;

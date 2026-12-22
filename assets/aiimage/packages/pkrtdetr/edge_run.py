@@ -6,23 +6,34 @@
     python3 edge_run.py imagem.jpg --bench 50                       tempo por imagem
 
 Precisa de numpy, Pillow e do motor do modelo: onnxruntime (modelos .onnx) ou ncnn (modelos .ncnn). O ficheiro edge.json, na mesma pasta, diz como preparar a imagem e ler a saída.
-Cópia idêntica nos pacotes pkedge, pkyolo e pkrtdetr: o que se mede no PK é o que corre no dispositivo."""
+Cópia idêntica nos pacotes pkedge, pkyolo, pkrtdetr, pklibre e pkh2detr: o que se mede no PK é o que corre no dispositivo."""
 import json
 import os
 import sys
 import time
 
-FORMAT = "pkedge-model/1"
+FORMATS = ("pkedge-model/1", "pkedge-model/2")   # 2: traz «fit» (como a imagem encaixa na entrada); as versões anteriores deste ficheiro recusam-no
 MAX_DETS = 300
 
 
-def letterbox(im, s):
+def fit(im, s, how):
+    """A imagem em s×s: «letterbox» (sem deformar, margens dos dois lados), «topleft» (sem deformar, margens à direita e em baixo) ou «stretch» → (imagem, escala x, escala y, margem x, margem y)."""
+    from PIL import Image
+    if how == "stretch":
+        return im.resize((s, s), Image.BILINEAR), s / im.width, s / im.height, 0, 0
+    if how not in ("letterbox", "topleft"):
+        raise ValueError("encaixe da imagem desconhecido: %s" % how)
+    o, r, x, y = letterbox(im, s, how == "letterbox")
+    return o, r, r, x, y
+
+
+def letterbox(im, s, center=True):
     """Cabe em s×s sem deformar, com margens cinzentas → (imagem, escala, margem x, margem y)."""
     from PIL import Image
     w, h = im.size
     r = min(s / w, s / h)
     nw, nh = max(1, round(w * r)), max(1, round(h * r))
-    x, y = (s - nw) // 2, (s - nh) // 2
+    x, y = ((s - nw) // 2, (s - nh) // 2) if center else (0, 0)
     o = Image.new("RGB", (s, s), (114, 114, 114))
     o.paste(im.resize((nw, nh), Image.BILINEAR), (x, y))
     return o, r, x, y
@@ -77,7 +88,7 @@ class Model:
     def __init__(self, d, threads=0):
         with open(os.path.join(d, "edge.json"), encoding="utf-8") as f:
             self.info = json.load(f)
-        if self.info.get("format") != FORMAT:
+        if self.info.get("format") not in FORMATS:
             raise ValueError("edge.json noutro formato: %s" % self.info.get("format"))
         self.nc, self.size, self.threads = len(self.info["classes"]), self.info["imgsz"], threads or os.cpu_count() or 1
         p = os.path.join(d, self.info["file"])
@@ -109,21 +120,17 @@ class Model:
     def __call__(self, im, conf=None):
         """im: PIL RGB → ([(índice da classe, [x1, y1, x2, y2], confiança)], {pre, infer, post} em ms). Píxeis da imagem dada."""
         import numpy as np
-        from PIL import Image
         conf = self.info.get("conf") or 0.25 if conf is None else conf
         w, h = im.size
         t0 = time.perf_counter()
-        if self.info["layout"] == "yolo":
-            q, r, px, py = letterbox(im, self.size)
-        else:
-            q = im.resize((self.size, self.size), Image.BILINEAR)
+        q, rx, ry, px, py = fit(im, self.size, self.info.get("fit") or ("letterbox" if self.info["layout"] == "yolo" else "stretch"))
         x = np.ascontiguousarray(np.asarray(q, dtype=np.float32).transpose(2, 0, 1)[None] / 255.0)
         t1 = time.perf_counter()
         o = self.fn(x)
         t2 = time.perf_counter()
         if self.info["layout"] == "yolo":
             b, s, c = read_yolo(o[0], self.nc, conf, self.info.get("iou") or 0.7)
-            b = (b - np.array([px, py, px, py], dtype=np.float32)) / r
+            b = (b - np.array([px, py, px, py], dtype=np.float32)) / np.array([rx, ry, rx, ry], dtype=np.float32)
         else:
             b, s, c = read_rtdetr(o[0], o[1], conf)
             b = b * np.array([w, h, w, h], dtype=np.float32)

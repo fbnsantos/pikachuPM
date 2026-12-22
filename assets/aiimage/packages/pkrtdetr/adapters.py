@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Adaptador do Model Runtime (cópia idêntica em pkyolo e pkrtdetr). Tarefa:
+"""Adaptador do Model Runtime (cópia idêntica nos pacotes de treino). Tarefa:
   detect {image, conf?, max_results?} → {detections:[{label, score, box}], annotations:[…]}
 Com um modelo treinado no PK (classes.json) as detecções saem também como propostas pk-aiimage-annotation, por validar, nas classes da ontologia."""
 import os

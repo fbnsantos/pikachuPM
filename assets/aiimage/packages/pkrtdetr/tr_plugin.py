@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Plugins train, evaluate e predict (o export está em tr_export.py; cópia idêntica em pkyolo e pkrtdetr; o que é próprio de cada implementação está em backend.py).
+"""Plugins train, evaluate e predict (o export está em tr_export.py; cópia idêntica nos pacotes de treino; o que é próprio de cada implementação está em backend.py).
 
 train     entradas «pedido» (spec.json, items.jsonl), «imagens» (manifesto só com treino e validação), «base» (ficheiros do modelo base), «checkpoint» e «professor» (opcionais)
 evaluate  entradas «pedido» (spec.json, truth.jsonl), «imagens», «modelo»; params.conf 0 = escolher o limiar por F1 (validação), senão usar esse (teste)

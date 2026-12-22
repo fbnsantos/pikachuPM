@@ -1,6 +1,6 @@
 {
   "name": "pkyolo",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "description": "Treino, avaliação e inferência de detectores YOLO (Ultralytics), lançados pelo Training Manager do PK. Licença da implementação: AGPL-3.0 ou licença Enterprise. Não inclui pesos nem código de terceiros: ver LICENSE_NOTICE.md.",
   "requires": {
     "python": "3.9",

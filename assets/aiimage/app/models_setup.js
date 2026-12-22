@@ -12,7 +12,12 @@
   window.addEventListener('beforeunload', e => { if (sending) { e.preventDefault(); e.returnValue = ''; } });
 
   // Ficheiros escolhidos → {use, skip, errors}. Só o formato Hugging Face (o que os adaptadores carregam por omissão).
-  function pick(files, pkg) {
+  // names: os ficheiros do manifesto; quando não há config.json (pklibre, pkh2detr, EfficientDet-Lite) são exactamente esses, porque cada um tem a sua licença.
+  function pick(files, pkg, names) {
+    if (names && names.length && pkg !== 'pkyolo' && !names.includes('config.json')) {
+      const use = names.map(n => files.find(f => f.name === n && f.size)).filter(Boolean), miss = names.filter(n => !use.some(f => f.name === n));
+      return {use, skip: files.filter(f => !use.includes(f)), errors: miss.length ? ['Falta ' + miss.join(' e ') + ' (com este nome exacto)'] : []};
+    }
     if (pkg === 'pkyolo') {   // um só ficheiro .pt da Ultralytics
       const pt = files.filter(f => /^[A-Za-z0-9_][A-Za-z0-9_.-]{0,100}\.pt$/.test(f.name) && f.size);
       return {use: pt.slice(0, 1), skip: files.filter(f => !pt.includes(f)), errors: pt.length === 1 ? [] : [pt.length ? 'Escolhe um só ficheiro .pt' : 'Falta o ficheiro de pesos .pt']};
@@ -36,7 +41,7 @@
   }
 
   // O config.json diz que modelo é: apanha aqui um modelo parecido mas incompatível, antes de enviar gigabytes (o PK volta a verificar)
-  const TYPES = {pkdino: /^dinov3_vit$/, pksam3: /^sam3/, pkgrounding: /^(mm-)?grounding-dino$/, pkrtdetr: /^rt_detr/};
+  const TYPES = {pkdino: /^dinov3_vit$/, pksam3: /^sam3/, pkgrounding: /^(mm-)?grounding-dino$/, pkrtdetr: /^(rt_detr|lw_detr)/};
   async function checkType(files, man) {
     const re = TYPES[man.entry.package], f = files.find(x => x.name === 'config.json');
     if (!re || !f || f.size > 1048576) return null;
@@ -47,13 +52,13 @@
   }
 
   function dialog(o) {
-    const man = o.manifest, lic = man ? man.license : o.license || {}, pkg = man && man.entry.package;
+    const man = o.manifest, names = man ? man.weights.map(w => w.name) : [], lic = man ? man.license : o.license || {}, pkg = man && man.entry.package;
     const srv = (o.servers || []).filter(s => s.can_manage), first = srv.find(s => s.id === o.sel && s.supported) || srv.find(s => s.supported) || srv[0];
     const gpu = s => ((s.modelrt || {}).gpus || []).length ? '' : ' <span class="text-warning-emphasis">(sem GPU reportada)</span>';
     const mb = A.modal('Activar ' + o.title, `
       ${man ? `<div class="mb-3"><label class="form-label fw-semibold" for="msFiles">1. Ficheiros do modelo</label>
         <input type="file" class="form-control form-control-sm" id="msFiles" multiple>
-        <div class="ai-meta mt-1">${pkg === 'pkyolo' ? 'Escolhe o ficheiro <code>.pt</code> de detecção da Ultralytics.' : `Escolhe todos os ficheiros da pasta do modelo (formato Hugging Face): ${['pkdino', 'pkrtdetr'].includes(pkg) ? '<code>config.json</code>, <code>preprocessor_config.json</code> e <code>model.safetensors</code>' : '<code>config.json</code>, <code>model.safetensors</code>, <code>preprocessor_config.json</code> e os do tokenizer'}.`}
+        <div class="ai-meta mt-1">${pkg === 'pkyolo' ? 'Escolhe o ficheiro <code>.pt</code> de detecção da Ultralytics.' : !names.includes('config.json') ? `Escolhe ${names.map(n => `<code>${esc(n)}</code>`).join(' e ')}. ${esc(man.description || '')}` : `Escolhe todos os ficheiros da pasta do modelo (formato Hugging Face): ${['pkdino', 'pkrtdetr'].includes(pkg) ? '<code>config.json</code>, <code>preprocessor_config.json</code> e <code>model.safetensors</code>' : '<code>config.json</code>, <code>model.safetensors</code>, <code>preprocessor_config.json</code> e os do tokenizer'}.`}
           ${/^https:\/\//.test(man.source.url || '') ? `Obtém-nos em <a href="${esc(man.source.url)}" target="_blank" rel="noopener noreferrer">${esc(man.source.url.replace('https://', ''))}</a>.` : ''}</div>
         <div id="msPick" class="small mt-1"></div></div>` : ''}
       <div class="mb-3"><div class="fw-semibold small">${man ? '2. ' : ''}Servidores onde fica disponível</div>
@@ -68,7 +73,7 @@
     const boxes = [...mb.querySelectorAll('[data-srv]')];
     const say = (t, bad) => { msg.className = 'small ' + (bad ? 'text-danger' : 'ai-meta'); msg.textContent = t; };
     if (inp) inp.onchange = () => {
-      const p = pick([...inp.files], pkg), cfg = p.use.find(f => f.name === 'config.json');
+      const p = pick([...inp.files], pkg, names), cfg = p.use.find(f => f.name === 'config.json');
       showPick(p);
       checkType(p.use, man).then(t => { if (t && [...inp.files].includes(cfg)) { p.errors.unshift(t); showPick(p); } });
     };

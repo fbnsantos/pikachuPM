@@ -31,7 +31,7 @@ const AI_TS_REVIEW_MAX = 500;
 const AI_TS_TEACHERS_MAX = 5;
 const AI_TS_STALE_MIN = 10;
 const AI_TS_KINDS = ['gd' => ['label' => 'Grounding DINO', 'pkg' => 'pkgrounding', 'dir' => 'grounding'], 'sam' => ['label' => 'SAM 3', 'pkg' => 'pksam3', 'dir' => 'sam3'], 'tr' => ['label' => 'Modelo treinado no PK', 'pkg' => null, 'dir' => null]];
-const AI_TS_VARIANTS = ['yolo' => ['onnx', 'onnx-int8', 'ncnn', 'ncnn-fp16'], 'rtdetr' => ['onnx', 'onnx-int8']];
+const AI_TS_VARIANTS = ['yolo' => ['onnx', 'onnx-int8', 'ncnn', 'ncnn-fp16'], 'rtdetr' => ['onnx', 'onnx-int8'], 'libre' => ['onnx', 'onnx-int8'], 'h2detr' => ['onnx', 'onnx-int8']];
 const AI_TS_VARIANT_TXT = [
     'onnx' => ['ONNX (32 bits)', 'Corre em quase tudo (ONNX Runtime): PC, servidor, Raspberry Pi.'],
     'onnx-int8' => ['ONNX INT8', 'Convoluções em 8 bits: ficheiro mais pequeno e, em geral, mais rápido em ARM. Pode perder precisão: mede antes de usar.'],
@@ -82,25 +82,34 @@ function ai_ts_iou(array $a, array $b): float {
 }
 // Família YOLO do modelo de onde partiu tudo (yolo11, yolov8…); null = não se sabe (o plugin confirma ao arrancar)
 function ai_ts_family(PDO $pdo, string $id, string $ver): ?string {
+    [$id, $m] = ai_ts_root($pdo, $id, $ver);
+    foreach (array_merge([$id], array_column($m['weights'] ?? [], 'name')) as $s) if (preg_match('/yolo(v?\d+)/i', (string)$s, $x)) return 'yolo' . strtolower($x[1]);
+    return null;
+}
+// Modelo de onde partiu tudo (o primeiro que não foi treinado no PK) → [id, manifesto]
+function ai_ts_root(PDO $pdo, string $id, string $ver): array {
     for ($k = 0; $k < 20; $k++) {
         $r = ai_pj_row($pdo, 'SELECT config_json FROM aiimg_tr_runs WHERE model_id=? AND model_version=?', [$id, $ver]);
         if (!$r) break;
         $b = json_decode($r['config_json'], true)['base']; $id = $b['id']; $ver = $b['version'];
     }
-    $m = json_decode(ai_mr_version($pdo, $id, $ver)['manifest'] ?? '', true) ?: [];
-    foreach (array_merge([$id], array_column($m['weights'] ?? [], 'name')) as $s) if (preg_match('/yolo(v?\d+)/i', (string)$s, $x)) return 'yolo' . strtolower($x[1]);
-    return null;
+    return [$id, json_decode(ai_mr_version($pdo, $id, $ver)['manifest'] ?? '', true) ?: []];
 }
 // Que destilação é possível entre este professor e este estudante → {methods[], reason}. $t: professor (ai_ts_teacher); $sel: classes do estudante por ordem de índice.
 function ai_ts_kd(PDO $pdo, array $t, string $fw, ?array $base, array $sel): array {
     $no = fn(string $m) => ['methods' => [], 'reason' => $m];
     if ($t['kind'] !== 'tr') return $no("O {$t['label']} é um modelo de vocabulário aberto: as saídas e a arquitectura dele não correspondem às do estudante. Usa-o para pseudo-labels.");
     if ($t['framework'] !== $fw) return $no('O professor é ' . AI_TR_FW[$t['framework']]['label'] . ' e o estudante ' . AI_TR_FW[$fw]['label'] . ': as arquitecturas não são compatíveis. Usa-o para pseudo-labels.');
+    if (!in_array($fw, ['yolo', 'rtdetr'], true)) return $no('Com ' . AI_TR_FW[$fw]['label'] . ' ainda não há destilação. Usa o professor para pseudo-labels.');
     if ($t['classes'] !== $sel) return $no('O professor não foi treinado exactamente com as mesmas classes. Usa-o para pseudo-labels.');
     if ($fw === 'yolo') {
         $a = ai_ts_family($pdo, $t['model_id'], $t['model_version']); $b = $base ? ai_ts_family($pdo, (string)($base['id'] ?? ''), (string)($base['version'] ?? '')) : null;
         if ($a && $b && $a !== $b) return $no("Professor ($a) e estudante ($b) têm de ser da mesma família YOLO.");
         return ['methods' => ['features'], 'reason' => 'Em YOLO destilam-se características (a implementação da própria Ultralytics); por logits não está disponível.'];
+    }
+    foreach ([[$t['model_id'], $t['model_version']], $base ? [(string)($base['id'] ?? ''), (string)($base['version'] ?? '')] : null] as $x) if ($x) {   // o pacote confirma ao arrancar
+        [$id, $m] = ai_ts_root($pdo, $x[0], $x[1]);
+        if (preg_match('/lw-?detr|efficientdet/i', implode(' ', array_merge([$id, $m['source']['ref'] ?? ''], array_column($m['weights'] ?? [], 'name'))))) return $no('Só há destilação entre modelos RT-DETR; LW-DETR e EfficientDet ficam de fora. Usa o professor para pseudo-labels.');
     }
     return ['methods' => ['logits', 'features', 'both'], 'reason' => null];
 }
@@ -218,7 +227,7 @@ function ai_ts_servers(PDO $pdo, int $uid, bool $isAdmin): array {
     foreach ($pdo->query('SELECT * FROM aiimg_servers WHERE token_hash IS NOT NULL ORDER BY name')->fetchAll(PDO::FETCH_ASSOC) as $s) {
         if (!$isAdmin && (int)$s['owner_id'] !== $uid) continue;
         $p = [];
-        foreach ((json_decode((string)$s['runtime_json'], true) ?: [])['plugins'] ?? [] as $x) if (empty($x['unavailable']) && preg_match('/^(pkactive\.pseudo|pkedge\.measure|pkgrounding\.batch|pksam3\.batch|(pkyolo|pkrtdetr)\.(predict|export|train))$/D', (string)($x['id'] ?? ''))) $p[] = $x['id'];
+        foreach ((json_decode((string)$s['runtime_json'], true) ?: [])['plugins'] ?? [] as $x) if (empty($x['unavailable']) && preg_match('/^(pkactive\.pseudo|pkedge\.measure|pkgrounding\.batch|pksam3\.batch|(pkyolo|pkrtdetr|pklibre|pkh2detr)\.(predict|export|train))$/D', (string)($x['id'] ?? ''))) $p[] = $x['id'];
         $o[] = ['id' => (int)$s['id'], 'name' => $s['name'], 'plugins' => $p];
     }
     return $o;

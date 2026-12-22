@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Exportação para dispositivos edge (cópia idêntica em pkyolo e pkrtdetr; a conversão de cada modelo está em backend.py).
+"""Exportação para dispositivos edge (cópia idêntica nos pacotes de treino; a conversão de cada modelo está em backend.py).
 
   entradas «pedido» (spec.json pktrain-export/1, items.jsonl com as imagens de calibração), «imagens» (só de treino), «modelo»
   saída: export.json, <variante>/{modelo, edge.json, edge_run.py, LEIA-ME.txt}, <variante>.zip (o mesmo, para levar para o dispositivo)
@@ -16,7 +16,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import backend as impl      # noqa: E402
 import tr_core as core      # noqa: E402
 
-FORMAT, EDGE = "pktrain-export/1", "pkedge-model/1"
+FORMAT, EDGE = "pktrain-export/1", "pkedge-model"
 VARIANTS = {"onnx": ("onnx", "fp32"), "onnx-int8": ("onnx", "int8"), "ncnn": ("ncnn", "fp32"), "ncnn-fp16": ("ncnn", "fp16")}
 PARITY = 8          # imagens comparadas com o modelo original
 README = """Modelo %(name)s %(version)s, variante %(variant)s (%(runtime)s, %(quant)s), %(imgsz)d px.
@@ -54,13 +54,11 @@ def quantize_int8(src, dst, paths, load):
         os.remove(tmp)
 
 
-def loader(layout, size):
+def loader(layout, size, how=None):
     def load(p):   # a mesma preparação que edge_run.py faz
         import numpy as np
         import edge_run
-        from PIL import Image
-        im = core.open_image(p)
-        q = edge_run.letterbox(im, size)[0] if layout == "yolo" else im.resize((size, size), Image.BILINEAR)
+        q = edge_run.fit(core.open_image(p), size, how or ("letterbox" if layout == "yolo" else "stretch"))[0]
         return np.ascontiguousarray(np.asarray(q, dtype=np.float32).transpose(2, 0, 1)[None] / 255.0)
     return load
 
@@ -105,12 +103,12 @@ def export(params, ctx):
                 else:
                     if not imgs:
                         raise core.TrainError("a quantização precisa de imagens de calibração")
-                    (be.quantize if hasattr(be, "quantize") else quantize_int8)(base, os.path.join(d, f), imgs, loader(be.layout, size))
+                    (be.quantize if hasattr(be, "quantize") else quantize_int8)(base, os.path.join(d, f), imgs, loader(be.layout, size, getattr(be, "fit", None)))
                     r["calibration_images"] = len(imgs)
             else:
                 f = "model.ncnn.param"
                 be.export_ncnn(mdl, d, size, q == "fp16")
-            core.dump(os.path.join(d, "edge.json"), {"format": EDGE, "runtime": rt, "file": f, "quantization": q, "imgsz": size, "layout": be.layout, "classes": [{"id": c["id"], "name": c["name"]} for c in cl], "conf": conf, "iou": 0.7,
+            core.dump(os.path.join(d, "edge.json"), {"format": EDGE + ("/2" if getattr(be, "fit", None) else "/1"), "runtime": rt, "file": f, "quantization": q, "imgsz": size, "layout": be.layout, "classes": [{"id": c["id"], "name": c["name"]} for c in cl], "conf": conf, "iou": getattr(be, "iou", 0.7), **({"fit": be.fit} if getattr(be, "fit", None) else {}),
                                                      "model": spec["model"], "license": spec.get("license"), "export": spec["run"]})
             shutil.copyfile(os.path.join(core.HERE, "edge_run.py"), os.path.join(d, "edge_run.py"))
             with open(os.path.join(d, "LEIA-ME.txt"), "w", encoding="utf-8") as fh:

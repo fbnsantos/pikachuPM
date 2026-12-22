@@ -1,0 +1,121 @@
+{
+  "id": "d-fine-s",
+  "version": "1.0",
+  "name": "D-FINE small",
+  "description": "Detector D-FINE pré-treinado em COCO, no formato do LibreYOLO, para usar como modelo base de treino. Ficheiro LibreDFINEs.pt do Hugging Face (LibreYOLO/LibreDFINEs).",
+  "license": {
+    "spdx": "Apache-2.0",
+    "url": "https://huggingface.co/LibreYOLO/LibreDFINEs",
+    "commercial": true
+  },
+  "source": {
+    "kind": "huggingface",
+    "url": "https://huggingface.co/LibreYOLO/LibreDFINEs",
+    "ref": "LibreYOLO/LibreDFINEs",
+    "citation": "Peng et al., D-FINE"
+  },
+  "weights": [
+    {
+      "name": "LibreDFINEs.pt",
+      "sha256": "<sha256>",
+      "size": 0,
+      "ref": "ai-models/models/d-fine-s/1.0/LibreDFINEs.pt"
+    }
+  ],
+  "entry": {
+    "package": "pklibre",
+    "module": "adapters",
+    "class": "Detector"
+  },
+  "runtime": {
+    "type": "venv",
+    "venv": {
+      "name": "pk-libre"
+    }
+  },
+  "dependencies": {
+    "python": ">=3.10",
+    "packages": [
+      "torch>=2.4",
+      "libreyolo>=1.8,<1.9",
+      "Pillow>=9.1"
+    ],
+    "recipe": "libreyolo"
+  },
+  "requirements": {
+    "gpu": true,
+    "gpu_count": 1,
+    "vram_mb": 4096,
+    "ram_mb": 8192
+  },
+  "tasks": [
+    "detect"
+  ],
+  "io": {
+    "detect": {
+      "input": {
+        "type": "object",
+        "required": [
+          "image"
+        ],
+        "properties": {
+          "image": {
+            "type": "image"
+          },
+          "conf": {
+            "type": "number",
+            "min": 0,
+            "max": 1
+          },
+          "max_results": {
+            "type": "integer",
+            "min": 1,
+            "max": 300
+          }
+        }
+      },
+      "output": {
+        "type": "object",
+        "additional": true,
+        "properties": {
+          "detections": {
+            "type": "array",
+            "max_items": 300,
+            "items": {
+              "type": "any"
+            }
+          },
+          "annotations": {
+            "type": "array",
+            "max_items": 300,
+            "items": {
+              "type": "any"
+            }
+          }
+        }
+      }
+    }
+  },
+  "params": {
+    "type": "object",
+    "properties": {
+      "imgsz": {
+        "type": "integer",
+        "min": 64,
+        "max": 2048,
+        "default": 640
+      },
+      "conf": {
+        "type": "number",
+        "min": 0,
+        "max": 1,
+        "default": 0.25
+      }
+    }
+  },
+  "policy": {
+    "idle_unload_s": 1800,
+    "keep_loaded": false,
+    "max_concurrency": 1
+  }
+}

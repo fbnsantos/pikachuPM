@@ -1,0 +1,98 @@
+{
+  "id": "libreyolo",
+  "version": "1.0.0",
+  "title": "LibreYOLO (treino e inferência)",
+  "description": "Ambiente do pacote pklibre, separado dos outros (pk-libre) porque o LibreYOLO instala a sua própria versão do OpenCV. Código MIT; cada modelo tem a licença dos seus pesos. Inclui o que é preciso para exportar para ONNX.",
+  "requires": {
+    "python": "3.10",
+    "min_free_mb": 3000
+  },
+  "depends": [
+    {
+      "recipe": "python-venv",
+      "params": {
+        "venv": "{venv}"
+      }
+    },
+    {
+      "recipe": "pytorch-cuda",
+      "params": {
+        "venv": "{venv}"
+      }
+    },
+    {
+      "recipe": "pillow",
+      "params": {
+        "venv": "{venv}"
+      }
+    }
+  ],
+  "params": {
+    "venv": {
+      "type": "name",
+      "default": "pk-libre"
+    }
+  },
+  "privileged": false,
+  "operations": [
+    "pip_install"
+  ],
+  "steps": [
+    {
+      "id": "pkgs",
+      "title": "libreyolo, transformers, onnx, onnxruntime",
+      "op": "pip_install",
+      "args": {
+        "venv": "{venv}",
+        "packages": [
+          "libreyolo[rfdetr]>=1.8,<1.9",
+          "onnx>=1.15",
+          "onnxruntime>=1.18",
+          "numpy>=1.23"
+        ]
+      }
+    },
+    {
+      "id": "cv",
+      "title": "opencv-python-headless (sem dependências gráficas)",
+      "op": "pip_install",
+      "args": {
+        "venv": "{venv}",
+        "packages": [
+          "opencv-python-headless>=4.11"
+        ]
+      }
+    }
+  ],
+  "verify": [
+    {
+      "title": "pacotes",
+      "check": "pip_installed",
+      "args": {
+        "venv": "{venv}",
+        "packages": [
+          "libreyolo>=1.8",
+          "transformers>=5.1",
+          "torch>=2.4",
+          "onnx>=1.15",
+          "onnxruntime>=1.18",
+          "opencv-python-headless>=4.11"
+        ]
+      }
+    },
+    {
+      "title": "import torch",
+      "check": "python_probe",
+      "args": {
+        "venv": "{venv}",
+        "probe": "torch"
+      }
+    }
+  ],
+  "recover": {
+    "undo": [
+      "pip_install"
+    ],
+    "auto": false
+  }
+}

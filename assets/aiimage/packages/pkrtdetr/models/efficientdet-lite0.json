@@ -1,0 +1,122 @@
+{
+  "id": "efficientdet-lite0",
+  "version": "1.0",
+  "name": "EfficientDet-Lite0",
+  "description": "Detector EfficientDet-Lite0 pré-treinado em COCO, para usar como modelo base de treino. Ficheiro tf_efficientdet_lite0-dfacfc78.pth, das releases de rwightman/efficientdet-pytorch (Apache-2.0).",
+  "license": {
+    "spdx": "Apache-2.0",
+    "url": "https://github.com/rwightman/efficientdet-pytorch/releases/tag/v0.1",
+    "commercial": true
+  },
+  "source": {
+    "kind": "url",
+    "url": "https://github.com/rwightman/efficientdet-pytorch/releases/tag/v0.1",
+    "ref": "tf_efficientdet_lite0-dfacfc78.pth",
+    "citation": "Tan et al., EfficientDet; rwightman/efficientdet-pytorch"
+  },
+  "weights": [
+    {
+      "name": "tf_efficientdet_lite0-dfacfc78.pth",
+      "sha256": "<sha256>",
+      "size": 0,
+      "ref": "ai-models/models/efficientdet-lite0/1.0/tf_efficientdet_lite0-dfacfc78.pth"
+    }
+  ],
+  "entry": {
+    "package": "pkrtdetr",
+    "module": "adapters",
+    "class": "Detector"
+  },
+  "runtime": {
+    "type": "venv",
+    "venv": {
+      "name": "pk-ai"
+    }
+  },
+  "dependencies": {
+    "python": ">=3.9",
+    "packages": [
+      "torch>=2.1",
+      "effdet>=0.4.1",
+      "safetensors",
+      "Pillow>=9.1"
+    ],
+    "recipe": "effdet"
+  },
+  "requirements": {
+    "gpu": true,
+    "gpu_count": 1,
+    "vram_mb": 2048,
+    "ram_mb": 8192
+  },
+  "tasks": [
+    "detect"
+  ],
+  "io": {
+    "detect": {
+      "input": {
+        "type": "object",
+        "required": [
+          "image"
+        ],
+        "properties": {
+          "image": {
+            "type": "image"
+          },
+          "conf": {
+            "type": "number",
+            "min": 0,
+            "max": 1
+          },
+          "max_results": {
+            "type": "integer",
+            "min": 1,
+            "max": 300
+          }
+        }
+      },
+      "output": {
+        "type": "object",
+        "additional": true,
+        "properties": {
+          "detections": {
+            "type": "array",
+            "max_items": 300,
+            "items": {
+              "type": "any"
+            }
+          },
+          "annotations": {
+            "type": "array",
+            "max_items": 300,
+            "items": {
+              "type": "any"
+            }
+          }
+        }
+      }
+    }
+  },
+  "params": {
+    "type": "object",
+    "properties": {
+      "imgsz": {
+        "type": "integer",
+        "min": 64,
+        "max": 2048,
+        "default": 320
+      },
+      "conf": {
+        "type": "number",
+        "min": 0,
+        "max": 1,
+        "default": 0.25
+      }
+    }
+  },
+  "policy": {
+    "idle_unload_s": 1800,
+    "keep_loaded": false,
+    "max_concurrency": 1
+  }
+}

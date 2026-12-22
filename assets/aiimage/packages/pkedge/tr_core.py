@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Núcleo comum dos pacotes de treino do PK (cópia idêntica em pkyolo, pkrtdetr e pkedge: cada pacote é independente). Só biblioteca padrão; Pillow para abrir imagens.
+"""Núcleo comum dos pacotes de treino do PK (cópia idêntica nos pacotes de treino e no pkedge: cada pacote é independente). Só biblioteca padrão; Pillow para abrir imagens.
 
 Contratos: pedido pktrain/1 (spec.json + items.jsonl) → out/{result.json, metrics.jsonl, config.json, environment.json, classes.json, train.log, model/…};
 pktrain-eval/1 (spec.json + truth.jsonl) → metrics.json + predictions.jsonl. Coordenadas: píxeis guardados no ficheiro original, sem aplicar a orientação EXIF (a convenção do PK).
@@ -499,7 +499,7 @@ class FakeBackend:
             job.checkpoint(ep, {"state.json": os.path.join(W, "state.json"), "best.json": os.path.join(W, "best.json")}, ep == job.epochs)
             if os.environ.get("PK_TR_DIE") == str(ep):
                 raise SystemExit(143)
-        return {"files": {"model.pt" if job.spec["framework"] == "yolo" else "model.safetensors": os.path.join(W, "best.json")}}
+        return {"files": {"model.pt" if job.spec["framework"] in ("yolo", "libre") else "model.safetensors": os.path.join(W, "best.json")}}
 
     def predictor(self, model_dir, imgsz, names):
         f = [x for x in os.listdir(model_dir) if x.startswith("model.")]

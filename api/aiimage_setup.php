@@ -8,7 +8,7 @@
 // Funções testadas sobre SQLite em tests/aiimage/test_setup.php.
 
 // model_type do config.json que cada adaptador sabe carregar (sem entrada = não se verifica)
-const AI_SU_MODEL_TYPES = ['pkdino' => '/^dinov3_vit$/', 'pksam3' => '/^sam3/', 'pkgrounding' => '/^(mm-)?grounding-dino$/', 'pkrtdetr' => '/^rt_detr/'];
+const AI_SU_MODEL_TYPES = ['pkdino' => '/^dinov3_vit$/', 'pksam3' => '/^sam3/', 'pkgrounding' => '/^(mm-)?grounding-dino$/', 'pkrtdetr' => '/^(rt_detr|lw_detr)/'];
 const AI_SU_ACTIONS = ['ms_version', 'ms_start', 'ms_list', 'ms_retry', 'ms_cancel'];
 const AI_SU_GET = ['ms_list'];
 const AI_SU_MIN_AGENT = '2.8.0';

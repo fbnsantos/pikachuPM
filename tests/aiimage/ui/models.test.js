@@ -103,6 +103,15 @@
     // DINOv3 não precisa de tokenizer; SAM 3 precisa
     ok(!window.AIIMG_MS.pick([file('config.json'), file('preprocessor_config.json'), big], 'pkdino').errors.length && /tokenizer/.test(window.AIIMG_MS.pick([file('config.json'), file('preprocessor_config.json'), big], 'pksam3').errors.join()), 'ficheiros exigidos por modelo');
     ok(/dividido|2 partes/.test(window.AIIMG_MS.pick([file('config.json'), file('preprocessor_config.json'), file('model-00001-of-00002.safetensors')], 'pkdino').errors.join()), 'pesos divididos incompletos são detectados');
+    const P = window.AIIMG_MS.pick, h2 = ['h2detr_s.pth', 'H2-DETR-x.zip'];
+    ok(!P([file('LibreYOLOXn.pt')], 'pklibre', ['LibreYOLOXn.pt']).errors.length && /LibreYOLOXn\.pt/.test(P([file('LibreDEIMv2s.pt')], 'pklibre', ['LibreYOLOXn.pt']).errors.join()), 'LibreYOLO: só o ficheiro daquele modelo');
+    ok(P(h2.map(n => file(n)), 'pkh2detr', h2).use.length === 2 && /\.zip/.test(P([file(h2[0])], 'pkh2detr', h2).errors.join()), 'H2-DETR: pesos e código, os dois');
+    const tb = [...document.querySelectorAll('[data-trb]')];
+    for (const [re, t] of [[/EfficientDet/, /tf_efficientdet_lite0/], [/H2-DETR/, /NÃO COMERCIAL[^]*h2detr_s\.pth/]]) {
+      tb.find(x => re.test(x.textContent)).click();
+      ok(await until(() => re.test($('#aiModalTitle').textContent) && $('#msFiles') && t.test($('#aiModalBody').textContent)), 'envio de ' + re.source, $('#aiModalBody')?.textContent.slice(0, 300));
+      A.closeModal(); await closed();
+    }
     $('#mrUp').parentElement.querySelector('[data-upw="2"]').click();
     ok(await until(() => /DINOv3 ViT-B/.test($('#aiModalTitle').textContent) && $('#msFiles')), 'DINOv3 abre o mesmo diálogo');
     A.closeModal(); await closed();

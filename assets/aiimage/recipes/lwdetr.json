@@ -1,0 +1,87 @@
+{
+  "id": "lwdetr",
+  "version": "1.0.0",
+  "title": "LW-DETR (treino e inferência)",
+  "description": "Acrescenta ao ambiente do pacote pkrtdetr o transformers 5, a primeira versão com LW-DETR. É o ambiente dos outros modelos do Hugging Face: ficam também com o transformers 5.",
+  "requires": {
+    "python": "3.10",
+    "min_free_mb": 1500
+  },
+  "depends": [
+    {
+      "recipe": "python-venv",
+      "params": {
+        "venv": "{venv}"
+      }
+    },
+    {
+      "recipe": "pytorch-cuda",
+      "params": {
+        "venv": "{venv}"
+      }
+    },
+    {
+      "recipe": "pillow",
+      "params": {
+        "venv": "{venv}"
+      }
+    },
+    {
+      "recipe": "rtdetr",
+      "params": {
+        "venv": "{venv}"
+      }
+    }
+  ],
+  "params": {
+    "venv": {
+      "type": "name",
+      "default": "pk-ai"
+    }
+  },
+  "privileged": false,
+  "operations": [
+    "pip_install"
+  ],
+  "steps": [
+    {
+      "id": "pkgs",
+      "title": "transformers 5, scipy",
+      "op": "pip_install",
+      "args": {
+        "venv": "{venv}",
+        "packages": [
+          "transformers>=5.0,<6",
+          "scipy>=1.9"
+        ]
+      }
+    }
+  ],
+  "verify": [
+    {
+      "title": "pacotes",
+      "check": "pip_installed",
+      "args": {
+        "venv": "{venv}",
+        "packages": [
+          "transformers>=5.0",
+          "scipy>=1.9"
+        ]
+      }
+    },
+    {
+      "title": "import torch",
+      "check": "python_probe",
+      "args": {
+        "venv": "{venv}",
+        "probe": "torch"
+      }
+    }
+  ],
+  "recover": {
+    "undo": [
+      "pip_install"
+    ],
+    "auto": false
+  }
+}

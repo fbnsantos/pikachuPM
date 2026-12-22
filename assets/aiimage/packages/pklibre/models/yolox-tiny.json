@@ -1,0 +1,121 @@
+{
+  "id": "yolox-tiny",
+  "version": "1.0",
+  "name": "YOLOX tiny",
+  "description": "Detector YOLOX pré-treinado em COCO, no formato do LibreYOLO, para usar como modelo base de treino. Ficheiro LibreYOLOXt.pt do Hugging Face (LibreYOLO/LibreYOLOXt).",
+  "license": {
+    "spdx": "Apache-2.0",
+    "url": "https://huggingface.co/LibreYOLO/LibreYOLOXt",
+    "commercial": true
+  },
+  "source": {
+    "kind": "huggingface",
+    "url": "https://huggingface.co/LibreYOLO/LibreYOLOXt",
+    "ref": "LibreYOLO/LibreYOLOXt",
+    "citation": "Ge et al., YOLOX"
+  },
+  "weights": [
+    {
+      "name": "LibreYOLOXt.pt",
+      "sha256": "<sha256>",
+      "size": 0,
+      "ref": "ai-models/models/yolox-tiny/1.0/LibreYOLOXt.pt"
+    }
+  ],
+  "entry": {
+    "package": "pklibre",
+    "module": "adapters",
+    "class": "Detector"
+  },
+  "runtime": {
+    "type": "venv",
+    "venv": {
+      "name": "pk-libre"
+    }
+  },
+  "dependencies": {
+    "python": ">=3.10",
+    "packages": [
+      "torch>=2.4",
+      "libreyolo>=1.8,<1.9",
+      "Pillow>=9.1"
+    ],
+    "recipe": "libreyolo"
+  },
+  "requirements": {
+    "gpu": true,
+    "gpu_count": 1,
+    "vram_mb": 2048,
+    "ram_mb": 8192
+  },
+  "tasks": [
+    "detect"
+  ],
+  "io": {
+    "detect": {
+      "input": {
+        "type": "object",
+        "required": [
+          "image"
+        ],
+        "properties": {
+          "image": {
+            "type": "image"
+          },
+          "conf": {
+            "type": "number",
+            "min": 0,
+            "max": 1
+          },
+          "max_results": {
+            "type": "integer",
+            "min": 1,
+            "max": 300
+          }
+        }
+      },
+      "output": {
+        "type": "object",
+        "additional": true,
+        "properties": {
+          "detections": {
+            "type": "array",
+            "max_items": 300,
+            "items": {
+              "type": "any"
+            }
+          },
+          "annotations": {
+            "type": "array",
+            "max_items": 300,
+            "items": {
+              "type": "any"
+            }
+          }
+        }
+      }
+    }
+  },
+  "params": {
+    "type": "object",
+    "properties": {
+      "imgsz": {
+        "type": "integer",
+        "min": 64,
+        "max": 2048,
+        "default": 416
+      },
+      "conf": {
+        "type": "number",
+        "min": 0,
+        "max": 1,
+        "default": 0.25
+      }
+    }
+  },
+  "policy": {
+    "idle_unload_s": 1800,
+    "keep_loaded": false,
+    "max_concurrency": 1
+  }
+}

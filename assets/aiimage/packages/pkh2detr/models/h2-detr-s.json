@@ -1,0 +1,131 @@
+{
+  "id": "h2-detr-s",
+  "version": "1.0",
+  "name": "H2-DETR small (uso não comercial)",
+  "description": "Detector H2-DETR pré-treinado em COCO, para usar como modelo base de treino. SÓ USO NÃO COMERCIAL. Precisa de dois ficheiros: h2detr_s.pth e o código oficial, https://github.com/Intellindust-AI-Lab/H2-DETR/archive/decdc730f7b0a711d5f36fcd1bb0b4713b73b694.zip.",
+  "license": {
+    "spdx": "LicenseRef-H2-DETR-NonCommercial",
+    "url": "https://github.com/Intellindust-AI-Lab/H2-DETR/blob/decdc730f7b0a711d5f36fcd1bb0b4713b73b694/LICENSE.md",
+    "commercial": false
+  },
+  "source": {
+    "kind": "url",
+    "url": "https://github.com/capsule2077/H2-DETR/releases/tag/v1",
+    "ref": "h2detr_s.pth",
+    "citation": "Intellindust AI Lab, H2-DETR"
+  },
+  "weights": [
+    {
+      "name": "h2detr_s.pth",
+      "sha256": "<sha256>",
+      "size": 0,
+      "ref": "ai-models/models/h2-detr-s/1.0/h2detr_s.pth"
+    },
+    {
+      "name": "H2-DETR-decdc730f7b0a711d5f36fcd1bb0b4713b73b694.zip",
+      "sha256": "<sha256>",
+      "size": 0,
+      "ref": "ai-models/models/h2-detr-s/1.0/H2-DETR-decdc730f7b0a711d5f36fcd1bb0b4713b73b694.zip"
+    }
+  ],
+  "entry": {
+    "package": "pkh2detr",
+    "module": "adapters",
+    "class": "Detector"
+  },
+  "runtime": {
+    "type": "venv",
+    "venv": {
+      "name": "pk-ai"
+    }
+  },
+  "dependencies": {
+    "python": ">=3.9",
+    "packages": [
+      "torch>=2.6",
+      "torchvision",
+      "scipy",
+      "pycocotools",
+      "PyYAML",
+      "safetensors",
+      "Pillow>=9.1"
+    ],
+    "recipe": "h2detr"
+  },
+  "requirements": {
+    "gpu": true,
+    "gpu_count": 1,
+    "vram_mb": 4096,
+    "ram_mb": 8192
+  },
+  "tasks": [
+    "detect"
+  ],
+  "io": {
+    "detect": {
+      "input": {
+        "type": "object",
+        "required": [
+          "image"
+        ],
+        "properties": {
+          "image": {
+            "type": "image"
+          },
+          "conf": {
+            "type": "number",
+            "min": 0,
+            "max": 1
+          },
+          "max_results": {
+            "type": "integer",
+            "min": 1,
+            "max": 300
+          }
+        }
+      },
+      "output": {
+        "type": "object",
+        "additional": true,
+        "properties": {
+          "detections": {
+            "type": "array",
+            "max_items": 300,
+            "items": {
+              "type": "any"
+            }
+          },
+          "annotations": {
+            "type": "array",
+            "max_items": 300,
+            "items": {
+              "type": "any"
+            }
+          }
+        }
+      }
+    }
+  },
+  "params": {
+    "type": "object",
+    "properties": {
+      "imgsz": {
+        "type": "integer",
+        "min": 64,
+        "max": 2048,
+        "default": 640
+      },
+      "conf": {
+        "type": "number",
+        "min": 0,
+        "max": 1,
+        "default": 0.25
+      }
+    }
+  },
+  "policy": {
+    "idle_unload_s": 1800,
+    "keep_loaded": false,
+    "max_concurrency": 1
+  }
+}

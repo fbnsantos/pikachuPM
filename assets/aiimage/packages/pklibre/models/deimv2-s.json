@@ -1,0 +1,121 @@
+{
+  "id": "deimv2-s",
+  "version": "1.0",
+  "name": "DEIMv2 small (DINOv3)",
+  "description": "Detector DEIMv2 pré-treinado em COCO, no formato do LibreYOLO, para usar como modelo base de treino. Ficheiro LibreDEIMv2s.pt do Hugging Face (LibreYOLO/LibreDEIMv2s). O backbone é DINOv3: aplica-se a DINOv3 License da Meta, que tem restrições de utilização.",
+  "license": {
+    "spdx": "dinov3-license",
+    "url": "https://github.com/facebookresearch/dinov3/blob/main/LICENSE.md",
+    "commercial": null
+  },
+  "source": {
+    "kind": "huggingface",
+    "url": "https://huggingface.co/LibreYOLO/LibreDEIMv2s",
+    "ref": "LibreYOLO/LibreDEIMv2s",
+    "citation": "Huang et al., DEIMv2"
+  },
+  "weights": [
+    {
+      "name": "LibreDEIMv2s.pt",
+      "sha256": "<sha256>",
+      "size": 0,
+      "ref": "ai-models/models/deimv2-s/1.0/LibreDEIMv2s.pt"
+    }
+  ],
+  "entry": {
+    "package": "pklibre",
+    "module": "adapters",
+    "class": "Detector"
+  },
+  "runtime": {
+    "type": "venv",
+    "venv": {
+      "name": "pk-libre"
+    }
+  },
+  "dependencies": {
+    "python": ">=3.10",
+    "packages": [
+      "torch>=2.4",
+      "libreyolo>=1.8,<1.9",
+      "Pillow>=9.1"
+    ],
+    "recipe": "libreyolo"
+  },
+  "requirements": {
+    "gpu": true,
+    "gpu_count": 1,
+    "vram_mb": 4096,
+    "ram_mb": 8192
+  },
+  "tasks": [
+    "detect"
+  ],
+  "io": {
+    "detect": {
+      "input": {
+        "type": "object",
+        "required": [
+          "image"
+        ],
+        "properties": {
+          "image": {
+            "type": "image"
+          },
+          "conf": {
+            "type": "number",
+            "min": 0,
+            "max": 1
+          },
+          "max_results": {
+            "type": "integer",
+            "min": 1,
+            "max": 300
+          }
+        }
+      },
+      "output": {
+        "type": "object",
+        "additional": true,
+        "properties": {
+          "detections": {
+            "type": "array",
+            "max_items": 300,
+            "items": {
+              "type": "any"
+            }
+          },
+          "annotations": {
+            "type": "array",
+            "max_items": 300,
+            "items": {
+              "type": "any"
+            }
+          }
+        }
+      }
+    }
+  },
+  "params": {
+    "type": "object",
+    "properties": {
+      "imgsz": {
+        "type": "integer",
+        "min": 64,
+        "max": 2048,
+        "default": 640
+      },
+      "conf": {
+        "type": "number",
+        "min": 0,
+        "max": 1,
+        "default": 0.25
+      }
+    }
+  },
+  "policy": {
+    "idle_unload_s": 1800,
+    "keep_loaded": false,
+    "max_concurrency": 1
+  }
+}

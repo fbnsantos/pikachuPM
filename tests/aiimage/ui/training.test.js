@@ -33,14 +33,20 @@
     location.hash = '#/overview'; await sleep(200);
     location.hash = '#/training?new=1';
     let f = await until(() => $('#trF'));
-    ok(f && /Ainda não há um modelo base/.test(f.textContent) && f.framework.length === 2, 'sem modelo base aprovado, explica como o obter', main().slice(0, 300));
+    ok(f && /Ainda não há um modelo base/.test(f.textContent) && f.framework.length === 4, 'sem modelo base aprovado, explica como o obter', main().slice(0, 300));
     ok(/AGPL-3\.0/.test(f.textContent) && /Apache-2\.0/.test(f.textContent), 'licenças à vista ao escolher');
-    for (const [p, m] of [['pkyolo', 'yolo11n'], ['pkrtdetr', 'rtdetr-r50vd']]) await srv({model: await (await fetch(`assets/aiimage/packages/${p}/models/${m}.json`)).json()});
+    for (const [p, m] of [['pkyolo', 'yolo11n'], ['pkrtdetr', 'rtdetr-r50vd'], ['pkrtdetr', 'efficientdet-lite0'], ['pklibre', 'picodet-s']]) await srv({model: await (await fetch(`assets/aiimage/packages/${p}/models/${m}.json`)).json()});
     await again();
     f = await until(() => $('#trF [name="base"]') && $('#trF'));
     ok(f && f.querySelector('[data-p="mosaic"]') && !f.querySelector('[data-p="backbone_lr"]'), 'hiperparâmetros do YOLO');
     f.querySelector('[value="rtdetr"]').click();
     ok(f.querySelector('[data-p="backbone_lr"]') && !f.querySelector('[data-p="mosaic"]') && /Apache/.test($('#trLic').textContent) && f.querySelector('[data-p="epochs"]').value === '72', 'mudar para RT-DETR muda hiperparâmetros e licença');
+    { const z = () => f.querySelector('[data-p="imgsz"]').value, b = f.base; b.value = [...b.options].findIndex(x => /EfficientDet/.test(x.textContent)); b.dispatchEvent(new Event('change', {bubbles: true}));
+      ok(z() === '320', 'o tamanho da imagem acompanha o modelo base', z());
+      f.querySelector('[value="libre"]').click();
+      ok(z() === '320' && /MIT/.test($('#trLic').textContent) && /Apache-2\.0/.test(f.base.textContent), 'LibreYOLO: tamanho do modelo e licença dos pesos à vista', f.base.textContent);
+      f.querySelector('[value="h2detr"]').click();
+      ok(/NÃO COMERCIAL/.test(f.textContent) && /NonCommercial/.test($('#trLic').textContent), 'H2-DETR: aviso de uso não comercial'); }
     f.querySelector('[value="yolo"]').click();
     f.querySelectorAll('[data-cl]').forEach(x => { if (x.checked !== (+x.dataset.cl === cls)) x.click(); });
     const go = () => f.querySelector('[data-a="create"]').click(), err = () => ($('#trMsg') || {}).textContent || '';

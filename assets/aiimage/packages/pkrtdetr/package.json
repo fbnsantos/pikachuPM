@@ -1,7 +1,7 @@
 {
   "name": "pkrtdetr",
-  "version": "1.1.1",
-  "description": "Treino, avaliação e inferência de detectores RT-DETR (transformers), lançados pelo Training Manager do PK. Licença da implementação: Apache-2.0. Não inclui pesos nem código de terceiros: ver LICENSE_NOTICE.md.",
+  "version": "1.2.0",
+  "description": "Treino, avaliação e inferência de detectores RT-DETR e LW-DETR (transformers) e EfficientDet-Lite (effdet), lançados pelo Training Manager do PK. Licença das implementações: Apache-2.0. Não inclui pesos nem código de terceiros: ver LICENSE_NOTICE.md.",
   "requires": {
     "python": "3.9",
     "agent": "2.8.0",
@@ -14,7 +14,7 @@
       "tasks": [
         "detect"
       ],
-      "description": "Adaptador do Model Runtime: detecção com RT-DETR (transformers)"
+      "description": "Adaptador do Model Runtime: detecção com RT-DETR, LW-DETR e EfficientDet-Lite"
     }
   },
   "plugins": {
@@ -27,7 +27,7 @@
         "name": "pk-ai",
         "create": false
       },
-      "description": "Treina RT-DETR (transformers) a partir de um pedido congelado do Training Manager, com checkpoints e retoma",
+      "description": "Treina RT-DETR, LW-DETR ou EfficientDet-Lite a partir de um pedido congelado do Training Manager, com checkpoints e retoma",
       "params": {
         "epochs": {
           "type": "int",
@@ -41,7 +41,7 @@
           "min": 64,
           "max": 2048,
           "default": 640,
-          "description": "Tamanho da imagem (múltiplo de 32)"
+          "description": "Tamanho da imagem (múltiplo de 32): 640; EfficientDet-Lite0 320"
         },
         "batch": {
           "type": "int",
@@ -52,17 +52,17 @@
         },
         "lr0": {
           "type": "float",
-          "min": 1e-07,
+          "min": 0,
           "max": 0.1,
-          "default": 0.0001,
-          "description": "Taxa de aprendizagem"
+          "default": 0.0,
+          "description": "Taxa de aprendizagem (0 = a recomendada para o modelo)"
         },
         "backbone_lr": {
           "type": "float",
           "min": 0,
           "max": 1,
           "default": 0.1,
-          "description": "Factor da taxa no backbone"
+          "description": "Factor da taxa no backbone (só conta se escolheres a taxa)"
         },
         "weight_decay": {
           "type": "float",

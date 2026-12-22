@@ -1,0 +1,87 @@
+{
+  "id": "h2detr",
+  "version": "1.0.0",
+  "title": "H2-DETR (treino e inferência, uso não comercial)",
+  "description": "Bibliotecas de que o pacote pkh2detr precisa. O código do H2-DETR não se instala aqui: vai com os ficheiros do modelo base. A licença do H2-DETR só permite uso não comercial.",
+  "requires": {
+    "python": "3.9",
+    "min_free_mb": 1500
+  },
+  "depends": [
+    {
+      "recipe": "python-venv",
+      "params": {
+        "venv": "{venv}"
+      }
+    },
+    {
+      "recipe": "pytorch-cuda",
+      "params": {
+        "venv": "{venv}"
+      }
+    },
+    {
+      "recipe": "pillow",
+      "params": {
+        "venv": "{venv}"
+      }
+    }
+  ],
+  "params": {
+    "venv": {
+      "type": "name",
+      "default": "pk-ai"
+    }
+  },
+  "privileged": false,
+  "operations": [
+    "pip_install"
+  ],
+  "steps": [
+    {
+      "id": "pkgs",
+      "title": "scipy, pycocotools, PyYAML, safetensors",
+      "op": "pip_install",
+      "args": {
+        "venv": "{venv}",
+        "packages": [
+          "scipy>=1.9",
+          "pycocotools>=2.0.7",
+          "PyYAML>=6",
+          "safetensors>=0.4",
+          "numpy>=1.23"
+        ]
+      }
+    }
+  ],
+  "verify": [
+    {
+      "title": "pacotes",
+      "check": "pip_installed",
+      "args": {
+        "venv": "{venv}",
+        "packages": [
+          "torch>=2.6",
+          "scipy>=1.9",
+          "pycocotools>=2.0.7",
+          "PyYAML>=6",
+          "safetensors>=0.4"
+        ]
+      }
+    },
+    {
+      "title": "import torch",
+      "check": "python_probe",
+      "args": {
+        "venv": "{venv}",
+        "probe": "torch"
+      }
+    }
+  ],
+  "recover": {
+    "undo": [
+      "pip_install"
+    ],
+    "auto": false
+  }
+}

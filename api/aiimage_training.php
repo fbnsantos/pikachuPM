@@ -1,5 +1,5 @@
 <?php
-// api/aiimage_training.php — Training Manager (página Training): treina detectores (YOLO, RT-DETR) nos servidores emparelhados com uma versão imutável de um dataset.
+// api/aiimage_training.php — Training Manager (página Training): treina detectores (AI_TR_FW: YOLO, RT-DETR, LibreYOLO…) nos servidores emparelhados com uma versão imutável de um dataset.
 //   tr_options  o que se pode treinar com esta versão: implementações, modelos base aprovados, hiperparâmetros (do package.json), imagens utilizáveis, licenças
 //   tr_create   congela o pedido no MinIO (classes, anotações, semente, hiperparâmetros) e lança a tarefa pk<implementação>.train no Job Manager
 //   tr_list / tr_get / tr_file   treinos do projecto; um treino (métricas por época, checkpoints, tarefas, avaliações, artefactos); um ficheiro de texto dele
@@ -29,12 +29,16 @@ const AI_TR_OPEN = ['training', 'registering', 'evaluating'];
 const AI_TR_STALE_MIN = 10;
 const AI_TR_IMAGES_MAX = 200000;
 const AI_TR_TIMEOUT = 1209600;   // 14 dias
-// Licenças verificadas nas fontes oficiais em 2026-12-21 (ver LICENSE_NOTICE.md de cada pacote)
+// Licenças verificadas nas fontes oficiais em 2026-12-21 e 22 (ver LICENSE_NOTICE.md de cada pacote)
 const AI_TR_FW = [
     'yolo' => ['pkg' => 'pkyolo', 'label' => 'YOLO (Ultralytics)', 'resume' => true, 'license' => ['spdx' => 'AGPL-3.0', 'url' => 'https://www.ultralytics.com/license',
         'summary' => 'Código AGPL-3.0. A Ultralytics declara que os modelos treinados com ele também ficam sob AGPL-3.0, mesmo só para uso interno e mesmo sem pesos pré-treinados. Sem cumprir a AGPL (publicar o código da obra derivada) é preciso a licença Ultralytics Enterprise.']],
-    'rtdetr' => ['pkg' => 'pkrtdetr', 'label' => 'RT-DETR', 'resume' => true, 'license' => ['spdx' => 'Apache-2.0', 'url' => 'https://github.com/lyuwenyu/RT-DETR/blob/main/LICENSE',
-        'summary' => 'Código original, implementação do transformers e pesos PekingU/rtdetr_* declarados Apache-2.0: permite uso comercial, mantendo os avisos. Os pesos foram treinados em COCO, cujas imagens têm condições próprias.']],
+    'libre' => ['pkg' => 'pklibre', 'label' => 'LibreYOLO', 'resume' => true, 'license' => ['spdx' => 'MIT', 'url' => 'https://github.com/LibreYOLO/libreyolo/blob/main/LICENSE',
+        'summary' => 'Alternativa à Ultralytics sem AGPL: YOLOv9, YOLOX, RTMDet, PP-PicoDet, D-FINE, RF-DETR, DEIMv2 e EdgeCrafter. Código MIT. O modelo treinado herda a licença dos pesos do modelo base: MIT ou Apache-2.0, excepto o DEIMv2-S, que usa o DINOv3 e fica sob a DINOv3 License (tem restrições de utilização).']],
+    'rtdetr' => ['pkg' => 'pkrtdetr', 'label' => 'RT-DETR, LW-DETR e EfficientDet', 'resume' => true, 'license' => ['spdx' => 'Apache-2.0', 'url' => 'https://github.com/lyuwenyu/RT-DETR/blob/main/LICENSE',
+        'summary' => 'Código original, implementações (transformers e effdet) e pesos dos modelos base do catálogo declarados Apache-2.0: permite uso comercial, mantendo os avisos. Os pesos foram treinados em COCO, cujas imagens têm condições próprias.']],
+    'h2detr' => ['pkg' => 'pkh2detr', 'label' => 'H2-DETR', 'resume' => true, 'license' => ['spdx' => 'LicenseRef-H2-DETR-NonCommercial', 'commercial' => false, 'url' => 'https://github.com/Intellindust-AI-Lab/H2-DETR/blob/decdc730f7b0a711d5f36fcd1bb0b4713b73b694/LICENSE.md',
+        'summary' => 'SÓ USO NÃO COMERCIAL: investigação, ensino e avaliação. O código, os pesos e os modelos treinados a partir deles não podem ser usados em produtos nem em serviços pagos sem uma licença comercial da Intellindust. Quem os redistribuir tem de incluir a licença.']],
 ];
 
 function ai_tr_schema(PDO $pdo): void {
@@ -148,7 +152,8 @@ function ai_tr_bases(PDO $pdo, string $fw): array {   // modelos aprovados do Mo
     foreach ($pdo->query("SELECT * FROM aiimg_mr_versions WHERE status='approved' ORDER BY id DESC")->fetchAll(PDO::FETCH_ASSOC) as $v) {
         $m = json_decode($v['manifest'], true) ?: [];
         if (($m['entry']['package'] ?? '') !== AI_TR_FW[$fw]['pkg']) continue;
-        $o[] = ['id' => $v['model_id'], 'version' => $v['version'], 'name' => $m['name'] ?? $v['model_id'], 'license' => $m['license'] ?? null, 'trained' => ($m['source']['kind'] ?? '') === 'trained', 'vram_mb' => (int)($m['requirements']['vram_mb'] ?? 0)];
+        $o[] = ['id' => $v['model_id'], 'version' => $v['version'], 'name' => $m['name'] ?? $v['model_id'], 'license' => $m['license'] ?? null, 'trained' => ($m['source']['kind'] ?? '') === 'trained', 'vram_mb' => (int)($m['requirements']['vram_mb'] ?? 0),
+              'imgsz' => $m['params']['properties']['imgsz']['default'] ?? null];
     }
     return $o;
 }
@@ -251,6 +256,8 @@ function ai_tr_register(PDO $pdo, array &$r, array $res, array $deps, array $nam
               . (!empty($c['distill']) ? " Knowledge distillation ({$c['distill']['method']}) com o professor {$c['distill']['teacher']['id']} {$c['distill']['teacher']['version']}." : ''), 0, 1000)] + $m;
     // o modelo herda a licença do que o produziu: nunca menos restritiva do que a da implementação
     if ($r['framework'] === 'yolo') $m['license'] = ['spdx' => 'AGPL-3.0', 'url' => AI_TR_FW['yolo']['license']['url'], 'commercial' => $m['license']['commercial'] ?? null];
+    if ($r['framework'] === 'h2detr') $m['license'] = array_intersect_key(AI_TR_FW['h2detr']['license'], ['spdx' => 1, 'url' => 1, 'commercial' => 1]);
+    if (isset($m['params']['properties']['imgsz']['default'], $c['params']['imgsz'])) $m['params']['properties']['imgsz']['default'] = $c['params']['imgsz'];   // corre no tamanho em que aprendeu
     $old = ai_mr_version($pdo, $mid, $ver);
     if (!$old || $old['status'] === 'draft') ai_mr_api($pdo, 'mr_save', 'POST', (int)$r['created_by'], true, ['manifest' => $m], [], $names);   // acto do PK: quem treina não precisa de ser administrador; aprovar, sim
 }

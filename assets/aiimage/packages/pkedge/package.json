@@ -1,6 +1,6 @@
 {
   "name": "pkedge",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Mede modelos exportados (ONNX, NCNN) no próprio dispositivo: latência, memória, arranque e precisão. Só CPU, sem PyTorch: corre em servidores e em Raspberry Pi de 64 bits emparelhados com o PK.",
   "requires": {"python": "3.9", "agent": "2.8.0", "min_free_mb": 500},
   "plugins": {

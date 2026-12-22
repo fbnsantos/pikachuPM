@@ -64,6 +64,7 @@ require_once __DIR__ . '/aiimage_workflow.php';      // Workflow colaborativo: t
 require_once __DIR__ . '/aiimage_training.php';
 require_once __DIR__ . '/aiimage_pipelines.php';        // Pipelines: documentos versionados, motor de execução, disparos automáticos e proveniência
 require_once __DIR__ . '/aiimage_teacher.php';          // Teacher–Student: pseudo-labels, destilação, exportação para edge e comparação de estudantes
+require_once __DIR__ . '/aiimage_detect.php';           // Annotation Studio: anotar com um detector guardado no Model Registry (propostas por validar)
 require_once __DIR__ . '/aiimage_experiments.php';      // Training Manager: treinos YOLO e RT-DETR nos servidores, checkpoints, avaliação e registo do modelo
 require_once __DIR__ . '/aiimage_active.php';        // Active Learning: escolher o que anotar/rever (nunca o conjunto de teste), motivos, tarefas e medição antes/depois
 require_once __DIR__ . '/aiimage_agentic.php';       // Agentic Labeling: planos, ferramentas autorizadas, limites e proveniência (o motor corre nos servidores)
@@ -636,7 +637,7 @@ try {
 
 // ── Schema ───────────────────────────────────────────────────────
 // Só corre quando AI_SCHEMA muda (sobe-o ao alterar tabelas/colunas abaixo); o normal é uma consulta por pedido.
-const AI_SCHEMA = '36';
+const AI_SCHEMA = '37';
 $aiSchemaOk = false;
 try { $aiSchemaOk = $pdo->query("SELECT v FROM aiimg_settings WHERE k='schema'")->fetchColumn() === AI_SCHEMA; } catch (PDOException $e) {}
 if (!$aiSchemaOk) {
@@ -959,6 +960,7 @@ ai_wf_schema($pdo);   // Workflow de anotação e revisão: tarefas, itens, even
 ai_ag_schema($pdo);   // Agentic Labeling: execuções, planos, chamadas de ferramentas, registo, proveniência (schema 27), conversas do AI Assistant (schema 30)
 ai_tr_schema($pdo);   // Training Manager: treinos, tarefas de treino e avaliação, métricas por época (schema 31)
 ai_xp_schema($pdo);   // Experiments: análises de erros e exemplos (schema 32)
+ai_dt_schema($pdo);   // Anotar com um modelo guardado: pedidos do Annotation Studio (schema 37)
 ai_ts_schema($pdo);   // Teacher–Student: estudos, ciclos, pseudo-labels, exportações e medições (schema 33)
 ai_pl_schema($pdo);   // Pipelines: versões, execuções, nós, disparos e proveniência (schema 34)
 ai_al_schema($pdo);   // Active Learning: ciclos, imagens escolhidas, motivos, medições antes/depois (schema 29)
@@ -3398,6 +3400,10 @@ if (in_array($action, AI_AL_ACTIONS, true)) {
 }
 if (in_array($action, AI_GD_ACTIONS, true)) {
     try { ai_json(ai_gd_api($pdo, $action, $method, $uid, $isAdmin, ai_names($pdo), $method === 'POST' ? ai_body() : [], $_GET, ai_md_deps($pdo, $uid, $isAdmin))); }
+    catch (AiPjError $e) { ai_err($e->getCode(), $e->getMessage()); }
+}
+if (in_array($action, AI_DT_ACTIONS, true)) {
+    try { ai_json(ai_dt_api($pdo, $action, $method, $uid, $isAdmin, ai_names($pdo), $method === 'POST' ? ai_body() : [], $_GET, ai_md_deps($pdo, $uid, $isAdmin))); }
     catch (AiPjError $e) { ai_err($e->getCode(), $e->getMessage()); }
 }
 if (in_array($action, AI_SU_ACTIONS, true)) {

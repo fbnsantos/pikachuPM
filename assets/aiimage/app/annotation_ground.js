@@ -214,7 +214,7 @@
   function rebuilt() {   // outra imagem / palco novo
     if (!S) return;
     S.ghosts = []; S.run = null; S.busy = false; S.info = ''; S.last = null; S.seq++; S.rows = null;
-    if (S.open) { S.rows = loadRows(); S.panel = null; panel(); draw(); }
+    if (S.open) { S.rows = loadRows(); panel(); draw(); }
   }
   function install(hooks) {
     H = hooks; S = fresh();

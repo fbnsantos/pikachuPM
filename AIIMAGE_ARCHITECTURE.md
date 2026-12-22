@@ -408,7 +408,7 @@ Plugins Python assinados do pacote `assets/aiimage/packages/pkio/` (só stdlib, 
 
 ### 4.23 Annotation Studio (PK schema 19)
 `api/aiimage_studio.php` (`as_*`) sobre a API de anotações, e `assets/aiimage/app/annotation.js` com **Konva.js** (carregado do jsdelivr, como o Bootstrap do PK; nada é instalado).
-- **Fila**: uma selecção enviada do Data Explorer (`#/annotation?selection=<id>`) ou uma versão de dataset com o filtro do Explorer (`?version=<id>&f=…`); `&sha=` abre uma imagem. Não há modelos de IA envolvidos.
+- **Fila**: uma selecção enviada do Data Explorer (`#/annotation?selection=<id>`) ou uma versão de dataset com o filtro do Explorer (`?version=<id>&f=…`); `&sha=` abre uma imagem. Os modelos de IA são opcionais (§4.26, §4.27 e §4.35).
 - **Edição**: seleccionar/mover/redimensionar (V, Transformer do Konva), caixa (B), mão (H, espaço ou botão do meio), zoom com a roda à volta do cursor, ajustar/100%; classe activa (1–9) e da anotação seleccionada; atributos da ontologia (sim/não, lista, número, texto); classificação da imagem (anotações `classification`); polígonos, caixas orientadas e pontos-chave existentes aparecem só para ver e as máscaras não se desenham (vêem-se no Data Explorer); o estúdio não os altera. Undo/redo (Ctrl+Z, Ctrl+Y/Ctrl+Shift+Z, até 200 passos por imagem), setas para mover a caixa, Del para retirar, A/D para mudar de imagem, ? para os atalhos.
 - **Referencial**: a imagem desenha-se com as **dimensões da original** (do PK: `aiimg_an_images` ou a variante «metadados»; se não houver, lidas do próprio original quando o browser o abre) e a pré-visualização é esticada a esse tamanho; as caixas ficam em píxeis originais. O `an_put` recusa outras dimensões.
 - **Gravação automática** 1,5 s depois da última alteração, antes de mudar de imagem e com Ctrl+S; cada gravação são revisões novas (nada se apaga). **Cópia local** (`localStorage`, por versão e imagem) a cada alteração, apagada quando o servidor confirma: se o browser fechar, a rede falhar ou a gravação der erro, ao voltar à imagem aparece «Recuperar / Descartar».
@@ -765,6 +765,17 @@ As duas podem juntar-se no mesmo treino e ficam registadas em separado (`sources
 - **Proveniência**: `pk-pipeline-run/1` com documento, parâmetros, SHA das entradas, tarefas, servidores, saídas e origem dos resultados reutilizados. `pl_provenance`, e em `ai-experiments/pipelines/<uuid>/run-<retoma>.json`. `pl_origin?ref=` vai do resultado para a execução.
 - **Teste**: as imagens do conjunto de teste nunca entram em `dataset`, semelhança, modelos ou decisões; a avaliação decide só pela validação.
 - **Vue Flow** 1.48.2 e Vue 3.5.22 vêm do jsdelivr, só nesta página, com SRI. Sem rede para o CDN edita-se em lista, com tudo o que a tela permite. O ficheiro do Vue Flow para browser lê uma variável `production` que não define; `pipelines_canvas.js` define-a.
+
+### 4.35 Annotation Studio: anotar com um modelo guardado (PK schema 37)
+
+`api/aiimage_detect.php` (`dt_*`, tabela `aiimg_dt_runs`) e `assets/aiimage/app/annotation_detect.js`, botão «Anotar com modelo» (tecla I). Corre qualquer detector do Model Registry cuja tarefa `detect` devolva `detections[{label, score, box}]` (`pkyolo`, `pklibre`, `pkrtdetr`, `pkh2detr`: treinados no PK ou base), pelo Model Runtime. Não precisa de agente nem de pacotes novos. Grounding DINO e SAM 3 pedem frases: a lista leva à ferramenta deles.
+
+- **Fluxo**: `dt_models` (modelos, servidores, estado) → `dt_run` (uma imagem) → `dt_poll` (detecções, nada gravado) → `dt_commit {run_id, map, min_conf, ids?}` → `an_put`. O servidor devolve tudo a partir de 5 % de confiança (máx. 300); o limiar aplica-se no browser e no `dt_commit`, sem voltar a correr.
+- **Etiquetas → classes**: um modelo treinado neste dataset corresponde pelos ids do treino; os outros só por nome igual; o resto escolhe a pessoa (lembrado no browser, por dataset e modelo) ou fica de fora. A etiqueta original fica em `attributes.dt_label`.
+- **Sempre propostas** (`origin: model`, `status: pending`), sem política de validação automática. O que já está anotado, proposto ou rejeitado na mesma classe com IoU ≥ 0,7 não se repete.
+- **Várias imagens**: a série corre a partir da imagem aberta, pela ordem da fila, com 4 pedidos em simultâneo; salta as que já têm anotações (salvo indicação em contrário), grava logo as propostas e pára após 5 erros seguidos. É o browser que a conduz: fechar a página pára-a.
+- **Permissões**: «anotar» no projecto e, para usar um servidor, as regras do Model Runtime (dono, administrador, gestor ou investigador). Só modelos aprovados. «Instalar» no servidor escolhido usa `mr_cmd install` (dono ou administrador).
+- **Testes**: `test_detect.php`, `ui/annotation_detect.test.js`.
 
 ## 6. Ficheiros no servidor de IA
 

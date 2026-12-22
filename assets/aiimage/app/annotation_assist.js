@@ -259,7 +259,7 @@
   function rebuilt() {   // outra imagem / palco novo: o estado das propostas e a sessão não se transportam
     if (!S) return;
     S.ghosts = []; S.pts = []; S.box = null; S.boxes = []; S.run = null; S.busy = false; S.info = ''; S.sess = Math.random().toString(36).slice(2, 10); S.last = null; S.seq++;
-    if (S.open) { S.panel = null; panel(); draw(); }
+    if (S.open) { panel(); draw(); }
   }
   function install(hooks) {
     H = hooks; S = fresh();

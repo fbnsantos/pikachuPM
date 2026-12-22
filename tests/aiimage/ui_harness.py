@@ -8,13 +8,13 @@ por uma API simulada (servidores, GPUs, trabalhos, releases, histórico) e serve
 No browser: abrir http://127.0.0.1:8765/#/overview e percorrer as secções. Os pedidos POST feitos pela UI
 ficam em window.__calls (consola do browser) e erros de JavaScript aparecem no título da página ("ERR …").
 """
-import http.server, json, os, shutil, subprocess, sys, tempfile, time
+import http.server, json, os, shutil, subprocess, sys, tempfile, threading, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.abspath(os.path.join(HERE, "..", ".."))
 PORT = int(sys.argv[1]) if len(sys.argv) > 1 else 8765
 
-PJ_ACTIONS = json.loads(subprocess.check_output(["php", "-r", "require 'api/aiimage_media.php'; require 'api/aiimage_context.php'; require 'api/aiimage_explorer.php'; require 'api/aiimage_studio.php'; require 'api/aiimage_active.php'; require 'api/aiimage_agentic.php'; require_once 'api/aiimage_training.php'; require_once 'api/aiimage_experiments.php'; require_once 'api/aiimage_teacher.php'; require_once 'api/aiimage_pipelines.php'; echo json_encode(array_merge(AI_PJ_ACTIONS, AI_DS_ACTIONS, AI_AN_ACTIONS, AI_ON_ACTIONS, AI_MD_ACTIONS, AI_CX_ACTIONS, AI_EX_ACTIONS, AI_AS_ACTIONS, AI_AG_ACTIONS, AI_AL_ACTIONS, AI_TR_ACTIONS, AI_XP_ACTIONS, AI_TS_ACTIONS, AI_PL_ACTIONS, AI_WF_ACTIONS, ['test_ag_engine', 'test_al_result', 'test_tr']));"], cwd=REPO).decode())
+PJ_ACTIONS = json.loads(subprocess.check_output(["php", "-r", "require 'api/aiimage_media.php'; require 'api/aiimage_context.php'; require 'api/aiimage_explorer.php'; require 'api/aiimage_studio.php'; require 'api/aiimage_active.php'; require 'api/aiimage_agentic.php'; require_once 'api/aiimage_training.php'; require_once 'api/aiimage_experiments.php'; require_once 'api/aiimage_teacher.php'; require_once 'api/aiimage_pipelines.php'; require_once 'api/aiimage_detect.php'; echo json_encode(array_merge(AI_PJ_ACTIONS, AI_DS_ACTIONS, AI_AN_ACTIONS, AI_ON_ACTIONS, AI_MD_ACTIONS, AI_CX_ACTIONS, AI_EX_ACTIONS, AI_AS_ACTIONS, AI_AG_ACTIONS, AI_AL_ACTIONS, AI_TR_ACTIONS, AI_XP_ACTIONS, AI_TS_ACTIONS, AI_PL_ACTIONS, AI_WF_ACTIONS, AI_DT_ACTIONS, ['gd_models', 'mr_cmd', 'mr_cmd_get', 'test_dt', 'test_ag_engine', 'test_al_result', 'test_tr']));"], cwd=REPO).decode())
 tab = subprocess.check_output(["php", os.path.join(REPO, "tabs", "aiimage.php")], cwd=REPO).decode()
 now, ts = int(time.time()), time.strftime("%Y-%m-%d %H:%M:%S")
 # plugins do pacote de demonstração tal como o agente 2.5 os reporta (runtime, esquema, recursos; Docker indisponível)
@@ -290,6 +290,7 @@ window.onerror = (m, s, l) => { document.title = 'ERR ' + m + ' @' + l; };
 
 root = tempfile.mkdtemp(prefix="aiimg-ui-")
 PJ_DB = os.path.join(root, "projects.sqlite")
+PJ_LOCK = threading.Lock()   # um pedido de cada vez: o SQLite recusa escritas em paralelo (o MySQL do PK não)
 
 
 class Handler(http.server.SimpleHTTPRequestHandler):
@@ -297,8 +298,9 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         from urllib.parse import urlparse, parse_qs
         q = {k: v[0] for k, v in parse_qs(urlparse(self.path).query).items()}
         uid, action = q.pop("uid", "2"), q.get("action", "")
-        r = subprocess.run(["php", os.path.join(HERE, "projects_cli.php"), PJ_DB, action, "POST" if body is not None else "GET", uid],
-                           input=json.dumps({"in": json.loads(body or "{}") if body else {}, "get": q}).encode(), stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        with PJ_LOCK:
+            r = subprocess.run(["php", os.path.join(HERE, "projects_cli.php"), PJ_DB, action, "POST" if body is not None else "GET", uid],
+                               input=json.dumps({"in": json.loads(body or "{}") if body else {}, "get": q}).encode(), stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         try:
             out = json.loads(r.stdout.decode())
         except ValueError:

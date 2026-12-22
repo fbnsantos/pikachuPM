@@ -52,7 +52,7 @@
         <b>Ontologia — uma classe por linha</b> (ex.: <code>folha sã</code>, <code>míldio</code>). Atributos por classe (oclusão, etc.) editam-se em <a href="#/ontologies">Ontologies</a>.`)}
       ${step(3, 'Levar as imagens do computador para fora dele — escolhe um caminho', `
         <div class="mb-2"><b>a) Num ZIP, pelo browser</b> (o mais simples, sem instalar nada): comprime a pasta (botão direito → <i>Comprimir para ZIP</i>) e envia-o no passo 4
-          (<b>Origem</b> <i>ZIP/TAR</i> → <b>Do teu computador</b>). O PK envia-o em partes para o MinIO, com verificação de cada parte, até 50 GB; nada é substituído nem apagado.</div>
+          (<b>Origem</b> <i>ZIP/TAR</i> → <b>Do teu computador</b>). O PK envia-o em partes para o MinIO, com verificação de cada parte, até 50 GB; nada é substituído nem apagado. Se a ligação falhar, carrega outra vez sem fechar a página: continua do ponto onde parou.</div>
         <div class="mb-2"><b>b) Num bucket S3</b>: no menu principal do PK abre <b>S3</b>, escolhe a ligação e o bucket, cria uma pasta (ex.: <code>vindima-2025/</code>) e carrega em <b>Ficheiros</b>
           (há um limite de tamanho por ficheiro). Se as imagens já estão num S3 (NAS, outro MinIO), basta a ligação. Pelo PK não se apagam nem substituem ficheiros.</div>
         <div class="mb-2"><b>c) Copiar a pasta para o servidor</b> (dezenas de GB ou mais): para dentro de <code>data/datasets</code> do agente, por exemplo

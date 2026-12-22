@@ -210,6 +210,12 @@ window.__calls = []; const MOCK = %s, HIST = %s, INST = %s, JOBS = %s, SERIES = 
 const realFetch = window.fetch, PJ = %s;
 // Projects: backend real (projects_cli.php sobre SQLite). Utilizador: ?uid=N no URL (1 admin, 2 ana, 3 rui, 4 marta, 5 joão, 6 sofia)
 window.__uid = +(new URLSearchParams(location.search).get('uid') || 2);
+// o envio por partes usa XMLHttpRequest (tem progresso): aqui passa pelo mesmo fetch simulado. window.__hang = {n: vezes} deixa a parte n sem resposta
+window.XMLHttpRequest = class { constructor() { this.upload = {}; } open(m, u) { this.u = u; } setRequestHeader() {}
+  abort() { this.dead = true; if (this.onabort) this.onabort(); }
+  async send(b) { const n = new URL(this.u, location.href).searchParams.get('n'); await 0; this.upload.onprogress({loaded: b.byteLength});
+    if ((window.__hang || {})[n] > 0) { window.__hang[n]--; if (window.__hangUp) this.upload.onload(); return; }
+    this.upload.onload(); const r = await window.fetch(this.u, {method: 'POST', body: b}); if (this.dead) return; this.status = r.status; this.responseText = JSON.stringify(await r.json()); this.onload(); } };
 window.fetch = async (url, opt) => { window.__calls.push([url, opt && opt.body]);
   const a = new URL(url, location.href).searchParams.get('action');
   const q = new URL(url, location.href).searchParams;

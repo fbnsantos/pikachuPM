@@ -759,35 +759,13 @@
     f.bucket.addEventListener('change', () => { f.prefix.value = ''; s3Load(); });
     f.prefix.addEventListener('input', () => { clearTimeout(lsT); lsT = setTimeout(s3Load, 300); });
     s3Conn();
-    // ── envio de um arquivo do computador: partes de ≥ 8 MB pelo PK, 3 em paralelo, cada uma com SHA-256 ──
+    // ── envio de um arquivo do computador (A.upload: por partes, repete as que ficam presas e retoma) ──
     const upload = async (file, pid, out) => {
-      const st = await A.api('io_upload_start', {project_id: pid, name: file.name, size: file.size});
-      const bar = body.querySelector('#ioUpBar'), done = new Array(st.parts);
-      bar.classList.remove('d-none');
-      let next = 0, sent = 0;
-      const one = async n => {
-        const blob = file.slice((n - 1) * st.part_size, Math.min(file.size, n * st.part_size)), buf = await blob.arrayBuffer();
-        const sha = btoa(String.fromCharCode(...new Uint8Array(await crypto.subtle.digest('SHA-256', buf))));
-        for (let k = 0; ; k++) {
-          try {
-            const r = await fetch('api/aiimage.php?' + new URLSearchParams({action: 'io_upload_part', ticket: st.ticket, n, sha}),
-                                  {method: 'POST', credentials: 'same-origin', headers: {'Content-Type': 'application/octet-stream', 'X-PK-AIImage': '1'}, body: buf});
-            const j = await r.json().catch(() => ({}));
-            if (!r.ok) { const e = new Error(j.error || 'HTTP ' + r.status); e.status = r.status; throw e; }
-            done[n - 1] = {n, etag: j.etag, sha: j.sha};
-            sent += blob.size;
-            bar.firstElementChild.style.width = (100 * sent / file.size).toFixed(1) + '%';
-            out.textContent = `A enviar ${file.name}: ${fmtB(sent)} de ${fmtB(file.size)}…`;
-            return;
-          } catch (e) {
-            if (k >= 4 || (e.status && e.status < 500 && e.status !== 422)) throw e;
-            await new Promise(r => setTimeout(r, 1000 * 2 ** k));
-          }
-        }
-      };
-      await Promise.all([0, 1, 2].map(async () => { while (next < st.parts) await one(++next); }));
-      out.textContent = 'A concluir o envio…';
-      return (await A.api('io_upload_done', {ticket: st.ticket, parts: done})).ref;
+      const bar = body.querySelector('#ioUpBar'); bar.classList.remove('d-none');
+      return (await A.upload('ds:' + pid, file, () => A.api('io_upload_start', {project_id: pid, name: file.name, size: file.size}), (n, note) => {
+        bar.firstElementChild.style.width = (100 * n / file.size).toFixed(1) + '%';
+        out.textContent = note === 'a concluir' ? 'A concluir o envio…' : `A enviar ${file.name}: ${fmtB(n)} de ${fmtB(file.size)}${note ? ' (' + note + ')' : '…'}`;
+      })).ref;
     };
     body.onclick = async ev => {
       if (!ev.target.closest('[data-a="go"]')) return;

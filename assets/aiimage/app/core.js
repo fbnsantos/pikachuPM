@@ -38,6 +38,49 @@
       if (!r.ok) { const e = new Error(j.error || ('HTTP ' + r.status)); e.status = r.status; e.data = j; throw e; }
       return j;
     },
+    // ── envio de um ficheiro do computador por partes (io_upload_part / io_upload_done), 3 em paralelo, cada uma com SHA-256 ──
+    // Uma parte sem progresso, ou sem resposta depois de enviada, é cortada e repetida: um pedido preso (proxy, Wi-Fi) não bloqueia o envio.
+    // Se mesmo assim falhar, voltar a chamar com a mesma `key` e o mesmo ficheiro envia só as partes que faltam (enquanto a página estiver aberta).
+    // start() → {ticket, part_size, parts}; on(bytes, nota) → progresso. Devolve a resposta de io_upload_done.
+    uploadWait: {stall: 45000, reply: 120000, retry: 1000},
+    async upload(key, file, start, on) {
+      const id = JSON.stringify([key, file.name, file.size, file.lastModified]), mem = A._up || (A._up = {});
+      const U = mem[id] || (mem[id] = {st: await start(), done: []}), {st, done} = U, W = A.uploadWait, fly = {}, open = new Set();
+      const size = n => Math.min(file.size, n * st.part_size) - (n - 1) * st.part_size;
+      let next = 0, dead = false, note = '';
+      const say = () => on(Math.min(file.size, done.reduce((s, p) => s + (p ? size(p.n) : 0), 0) + Object.values(fly).reduce((a, b) => a + b, 0)), note);
+      const send = (n, sha, buf) => new Promise((ok, ko) => {
+        const x = new XMLHttpRequest(); let last = Date.now(), up = false, why = '';
+        const t = setInterval(() => { if (Date.now() - last > (up ? W.reply : W.stall)) { why = up ? 'sem resposta do servidor' : 'a ligação parou'; x.abort(); } }, Math.min(1000, W.stall / 4));
+        const end = f => { clearInterval(t); open.delete(x); f(); }, err = (m, s) => end(() => { const e = new Error(m); e.status = s; ko(e); });
+        x.open('POST', 'api/aiimage.php?' + new URLSearchParams({action: 'io_upload_part', ticket: st.ticket, n, sha}));
+        x.setRequestHeader('Content-Type', 'application/octet-stream'); x.setRequestHeader('X-PK-AIImage', '1');
+        x.upload.onprogress = e => { last = Date.now(); fly[n] = Math.min(e.loaded, size(n)); say(); };
+        x.upload.onload = () => { last = Date.now(); up = true; };
+        x.onload = () => { let j = null; try { j = JSON.parse(x.responseText); } catch (e) {} if (x.status === 200 && j && j.etag) end(() => ok(j)); else err(j?.error || (x.status === 200 ? 'resposta inesperada do PK' : 'HTTP ' + x.status), x.status === 200 ? 0 : x.status); };
+        x.onerror = () => err('a ligação falhou'); x.onabort = () => err(why || 'interrompido');
+        open.add(x); x.send(buf);
+      });
+      const one = async n => {
+        const buf = await file.slice((n - 1) * st.part_size, (n - 1) * st.part_size + size(n)).arrayBuffer();
+        const sha = btoa(String.fromCharCode(...new Uint8Array(await crypto.subtle.digest('SHA-256', buf))));
+        for (let k = 0; !dead; k++) {
+          try { const j = await send(n, sha, buf); delete fly[n]; done[n - 1] = {n, etag: j.etag, sha: j.sha}; note = ''; say(); return; }
+          catch (e) {
+            delete fly[n]; if (dead) return;
+            if (k >= 5 || (e.status && e.status < 500 && ![408, 422, 429].includes(e.status))) { if (e.status === 400) delete mem[id]; e.message = `Parte ${n} de ${st.parts}: ${e.message}. Carrega outra vez para continuar do ponto onde parou.`; throw e; }
+            note = `parte ${n}: ${e.message}, a repetir (tentativa ${k + 2})`; say();
+            await new Promise(r => setTimeout(r, Math.min(15000, W.retry * 2 ** k)));
+          }
+        }
+      };
+      say();
+      try { await Promise.all([0, 1, 2].map(async () => { while (!dead && next < st.parts) { const n = ++next; if (!done[n - 1]) await one(n); } })); }
+      catch (e) { dead = true; open.forEach(x => x.abort()); throw e; }
+      on(file.size, 'a concluir');
+      const r = await A.api('io_upload_done', {ticket: st.ticket, parts: done}); delete mem[id];
+      return r;
+    },
     ago(dt) {
       if (!dt) return 'nunca';
       const s = Math.max(0, (Date.now() - (typeof dt === 'number' ? dt * 1000 : new Date(String(dt).replace(' ', 'T')).getTime())) / 1000);

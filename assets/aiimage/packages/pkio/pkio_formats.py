@@ -355,6 +355,33 @@ def _yolo_txt(files, images):
     return None
 
 
+def _is_names(f):
+    """Ficheiro com um nome de classe por linha: classes.txt (LabelImg), obj.names (darknet), _darknet.labels (Roboflow)"""
+    b = os.path.basename(f).lower()
+    return b in ("classes.txt", "obj.names") or b.endswith("darknet.labels")
+
+
+def _yolo_beside(root, files, images):
+    """.txt ao lado da imagem com o mesmo nome (darknet, LabelImg) e com linhas «classe x y w h»: legendas e notas em .txt não contam"""
+    stems = {os.path.splitext(p)[0] for p in images}
+    n = 0
+    for f in files:
+        if not f.lower().endswith(".txt") or _is_names(f) or os.path.splitext(f)[0] not in stems:
+            continue
+        with open(os.path.join(root, f), encoding="utf-8-sig", errors="replace") as fh:
+            t = fh.read(4096).split("\n")[0].split()
+        if len(t) >= 5 and t[0].isdigit():
+            try:
+                if all(-0.5 <= float(x) <= 1.5 for x in t[1:5]):
+                    return f
+            except ValueError:
+                pass
+        n += 1
+        if n >= 200:   # as primeiras podem estar vazias (imagens sem objectos)
+            break
+    return None
+
+
 def check_manifests(root, files, probs):
     """Manifestos CSV que acompanham a origem (ex.: _Manifest.csv com path,md5,size): confirma que cada ficheiro listado
     chegou inteiro (tamanho e MD5). Só verifica — o manifesto não muda o que se importa. Devolve (verificados, manifestos)."""
@@ -436,9 +463,10 @@ def detect(root, files):
         if isinstance(d, dict) and isinstance(d.get("shapes"), list) and "imagePath" in d:
             return "labelme", f
     yamls = [f for f in files if os.path.basename(f).lower() in ("data.yaml", "data.yml", "dataset.yaml")]
-    if yamls or "classes.txt" in names or any(f.lower().endswith(".txt") and "/labels/" in "/" + f for f in files):
+    if yamls or any(_is_names(f) for f in files) or any(f.lower().endswith(".txt") and "/labels/" in "/" + f for f in files):
         return "yolo", yamls[0] if yamls else "labels/*.txt"
-    t = _yolo_txt(files, [f for f in files if os.path.splitext(f)[1].lower() in IMG_EXT])
+    imgs = [f for f in files if os.path.splitext(f)[1].lower() in IMG_EXT]
+    t = _yolo_txt(files, imgs) or _yolo_beside(root, files, imgs)
     if t:
         return "yolo", t
     return "images", "sem ficheiros de anotação reconhecidos"
@@ -701,13 +729,18 @@ def read_yolo(root, files, images, probs):
             break
     used = [yf] if yf else []
     if not classes:
+        first = None
         for f in files:
-            if os.path.basename(f) in ("classes.txt", "obj.names"):
-                with open(os.path.join(root, f), encoding="utf-8-sig", errors="replace") as fh:
-                    for k, n in enumerate(x.strip() for x in fh if x.strip()):
-                        classes[k] = {"id": k, "name": n, "source_id": k}
-                used.append(f)
-                break
+            if not _is_names(f):
+                continue
+            with open(os.path.join(root, f), encoding="utf-8-sig", errors="replace") as fh:
+                names = [x.strip() for x in fh if x.strip()]
+            used.append(f)
+            if first is None:
+                first = (f, names)
+                classes = {k: {"id": k, "name": n, "source_id": k} for k, n in enumerate(names)}
+            elif names != first[1]:   # uma lista por pasta (train, valid, test): têm de ser iguais, ou o mesmo número queria dizer coisas diferentes
+                probs.append(problem("error", "class_conflict", f, "lista de classes diferente de %s: usei a de %s; confirma as anotações desta pasta ou importa-a à parte" % (first[0], first[0])))
     stem = {}
     for p in images:
         s = os.path.splitext(p)[0]
@@ -718,7 +751,7 @@ def read_yolo(root, files, images, probs):
         by_root.setdefault((ds_root(p), os.path.splitext(os.path.basename(p))[0]), p)
     out, unnamed = {p: [] for p in images}, set()
     for f in files:
-        if not f.lower().endswith(".txt") or os.path.basename(f) in ("classes.txt", "obj.names") or f.lower().endswith(("readme.txt", "license.txt")):
+        if not f.lower().endswith(".txt") or _is_names(f) or f.lower().endswith(("readme.txt", "license.txt")):
             continue
         s = os.path.splitext(f)[0]
         path = stem.get(s) or stem.get(re.sub(r"(^|/)labels/", r"\1images/", s, count=1))

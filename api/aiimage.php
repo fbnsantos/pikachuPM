@@ -3479,7 +3479,7 @@ if (in_array($action, AI_IO_ACTIONS, true)) {
                 return $u !== '' ? $u : ['error' => s3_error_msg($r)];
             },
             'part' => function (string $b, string $k, string $u, int $n, string $body, string $b64) use ($cpk) {
-                $r = ai_st_s3($cpk, 'PUT', $b, $k, ['partNumber' => (string)$n, 'uploadId' => $u], ['body' => $body, 'headers' => ['x-amz-checksum-sha256' => $b64], 'timeout' => 300]);
+                $r = ai_st_s3($cpk, 'PUT', $b, $k, ['partNumber' => (string)$n, 'uploadId' => $u], ['body' => $body, 'headers' => ['x-amz-checksum-sha256' => $b64], 'timeout' => 90]);
                 if ($r['status'] !== 200) return ['error' => s3_error_msg($r)];
                 $et = trim((string)($r['headers']['etag'] ?? ''), '"');
                 return $et !== '' ? $et : ['error' => 'o MinIO não devolveu o ETag'];

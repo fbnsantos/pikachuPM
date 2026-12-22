@@ -61,32 +61,9 @@
   }
   const fmtB = b => b >= 1073741824 ? (b / 1073741824).toFixed(2) + ' GB' : b >= 1048576 ? (b / 1048576).toFixed(1) + ' MB' : Math.max(1, Math.round(b / 1024)) + ' KB';
 
-  // envio por partes (mesmo protocolo do envio de arquivos de datasets: io_upload_part / io_upload_done)
+  // envio por partes: o mesmo dos arquivos de datasets (A.upload, em core.js)
   async function uploadFile(file, mid, ver, onProgress) {
-    const st = await A.api('mr_upload_start', {model_id: mid, version: ver, name: file.name, size: file.size});
-    const done = new Array(st.parts);
-    let next = 0, sent = 0;
-    const one = async n => {
-      const blob = file.slice((n - 1) * st.part_size, Math.min(file.size, n * st.part_size)), buf = await blob.arrayBuffer();
-      const sha = btoa(String.fromCharCode(...new Uint8Array(await crypto.subtle.digest('SHA-256', buf))));
-      for (let k = 0; ; k++) {
-        try {
-          const r = await fetch('api/aiimage.php?' + new URLSearchParams({action: 'io_upload_part', ticket: st.ticket, n, sha}),
-            {method: 'POST', credentials: 'same-origin', headers: {'Content-Type': 'application/octet-stream', 'X-PK-AIImage': '1'}, body: buf});
-          const j = await r.json().catch(() => ({}));
-          if (!r.ok) { const e = new Error(j.error || 'HTTP ' + r.status); e.status = r.status; throw e; }
-          done[n - 1] = {n, etag: j.etag, sha: j.sha};
-          sent += blob.size;
-          onProgress(sent);
-          return;
-        } catch (e) {
-          if (k >= 4 || (e.status && e.status < 500 && e.status !== 422)) throw e;
-          await new Promise(r => setTimeout(r, 1000 * 2 ** k));
-        }
-      }
-    };
-    await Promise.all([0, 1, 2].map(async () => { while (next < st.parts) await one(++next); }));
-    const r = await A.api('io_upload_done', {ticket: st.ticket, parts: done});
+    const r = await A.upload(`mr:${mid}:${ver}`, file, () => A.api('mr_upload_start', {model_id: mid, version: ver, name: file.name, size: file.size}), onProgress);
     return {name: file.name, size: file.size, ref: r.ref};
   }
 

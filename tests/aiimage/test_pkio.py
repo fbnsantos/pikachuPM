@@ -215,6 +215,28 @@ try:
     _r, rep, _i, docs, _u = run_import(y2, os.path.join(T, "w-yolo2"))
     ok(rep["classes"] == [{"id": 4, "name": None, "source_id": 4, "annotations": 1}] and "class_unnamed" in codes(rep), "YOLO sem nomes: classe 4 sem nome (não inventada), assinalada")
 
+    # darknet (Roboflow, LabelImg): .txt ao lado da imagem e as classes em _darknet.labels, uma lista por pasta (ex.: humain-lab/vine-trunk)
+    dk = os.path.join(T, "darknet")
+    for i, d in enumerate(("train", "train/Original_photos", "valid", "test")):
+        wr(dk, "git/%s/_darknet.labels" % d, "trunk")
+        wr(dk, "git/%s/vine_%d.jpg" % (d, i), jpeg(416, 416 + i))
+        wr(dk, "git/%s/vine_%d.txt" % (d, i), "" if i == 0 else "0 0.5 0.5 0.25 0.5")
+    _r, rep, imgs, docs, _u = run_import(dk, os.path.join(T, "w-darknet"))
+    ok(rep["summary"]["format"] == "yolo" and rep["summary"]["images"] == 4 and rep["summary"]["annotations"] == 3 and rep["classes"] == [{"id": 0, "name": "trunk", "source_id": 0, "annotations": 3}] and not rep["problems"], "darknet: .txt ao lado das imagens e classes de _darknet.labels")
+    os.makedirs(os.path.join(T, "repo-zip"))
+    shutil.make_archive(os.path.join(T, "repo-zip", "dataset"), "zip", dk)
+    wr(os.path.join(T, "repo-zip"), "README.md", "x")
+    _r, rep, _i, docs, _u = run_import(os.path.join(T, "repo-zip"), os.path.join(T, "w-repo"))
+    ok(rep["summary"]["annotations"] == 3 and rep["source"]["archives"] == ["dataset.zip"], "repositório que só traz o dataset num .zip: extraído")
+    wr(dk, "git/test/_darknet.labels", "leaf\ntrunk")
+    _r, rep, _i, docs, _u = run_import(dk, os.path.join(T, "w-darknet2"))
+    ok("class_conflict" in codes(rep), "listas de classes diferentes entre pastas: assinalado")
+    cap = os.path.join(T, "legendas")
+    wr(cap, "a.png", png(10, 10))
+    wr(cap, "a.txt", "2 cachos de uvas na vinha")
+    _r, rep, _i, docs, _u = run_import(cap, os.path.join(T, "w-cap"))
+    ok(rep["summary"]["format"] == "images", "legendas em .txt não são tomadas por YOLO")
+
     # ── Pascal VOC ──
     v = os.path.join(T, "voc")
     wr(v, "JPEGImages/001.jpg", jpeg(300, 200))

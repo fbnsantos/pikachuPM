@@ -29,7 +29,7 @@ import pkio_formats as F
 import pkio_sources as S
 
 SKIP_DIRS = {".git", "__MACOSX", ".svn", ".hg", ".DS_Store"}
-ANN_EXT = {".json", ".xml", ".txt", ".yaml", ".yml", ".names"}
+ANN_EXT = {".json", ".xml", ".txt", ".yaml", ".yml", ".names", ".labels"}
 MAX_PROBLEMS = 20000
 READER_REJECT = {"unknown_class", "duplicate_ann_id", "bad_geometry", "bad_line", "orphan_annotation"}   # anotações recusadas na leitura
 FMT_NAME = {"coco": "COCO", "yolo": "YOLO", "voc": "Pascal VOC", "labelme": "LabelMe", "images": "imagens"}
@@ -179,6 +179,16 @@ def ds_import(params, ctx, uploader=None):
     probs = []
     root, prov = _root(params, ctx, probs)
     files = _scan(root)
+    packed = [f for f in files if S.is_archive(f)]
+    if packed and len(packed) <= 20 and not any(os.path.splitext(f)[1].lower() in F.IMG_EXT for f in files):   # ex.: um repositório Git que só traz o dataset num .zip
+        left, dst = int(params.get("max_mb", 200000)) << 20, os.path.join(ctx.workdir, "unpacked")
+        for i, f in enumerate(packed):
+            d = os.path.join(dst, "%02d" % i) if len(packed) > 1 else dst
+            S.extract(os.path.join(root, f), d, left, probs, lambda: ctx.stopping)
+            left -= sum(os.path.getsize(os.path.join(d, x)) for x in _scan(d))
+        ctx.log("sem imagens soltas: %d arquivo(s) da origem extraídos (%s)" % (len(packed), ", ".join(packed)[:300]))
+        root, prov = dst, dict(prov, archives=packed)
+        files = _scan(root)
     max_files = int(params.get("max_files", 1000000))
     if len(files) > max_files:
         raise S.SourceError("%d ficheiros na origem (limite max_files = %d)" % (len(files), max_files))

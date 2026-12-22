@@ -66,6 +66,16 @@
     ok(Object.keys(ps).length === 3 && ps[1].size === 100000 && ps[3].size === 50000 && ps[1].ok && ps[2].ok && ps[3].ok && ps[2].first === ((100000 * 7) & 255),
        '3 partes com o tamanho e o SHA-256 certos (a parte 2 começa no byte 100 000)', JSON.stringify(ps));
     ok(up.tries[2] === 2, 'a parte que falhou (502) foi repetida');
+    {   // um pedido que fica preso: é cortado e repetido; esgotadas as tentativas, volta-se a tentar só com o que falta
+      const A = window.AIIMG, W = A.uploadWait, w0 = {...W}, F = new File([new Uint8Array(250000)], 'preso.zip'), st = () => A.api('io_upload_start', {project_id: 1, name: F.name, size: F.size}), notes = [];
+      Object.assign(W, {stall: 200, reply: 200, retry: 1}); window.__hang = {3: 1};
+      let r = await A.upload('t', F, st, (n, t) => notes.push(t)); ok(r.ref && notes.some(t => /parte 3: a ligação parou, a repetir/.test(t)), 'parte presa a meio: cortada e repetida', JSON.stringify([...new Set(notes)]));
+      window.__hang = {1: 1}; window.__hangUp = true; notes.length = 0; r = await A.upload('t', F, st, (n, t) => notes.push(t)); ok(r.ref && notes.some(t => /sem resposta/.test(t)), 'parte enviada sem resposta: repetida', JSON.stringify([...new Set(notes)]));
+      window.__hang = {3: 6}; let er = ''; try { await A.upload('t', F, st, () => {}); } catch (e) { er = e.message; }
+      const t1 = window.__up; let first = null; r = await A.upload('t', F, () => { throw new Error('não devia recomeçar'); }, n => { first ??= n; });
+      ok(/Parte 3 de 3/.test(er) && r.ref && window.__up === t1 && first === 200000 && t1.tries[1] === 1, 'ao repetir continua do ponto onde parou', JSON.stringify([er, first, t1.tries]));
+      Object.assign(W, w0); window.__hang = null; window.__hangUp = false; window.__up = up;
+    }
     ok(up.done.parts.length === 3 && up.done.parts.every((p, i) => p.n === i + 1 && p.etag === 'e' + (i + 1)), 'concluir com as 3 partes por ordem');
     const i3 = window.__imports[2];
     ok(i3.source.kind === 'archive' && i3.source.ref === 'ai-derived/uploads/u1/lote 3.zip' && !i3.source.path && i3.collection_name === 'Do computador', 'importa o arquivo enviado (referência no MinIO)', JSON.stringify(i3.source));

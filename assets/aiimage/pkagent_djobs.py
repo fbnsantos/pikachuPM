@@ -118,7 +118,7 @@ def refresh(r):
             elif j.get("timed_out"):
                 st, err = "failed", "tempo limite de %ss esgotado" % j.get("timeout")
             elif j.get("stop_reason") == "memory":
-                st, err = "failed", "limite de memória excedido (%s MB)" % (j.get("limits") or {}).get("mem_mb")
+                st, err = "failed", "limite de memória excedido (%slimite %s MB)" % ("usou %s MB, " % j["mem_used_mb"] if j.get("mem_used_mb") else "", (j.get("limits") or {}).get("mem_mb"))
             elif j.get("stop_reason") == "output":
                 st, err = "failed", "saída demasiado grande"
             elif j.get("stop_reason") == "stage":

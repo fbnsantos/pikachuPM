@@ -25,7 +25,7 @@ Ambientes:
   docker  docker run -d com --cpus/--cpuset-cpus/--memory/--pids-limit, --cap-drop ALL, no-new-privileges, sem rede
           por omissão, utilizador do agente, --gpus device=… se houver GPUs reservadas; monta só a pasta de trabalho
           (rw), o pacote e o runner (ro) e os caminhos dos parâmetros path (ro).
-Limites (impostos pelo monitor do pkagent_tasks): CPUs por afinidade, memória (RSS da sessão; --memory no Docker),
+Limites (impostos pelo monitor do pkagent_tasks): CPUs por afinidade, memória (PSS da sessão; --memory no Docker),
 tempo e tamanho da saída. Admissão: o trabalho só arranca se a reserva couber nos recursos livres (CPUs, memória,
 GPUs não reservadas) — várias tarefas correm em simultâneo enquanto houver recursos.
 """

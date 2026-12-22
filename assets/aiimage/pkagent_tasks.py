@@ -12,7 +12,7 @@ O monitor trata de:
   * progresso estruturado: linhas  "##pk-progress {json}"  no stdout ({"pct", "msg", "step", "total", "eta",
     "metrics": {nome: número}}) → campo "progress" do registo;
   * timeout, cancelamento (stop() → SIGTERM ao monitor → SIGTERM ao grupo do processo / docker stop; SIGKILL
-    depois do período de graça) e limites: CPUs (afinidade), memória (soma do RSS da sessão; contentores:
+    depois do período de graça) e limites: CPUs (afinidade), memória (PSS da sessão: a partilhada conta uma vez; contentores:
     --memory), tamanho da saída;
   * identificação persistente: {pid, start (ticks desde o arranque, /proc/<pid>/stat), boot (boot_id)} do monitor
     e do processo — um PID reutilizado depois de um reinício não é confundido com o trabalho.
@@ -205,10 +205,24 @@ def _child_ident(j):
     return j.get("ident") or ({"pid": j["pid"]} if j.get("pid") else None)
 
 
-def session_rss_mb(sid):
-    """RSS (MB) de todos os processos da sessão `sid` (o trabalho e os filhos que ele criar)."""
+def _pss_kb(pid):
+    """PSS do processo (kB): a memória partilhada é dividida pelos processos que a usam. None se o kernel não o der (< 4.14)."""
+    try:
+        with open("/proc/%s/smaps_rollup" % pid) as f:
+            for l in f:
+                if l.startswith("Pss:"):
+                    return int(l.split()[1])
+    except (OSError, ValueError, IndexError):
+        pass
+    return None
+
+
+def session_mem_mb(sid, limit=0):
+    """Memória (MB) de todos os processos da sessão `sid` (o trabalho e os filhos que ele criar).
+    A soma do RSS é barata mas conta a memória partilhada uma vez por processo (os workers do DataLoader partilham quase
+    tudo com o pai): só quando passa de `limit` é que se mede o PSS, que a conta uma vez."""
     page = os.sysconf("SC_PAGE_SIZE") if hasattr(os, "sysconf") else 4096
-    tot = 0
+    rss = {}
     try:
         names = os.listdir("/proc")
     except OSError:
@@ -217,8 +231,18 @@ def session_rss_mb(sid):
         if n.isdigit():
             st = _stat(n)
             if st and len(st) > 21 and st[3] == str(sid):
-                tot += int(st[21])
-    return tot * page / 1048576.0
+                rss[n] = int(st[21]) * page / 1048576.0
+    tot = sum(rss.values())
+    if tot <= limit:
+        return tot
+    tot = 0.0
+    for n, mb in rss.items():
+        kb = _pss_kb(n)
+        if kb is not None:
+            tot += kb / 1024.0
+        elif _stat(n):   # sem PSS mas ainda vivo; um processo que entretanto acabou já não conta
+            tot += mb
+    return tot
 
 
 # ── Docker (só comandos fixos: run vem do executor, o resto é seguir/parar o contentor) ──
@@ -717,7 +741,7 @@ def _monitor(job, env, adopt=False):
                     reason, why = "timeout", "tempo limite de %ss esgotado" % job["timeout"]
                 elif lim.get("mem_mb") and h.sid and now - last_mem >= 2:
                     last_mem = now
-                    used = session_rss_mb(h.sid)
+                    used = session_mem_mb(h.sid, lim["mem_mb"])
                     if used > lim["mem_mb"]:
                         reason, why = "memory", "memória excedida (%d MB > limite %d MB)" % (used, lim["mem_mb"])
                 if not reason:
@@ -729,7 +753,7 @@ def _monitor(job, env, adopt=False):
                         reason, why = "output", "saída excedeu %s MB" % (lim.get("log_mb") or LOG_MB)
                 if reason:
                     note(why + " — SIGTERM")
-                    update(jid, stop_reason=reason, stopping=int(now))
+                    update(jid, stop_reason=reason, stopping=int(now), **({"mem_used_mb": int(used)} if reason == "memory" else {}))
                     h.terminate(grace)
                     term_at = now
             elif term_at and not killed and now - term_at > grace + (10 if rt == "docker" else 0):

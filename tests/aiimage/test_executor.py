@@ -193,10 +193,22 @@ def main():
     r6 = final(j6)
     ok(r6["status"] == "done" and json.loads(read(j6, "result.json")).get("resumed_from") == st["step"], "retoma no passo %s do checkpoint" % st["step"])
 
+    # ── memória partilhada entre processos (workers do DataLoader): conta uma vez ──
+    c = subprocess.Popen([sys.executable, "-c", "import os, time\nb = bytearray(os.urandom(1 << 20)) * 200\n"
+                          "for i in range(4):\n    if os.fork() == 0:\n        sum(b[::4096]); time.sleep(60); os._exit(0)\n"
+                          "time.sleep(2); print('ok', flush=True); time.sleep(60)"], stdout=subprocess.PIPE, start_new_session=True)
+    try:
+        c.stdout.readline()
+        rss, pss = tasks.session_mem_mb(c.pid, 1 << 30), tasks.session_mem_mb(c.pid, 400)
+        ok(rss > 900 and 200 <= pss < 300, "5 processos a partilhar 200 MB: a soma do RSS dá %d MB, a memória real é %d MB" % (rss, pss))
+    finally:
+        os.killpg(c.pid, signal.SIGKILL)
+        c.wait()
+
     # ── limite de memória ──
     j7 = run("pkdemo.long_run", {"steps": 50, "step_secs": 0.5, "mem_mb": 400})
     r = final(j7, 60)
-    ok(r["status"] == "failed" and r.get("mem_exceeded") and "memória excedida" in read(j7, "err"),
+    ok(r["status"] == "failed" and r.get("mem_exceeded") and r.get("mem_used_mb", 0) > 400 and "memória excedida" in read(j7, "err"),
        "memória acima da reserva (128 MB) → parado: %s" % read(j7, "err").strip().splitlines()[-2:])
 
     # ── recuperação: o monitor morre, o processo continua → novo monitor ──

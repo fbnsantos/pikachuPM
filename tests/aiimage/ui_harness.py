@@ -257,11 +257,11 @@ window.fetch = async (url, opt) => { window.__calls.push([url, opt && opt.body])
                 problems_by_code: {duplicate: 2, invalid_image: 1, bad_geometry: 2, unknown_class: 1, clipped: 2}},
       classes: [{id: 1, name: 'cacho', source_id: 1, annotations: 600}, {id: 2, name: 'folha', source_id: 2, annotations: 300}, {id: 7, name: 'praga', source_id: 7, annotations: 40}]};
     const io = a === 'io_list' ? {items: [IMP, RUN, EXP]}
-      : a === 'io_get' ? Object.assign({}, IMP, {dataset_id: 1, report: rep, can_apply: true,
+      : a === 'io_get' ? Object.assign({}, IMP, {dataset_id: 1, report: rep, can_apply: true, folder_splits: {train: 100, val: 12, test: 8, none: 0, conflicts: 2},
           class_plan: {matched: 1, missing: [{id: 7, name: 'praga'}], conflicts: [{id: 2, name: 'folha', why: 'no dataset o id 2 é "tronco"'}], ontology: [{id: 1, name: 'cacho'}, {id: 2, name: 'tronco'}]}})
       : a === 'io_problems' ? {total: 8, page: 0, truncated: 0, problems: [{severity: 'warning', code: 'duplicate', file: 'img/b.jpg', ref: null, msg: 'igual a img/a.jpg'},
           {severity: 'error', code: 'bad_geometry', file: 'annotations/instances.json', ref: 17, msg: 'caixa com largura 0'}]}
-      : a === 'io_apply' ? (window.__ioA = (window.__ioA || 0) + 1, {ok: true, done: window.__ioA > 1, offset: window.__ioA * 60, total: 120})
+      : a === 'io_apply' ? (window.__ioB = JSON.parse(opt.body), window.__ioA = (window.__ioA || 0) + 1, {ok: true, done: window.__ioA > 1, offset: window.__ioA * 60, total: 120})
       : {ok: true, id: 9, job_uuid: 'x', annotations: 900};
     return {ok: true, status: 200, json: async () => io};
   }

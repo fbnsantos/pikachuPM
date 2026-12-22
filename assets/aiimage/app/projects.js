@@ -65,7 +65,7 @@
           Com várias pastas do mesmo tipo (ex.: <code>lote1/images</code> + <code>lote1/annotations</code> + <code>_Manifest.csv</code>, <code>lote2/…</code>) marca-as: cria-se
           <b>uma importação por pasta</b>, cada uma com o seu relatório (os nomes iguais em lotes diferentes não se misturam).</div>
         A tarefa corre no servidor; quando terminar abre o <b>Relatório</b> (duplicados, ficheiros inválidos) e carrega em <b>Aplicar</b>.
-        As imagens ficam numa colecção de originais e entram na <b>versão de trabalho</b> do dataset. Nada muda antes de Aplicar.`)}
+        As imagens ficam numa colecção de originais e entram na <b>versão de trabalho</b> do dataset. Se a origem tiver pastas <code>train</code>/<code>valid</code>/<code>test</code>, o split vem delas (podes escolher outro). Nada muda antes de Aplicar.`)}
       ${step(5, 'Preparar as imagens (recomendado)', `<a href="#/explorer">Data Explorer</a> com o dataset no contexto (barra do topo) → <b>Preparar imagens</b>: o servidor gera miniaturas e pré-visualizações,
         e lê as dimensões. Sem isto também se anota, mas cada imagem abre mais devagar (o browser carrega o original).`)}
       ${step(6, 'Anotar', `<b>Ou</b> no Data Explorer filtra/selecciona as imagens e carrega em <b>Annotation Studio</b> (cria uma fila só com essas), <b>ou</b> abre directamente

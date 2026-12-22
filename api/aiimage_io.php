@@ -89,6 +89,20 @@ function ai_io_jsonl(string $body): array {
     foreach (preg_split('/\r?\n/', $body) as $l) if (trim($l) !== '' && is_array($x = json_decode($l, true))) $o[] = $x;
     return $o;
 }
+/** Split de uma imagem importada pelas pastas da origem (a mais próxima do ficheiro: train/valid/test e sinónimos) → [split, há conflito].
+ *  Conteúdo igual em pastas de splits diferentes fica num só: teste antes de validação antes de treino, para o teste nunca ir parar ao treino. */
+function ai_io_folder_split(array $img): array {
+    static $M = ['train' => 'train', 'training' => 'train', 'treino' => 'train', 'val' => 'val', 'valid' => 'val', 'validation' => 'val', 'validacao' => 'val', 'validação' => 'val',
+                 'test' => 'test', 'testing' => 'test', 'teste' => 'test'];
+    $f = [];
+    foreach (($img['paths'] ?? []) ?: [$img['name'] ?? ''] as $p) {
+        $d = explode('/', mb_strtolower((string)$p, 'UTF-8'));
+        array_pop($d);
+        foreach (array_reverse($d) as $x) if (isset($M[$x])) { $f[$M[$x]] = true; break; }
+    }
+    foreach (['test', 'val', 'train'] as $s) if (isset($f[$s])) return [$s, count($f) > 1];
+    return ['none', false];
+}
 function ai_io_get_obj(array $store, string $key): string {
     if (empty($store['get'])) ai_pj_fail(409, 'O armazenamento MinIO não está configurado (página Storage)');
     $b = ($store['get'])('ai-derived', $key);
@@ -245,6 +259,12 @@ function ai_io_api(PDO $pdo, string $action, string $method, int $uid, bool $isA
             }
         }
         $o['can_apply'] = $x['r']['kind'] === 'import' && ai_pj_can($x['p'], 'edit_refs');
+        if (isset($o['report']) && $o['can_apply'] && $x['r']['dataset_id'] && $x['r']['status'] !== 'applied') {   // o que daria o split pelas pastas (só se a origem as tiver)
+            try { $im = ai_io_jsonl(ai_io_get_obj($store, ai_io_prefix($x['r']) . 'images.jsonl')); } catch (AiPjError $e) { $im = []; }
+            $n = ['train' => 0, 'val' => 0, 'test' => 0, 'none' => 0, 'conflicts' => 0];
+            foreach ($im as $i) { [$s, $cf] = ai_io_folder_split($i); $n[$s]++; $n['conflicts'] += (int)$cf; }
+            if ($n['train'] + $n['val'] + $n['test']) $o['folder_splits'] = $n;
+        }
         return $o;
     }
     case 'io_problems': {   // ?id&severity&code&page → problemas do relatório (100 por página)
@@ -427,7 +447,7 @@ function ai_io_api(PDO $pdo, string $action, string $method, int $uid, bool $isA
         return ['ok' => true, 'id' => $id, 'job_uuid' => $uuid, 'warning' => $job['warning'] ?? null];
     }
 
-    case 'io_apply': {   // {id, add_missing_classes, class_map: {id origem: id dataset}, split} — por páginas: repetir enquanto done=false
+    case 'io_apply': {   // {id, add_missing_classes, class_map: {id origem: id dataset}, split: train|val|test|none|folders} — por páginas: repetir enquanto done=false
         $x = ai_io_row($pdo, (int)($in['id'] ?? 0), $uid, $isAdmin);
         $r = $x['r'];
         $p = $x['p'];
@@ -440,7 +460,7 @@ function ai_io_api(PDO $pdo, string $action, string $method, int $uid, bool $isA
         if (!empty($rep['params']) && empty($rep['params']['upload'] ?? true)) ai_pj_fail(409, 'Importação só de análise (sem envio para o ai-raw): cria outra com envio para aplicar');
         $st = json_decode((string)$r['apply_json'], true) ?: [];
         $split = (string)($in['split'] ?? ($st['split'] ?? 'none'));
-        if (!isset(AI_DS_SPLITS[$split])) ai_pj_fail(422, 'Split desconhecido');
+        if ($split !== 'folders' && !isset(AI_DS_SPLITS[$split])) ai_pj_fail(422, 'Split desconhecido');
         $images = ai_io_jsonl(ai_io_get_obj($store, ai_io_prefix($r) . 'images.jsonl'));
         $hasDs = (bool)$r['dataset_id'];
         $docs = $hasDs ? ai_io_jsonl(ai_io_get_obj($store, ai_io_prefix($r) . 'annotations.jsonl')) : [];
@@ -508,10 +528,23 @@ function ai_io_api(PDO $pdo, string $action, string $method, int $uid, bool $isA
             $st['existing'] += $ci['existing'];
             foreach ($ci['errors'] as $e) if (count($st['errors']) < 200) $st['errors'][] = $e;
             if ($st['version_id']) {
-                $shas = array_column($page, 'sha256');
-                $q = $pdo->prepare(ai_ds_ignore($pdo) . " INTO aiimg_ds_members (version_id, item_id, split) SELECT ?, id, ? FROM aiimg_items WHERE collection_id=? AND sha256 IN (" . implode(',', array_fill(0, count($shas), '?')) . ")");
-                $q->execute(array_merge([$st['version_id'], $st['split'], $st['collection_id']], $shas));
-                $st['members'] += $q->rowCount();
+                $folders = $st['split'] === 'folders';
+                $by = [];
+                foreach ($page as $i) $by[$folders ? ai_io_folder_split($i)[0] : $st['split']][] = $i['sha256'];
+                foreach ($by as $sp => $shas) {
+                    $its = "FROM aiimg_items WHERE collection_id=? AND sha256 IN (" . implode(',', array_fill(0, count($shas), '?')) . ")";
+                    $q = $pdo->prepare(ai_ds_ignore($pdo) . " INTO aiimg_ds_members (version_id, item_id, split) SELECT ?, id, ? $its");
+                    $q->execute(array_merge([$st['version_id'], $sp, $st['collection_id']], $shas));
+                    $st['members'] += $q->rowCount();
+                    if (!$folders || $sp === 'none') continue;
+                    // imagens que já estavam na versão de trabalho: preenche as que não têm split; nunca muda um split já escolhido
+                    $q = $pdo->prepare("UPDATE aiimg_ds_members SET split=? WHERE version_id=? AND split='none' AND version_id IN (SELECT id FROM aiimg_ds_versions WHERE status='draft') AND item_id IN (SELECT id $its)");
+                    $q->execute(array_merge([$sp, $st['version_id'], $st['collection_id']], $shas));
+                    $st['split_filled'] = ($st['split_filled'] ?? 0) + $q->rowCount();
+                    $q = $pdo->prepare("SELECT COUNT(*) FROM aiimg_ds_members WHERE version_id=? AND split<>? AND item_id IN (SELECT id $its)");
+                    $q->execute(array_merge([$st['version_id'], $sp, $st['collection_id']], $shas));
+                    $st['split_kept'] = ($st['split_kept'] ?? 0) + (int)$q->fetchColumn();
+                }
             }
             $inPage = array_flip(array_column($page, 'sha256'));
             $batch = [];
@@ -552,7 +585,7 @@ function ai_io_api(PDO $pdo, string $action, string $method, int $uid, bool $isA
         $pdo->prepare("UPDATE aiimg_io SET apply_json=?" . ($done ? ", status='applied', applied_by=?, applied_at=?" : '') . " WHERE id=?")
             ->execute($done ? [ai_ds_json($st), $uid, $now, (int)$r['id']] : [ai_ds_json($st), (int)$r['id']]);
         if ($done) ai_pj_audit($pdo, $uid, $p['id'], 'io.apply', "io:{$r['id']}", ['name' => $r['collection_name'] ?? ('colecção ' . $st['collection_id']), 'images' => count($images),
-                                                                                    'added' => $st['added'], 'members' => $st['members'], 'annotations' => $st['annotations']]
+                                                                                    'added' => $st['added'], 'members' => $st['members'], 'split' => $st['split'], 'annotations' => $st['annotations']]
                                                                                     + (!empty($st['exhaustive']) ? ['coverage' => $st['coverage']] : []));
         return ['ok' => true, 'done' => $done, 'offset' => $st['offset'], 'total' => count($images), 'state' => $st];
     }

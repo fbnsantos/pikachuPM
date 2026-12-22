@@ -818,14 +818,16 @@
       return `<tr><td>${c.id}</td><td>${c.name == null ? '<i class="text-danger">sem nome</i>' : esc(c.name)}</td><td class="ai-meta">${esc(String(c.source_id))}</td><td class="text-end">${c.annotations}</td><td>${where}</td></tr>`;
     };
     let applyHtml = '';
-    if (x.status === 'applied') applyHtml = `<hr><div class="small text-success">Aplicada por ${esc(x.applied_by)} ${esc(A.ago(x.applied_at))}: ${st.added} originais novos (${st.existing} já existiam), ${st.members} na versão de trabalho;
+    if (x.status === 'applied') applyHtml = `<hr><div class="small text-success">Aplicada por ${esc(x.applied_by)} ${esc(A.ago(x.applied_at))}: ${st.added} originais novos (${st.existing} já existiam), ${st.members} na versão de trabalho${st.split === 'folders' ? `, split pelas pastas${st.split_filled ? ` (${st.split_filled} já lá estavam sem split)` : ''}${st.split_kept ? `; ${st.split_kept} mantiveram o split que tinham` : ''}` : ''};
         anotações: ${st.annotations.created || 0} criadas, ${st.annotations.revised || 0} revistas, ${st.annotations.unchanged || 0} iguais, ${st.annotations.failed || 0} recusadas.</div>
         ${st.errors?.length ? `<div class="small text-danger" style="white-space:pre-wrap">${st.errors.map(esc).join('\n')}</div>` : ''}`;
     else if (analyse) applyHtml = '<hr><div class="small ai-meta">Importação só de análise: para aplicar, cria outra com envio para o ai-raw.</div>';
     else if (x.can_apply && rp) applyHtml = `<hr><h6>Aplicar</h6>
         <div class="small mb-1">Regista ${s.images} originais na colecção <b>${esc(x.collection_name || 'escolhida')}</b>${x.dataset_id ? `, acrescenta-os à versão de trabalho do dataset e grava ${s.annotations} anotações (origem importação, por rever)` : ''}.</div>
         ${x.dataset_id && plan?.missing.length ? `<label class="small d-block"><input type="checkbox" id="ioAdd"> acrescentar à ontologia do dataset as classes que não existem: ${plan.missing.map(c => `<b>${c.id}: ${esc(c.name)}</b>`).join(', ')}</label>` : ''}
-        ${x.dataset_id ? `<label class="small">split das imagens na versão de trabalho <select class="form-select form-select-sm d-inline-block w-auto" id="ioSplit">${Object.entries(ov.splits).map(([k, l]) => `<option value="${k}"${k === 'none' ? ' selected' : ''}>${esc(l)}</option>`).join('')}</select></label>` : ''}
+        ${x.dataset_id ? `<label class="small">split das imagens na versão de trabalho <select class="form-select form-select-sm d-inline-block w-auto" id="ioSplit">${x.folder_splits ? '<option value="folders" selected>pelas pastas da origem</option>' : ''}${Object.entries(ov.splits).map(([k, l]) => `<option value="${k}"${k === 'none' && !x.folder_splits ? ' selected' : ''}>${esc(l)}</option>`).join('')}</select></label>
+          ${x.folder_splits ? `<div class="ai-meta" id="ioFold">Pelas pastas: ${Object.entries(ov.splits).filter(([k]) => x.folder_splits[k]).map(([k, l]) => `${esc(l)} ${x.folder_splits[k]}`).join(' · ')}${x.folder_splits.conflicts
+            ? ` · <span class="text-warning">${x.folder_splits.conflicts} com conteúdo igual em pastas diferentes (ficam em teste, ou em validação, e não no treino)</span>` : ''}. Imagens que já estavam na versão de trabalho com split mantêm-no.</div>` : ''}` : ''}
         <div class="d-flex gap-2 align-items-center mt-2"><button class="btn btn-primary btn-sm" data-a="apply">${x.status === 'applying' ? 'Continuar a aplicar' : 'Aplicar'}</button><span class="small" id="ioAMsg"></span></div>
         <div class="small text-danger" id="ioAErr" style="white-space:pre-wrap"></div>`;
     const body = A.modal('Relatório da importação', !rp ? `<div class="small">A tarefa ainda não terminou (${esc(JOB_ST[x.job?.status]?.[1] || x.job?.status)}).</div>` : `

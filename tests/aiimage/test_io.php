@@ -212,6 +212,32 @@ ok($c === 409, 'aplicar duas vezes → 409 (também exaustiva)');
 [, $r] = $imp(RES, ['collection_name' => 'Analise', 'upload' => false]);
 $finish($r['job_uuid'], $src);
 ok(call(RES, 'io_apply', ['id' => $r['id'], 'class_map' => ['2' => 2], 'add_missing_classes' => true])[0] === 409, 'importação só de análise (sem envio) não se aplica');
+// split pelas pastas da origem
+$fs = fn(string ...$p) => ai_io_folder_split(['paths' => $p]);
+ok($fs('git/train/Original_photos/a.jpg') === ['train', false] && $fs('Valid/a.jpg') === ['val', false] && $fs('test/x/treino/a.jpg') === ['train', false] && $fs('contest/test.jpg') === ['none', false]
+   && $fs('train/a.jpg', 'test/b.jpg') === ['test', true] && ai_io_folder_split(['name' => 'val/a.png']) === ['val', false], 'split pelas pastas: a mais próxima do ficheiro, sinónimos, conteúdo repetido fica no teste');
+[, $dr] = call(RES, 'dataset_save', ['project_id' => $P1, 'name' => 'Com pastas', 'ontology' => ['classes' => [['id' => 1, 'name' => 'míldio'], ['id' => 2, 'name' => 'Oidio'], ['id' => 9, 'name' => 'praga']]]]);
+$DF = $dr['id'];
+$reimp = function (?int $cid) use ($imp, $finish, $src, $DF, &$S3) {
+    [, $r] = $imp(RES, ['dataset_id' => $DF] + ($cid ? ['collection_id' => $cid] : ['collection_name' => 'Pastas']));
+    $finish($r['job_uuid'], $src);
+    $k = "ai-derived/imports/{$r['job_uuid']}/images.jsonl";
+    $L = array_map(fn($l) => json_decode($l, true), explode("\n", trim($S3[$k])));
+    foreach ($L as $i => &$x) $x['paths'] = [['train/a.png', 'valid/b.png', 'soltas/c.png'][$i]];
+    unset($x);
+    $S3[$k] = implode("\n", array_map(fn($x) => json_encode($x), $L)) . "\n";
+    return $r['id'];
+};
+$spl = fn() => $pdo->query("SELECT i.name, m.split FROM aiimg_ds_members m JOIN aiimg_ds_versions v ON v.id=m.version_id JOIN aiimg_items i ON i.id=m.item_id WHERE v.dataset_id=$DF ORDER BY i.name")->fetchAll(PDO::FETCH_KEY_PAIR);
+$iF = $reimp(null);
+ok(call(RES, 'io_get', [], ['id' => $iF])[1]['folder_splits'] === ['train' => 1, 'val' => 1, 'test' => 0, 'none' => 1, 'conflicts' => 0], 'relatório: contagens do split pelas pastas');
+ok(!isset(call(VIEW, 'io_get', [], ['id' => $iF])[1]['folder_splits']) && call(RES, 'io_apply', ['id' => $iF, 'split' => 'pastas'])[0] === 422, 'split desconhecido → 422');
+[$c, $rf] = call(RES, 'io_apply', ['id' => $iF, 'split' => 'folders']);
+ok($c === 200 && $rf['state']['members'] === 3 && array_values($spl()) === ['train', 'val', 'none'] && $rf['state']['split_filled'] === 0, 'aplicar pelas pastas: treino, validação e sem split');
+$pdo->exec("UPDATE aiimg_ds_members SET split='none' WHERE split='train' AND version_id IN (SELECT id FROM aiimg_ds_versions WHERE dataset_id=$DF)");
+$pdo->exec("UPDATE aiimg_ds_members SET split='test' WHERE split='val' AND version_id IN (SELECT id FROM aiimg_ds_versions WHERE dataset_id=$DF)");
+[$c, $rf] = call(RES, 'io_apply', ['id' => $reimp((int)$pdo->query("SELECT collection_id FROM aiimg_io WHERE id=$iF")->fetchColumn()), 'split' => 'folders']);
+ok($c === 200 && $rf['state']['members'] === 0 && $rf['state']['split_filled'] === 1 && $rf['state']['split_kept'] === 1 && array_values($spl()) === ['train', 'test', 'none'], 'reimportar: preenche só as que não tinham split; o split já escolhido mantém-se');
 // sem dataset: só a colecção
 [, $r] = call(RES, 'io_import', ['project_id' => $P1, 'collection_name' => 'Só originais', 'source' => ['kind' => 'path', 'path' => 'x']]);
 $finish($r['job_uuid'], $src);
@@ -268,7 +294,7 @@ ok(call(VIEW, 'io_import', ['project_id' => $P2, 'dataset_id' => $D, 'collection
 [$c, $l] = call(OUT, 'io_list', [], ['dataset_id' => $D]);
 ok($c === 200 && !array_filter($l['items'], fn($x) => $x['kind'] === 'import'), 'no projecto de destino só se vêem as exportações');
 // auditoria
-ok($n("SELECT COUNT(*) FROM aiimg_audit WHERE action='io.import'") >= 8 && $n("SELECT COUNT(*) FROM aiimg_audit WHERE action='io.apply'") === 4 && $n("SELECT COUNT(*) FROM aiimg_audit WHERE action='io.export'") === 4
+ok($n("SELECT COUNT(*) FROM aiimg_audit WHERE action='io.import'") >= 8 && $n("SELECT COUNT(*) FROM aiimg_audit WHERE action='io.apply'") === 6 && $n("SELECT COUNT(*) FROM aiimg_audit WHERE action='io.export'") === 4
    && $n("SELECT COUNT(*) FROM aiimg_audit WHERE action='dataset.update' AND detail LIKE '%praga%'") === 1 && $n("SELECT COUNT(*) FROM aiimg_audit WHERE action='denied' AND target IN ('io_import','io_apply','io_export')") >= 4,
    'auditoria: importações, aplicações, exportações, classe acrescentada e recusas');
 

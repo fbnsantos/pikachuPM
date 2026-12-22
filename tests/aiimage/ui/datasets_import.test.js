@@ -79,6 +79,14 @@
     ok(up.done.parts.length === 3 && up.done.parts.every((p, i) => p.n === i + 1 && p.etag === 'e' + (i + 1)), 'concluir com as 3 partes por ordem');
     const i3 = window.__imports[2];
     ok(i3.source.kind === 'archive' && i3.source.ref === 'ai-derived/uploads/u1/lote 3.zip' && !i3.source.path && i3.collection_name === 'Do computador', 'importa o arquivo enviado (referência no MinIO)', JSON.stringify(i3.source));
+    // ── relatório: split pelas pastas da origem, pré-escolhido e enviado ao aplicar ──
+    (await until(() => document.querySelector('[data-act="ioReport"]'), 10000)).click();
+    const sp = await until(() => document.querySelector('#ioSplit'));
+    ok(sp && sp.value === 'folders' && sp.options.length === 5 && /treino 100 · validação 12 · teste 8/.test(document.querySelector('#ioFold').textContent) && /2 com conteúdo igual/.test(document.querySelector('#ioFold').textContent),
+       'relatório: split pelas pastas pré-escolhido, com as contagens', document.querySelector('#ioFold')?.textContent);
+    document.querySelector('[data-a="apply"]').click();
+    ok(await until(() => window.__ioB?.split === 'folders'), 'aplicar envia split=folders', JSON.stringify(window.__ioB));
+    await until(() => /Aplicada/.test(document.querySelector('#ioAMsg')?.textContent)); await sleep(600);
     // ── Manual (Projects) actualizado ──
     await sleep(400);
     location.hash = '#/projects';

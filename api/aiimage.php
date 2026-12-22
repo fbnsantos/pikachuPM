@@ -61,12 +61,14 @@ require_once __DIR__ . '/aiimage_sam3.php';          // SAM 3: segmentação ass
 require_once __DIR__ . '/aiimage_grounding.php';     // Grounding DINO: detecção open-vocabulary (propostas por validar, sem política automática), lotes, caixas → SAM 3
 require_once __DIR__ . '/aiimage_workflow.php';      // Workflow colaborativo: tarefas, estados, revisão, propostas, indicadores, publicação
 require_once __DIR__ . '/aiimage_training.php';
+require_once __DIR__ . '/aiimage_pipelines.php';        // Pipelines: documentos versionados, motor de execução, disparos automáticos e proveniência
 require_once __DIR__ . '/aiimage_teacher.php';          // Teacher–Student: pseudo-labels, destilação, exportação para edge e comparação de estudantes
 require_once __DIR__ . '/aiimage_experiments.php';      // Training Manager: treinos YOLO e RT-DETR nos servidores, checkpoints, avaliação e registo do modelo
 require_once __DIR__ . '/aiimage_active.php';        // Active Learning: escolher o que anotar/rever (nunca o conjunto de teste), motivos, tarefas e medição antes/depois
 require_once __DIR__ . '/aiimage_agentic.php';       // Agentic Labeling: planos, ferramentas autorizadas, limites e proveniência (o motor corre nos servidores)
 
 function ai_err(int $code, string $msg): void {
+    if (!empty($GLOBALS['ai_err_throw'])) throw new AiPjError($msg, $code);   // tarefas criadas por um módulo: a recusa é dele, e não pode cortar a resposta ao contacto de um agente
     http_response_code($code);
     header('Content-Type: application/json; charset=utf-8');
     echo json_encode(['error' => $msg], JSON_UNESCAPED_UNICODE);
@@ -633,7 +635,7 @@ try {
 
 // ── Schema ───────────────────────────────────────────────────────
 // Só corre quando AI_SCHEMA muda (sobe-o ao alterar tabelas/colunas abaixo); o normal é uma consulta por pedido.
-const AI_SCHEMA = '33';
+const AI_SCHEMA = '34';
 $aiSchemaOk = false;
 try { $aiSchemaOk = $pdo->query("SELECT v FROM aiimg_settings WHERE k='schema'")->fetchColumn() === AI_SCHEMA; } catch (PDOException $e) {}
 if (!$aiSchemaOk) {
@@ -957,6 +959,7 @@ ai_ag_schema($pdo);   // Agentic Labeling: execuções, planos, chamadas de ferr
 ai_tr_schema($pdo);   // Training Manager: treinos, tarefas de treino e avaliação, métricas por época (schema 31)
 ai_xp_schema($pdo);   // Experiments: análises de erros e exemplos (schema 32)
 ai_ts_schema($pdo);   // Teacher–Student: estudos, ciclos, pseudo-labels, exportações e medições (schema 33)
+ai_pl_schema($pdo);   // Pipelines: versões, execuções, nós, disparos e proveniência (schema 34)
 ai_al_schema($pdo);   // Active Learning: ciclos, imagens escolhidas, motivos, medições antes/depois (schema 29)
 $pdo->prepare("REPLACE INTO aiimg_settings (k, v) VALUES ('schema', ?)")->execute([AI_SCHEMA]);
 }
@@ -2517,6 +2520,9 @@ if (str_starts_with($action, 'agent_')) {
         // Teacher–Student: junta as previsões dos professores e importa pseudo-labels, exportações e medições
         try { ai_ts_sync($pdo, ai_md_deps($pdo, (int)$s['owner_id'], false), fn(int $u) => ai_md_deps($pdo, $u, ai_st_is_admin($pdo, $u)), 1); }
         catch (Throwable $e) { error_log('aiimage teacher: ' . $e->getMessage()); }
+        // Pipelines: disparos que chegaram à hora e o passo seguinte de uma execução em curso
+        try { ai_pl_sync($pdo, fn(int $u) => ai_pl_deps($pdo, $u, ai_st_is_admin($pdo, $u)), fn(int $u) => ai_st_is_admin($pdo, $u), ai_names($pdo)); }
+        catch (Throwable $e) { error_log('aiimage pipelines: ' . $e->getMessage()); }
         if (!empty($res['sched_fast'])) $res['interval'] = min($res['interval'], 5);   // baixa latência das tarefas interactivas (agente 2.5+: mínimo 5 s)
         unset($res['sched_fast']);
     }
@@ -3153,9 +3159,38 @@ if (in_array($action, AI_ON_ACTIONS, true)) {
 }
 // ── imagens para o browser (api/aiimage_media.php) ──
 // Dependências do módulo: MinIO (escrita de pedidos, leitura de índices, URLs assinados), Job Manager e definições
+// Objectos de uma ligação S3 da página S3, com URLs temporários (importações, também as lançadas por um pipeline)
+function ai_s3list(PDO $pdo, int $uid, bool $isAdmin): Closure {
+    return function (int $cid, string $bucket, string $prefix, int $max) use ($pdo, $uid, $isAdmin) {
+        try { $st = $pdo->prepare("SELECT * FROM s3_connections WHERE id=?"); $st->execute([$cid]); $c = $st->fetch(); }
+        catch (PDOException $e) { return ['error' => 'Sem ligações S3 (página S3)', 'code' => 409]; }
+        if (!$c || (!$c['shared'] && (int)$c['owner_id'] !== $uid && !$isAdmin)) return ['error' => 'Ligação S3 não encontrada', 'code' => 404];
+        $c['secret'] = bk_decrypt($c['secret_enc']) ?? '';
+        $c['root_prefix'] = (string)$c['root_prefix'];
+        $b = !empty($c['bucket']) ? $c['bucket'] : $bucket;
+        if (!preg_match('/^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$/D', $b)) return ['error' => 'Bucket inválido', 'code' => 422];
+        $prefix = ltrim($prefix, '/');
+        if ($c['root_prefix'] !== '' && !str_starts_with($prefix, $c['root_prefix'])) $prefix = rtrim($c['root_prefix'], '/') . '/' . $prefix;
+        $objs = []; $token = null;
+        do {
+            $r = s3_request($c, 'GET', $b, '', ['list-type' => '2', 'prefix' => $prefix, 'max-keys' => '1000'] + ($token ? ['continuation-token' => $token] : []), ['timeout' => 60]);
+            if ($r['status'] !== 200) return ['error' => 'S3: ' . s3_error_msg($r), 'code' => 502];
+            $l = s3_parse_list($r['body']);
+            foreach ($l['files'] as $f) {
+                if (str_ends_with($f['key'], '/')) continue;
+                if (count($objs) >= $max) return ['error' => "Mais de $max objectos nesse prefixo: usa um prefixo mais estreito", 'code' => 413];
+                $objs[] = ['key' => ai_io_s3_rel($prefix, $f['key']), 'size' => $f['size'], 'etag' => $f['etag'],
+                           'url' => s3_presign($c, 'GET', $b, $f['key'], 86400)];
+            }
+            $token = $l['truncated'] ? $l['next'] : null;
+        } while ($token);
+        return ['connection' => $c['name'], 'bucket' => $b, 'prefix' => $prefix, 'verify_tls' => (bool)$c['verify_tls'], 'expires_at' => gmdate('Y-m-d\TH:i:s\Z', time() + 86400), 'objects' => $objs];
+    };
+}
+function ai_pl_deps(PDO $pdo, int $uid, bool $isAdmin): array { return ['s3list' => ai_s3list($pdo, $uid, $isAdmin)] + ai_md_deps($pdo, $uid, $isAdmin); }
 function ai_md_deps(PDO $pdo, int $uid, bool $isAdmin): array {
     [$scfg, $secret] = ai_st_load($pdo);
-    $deps = ['admin' => $isAdmin, 'store' => [], 'job' => fn(array $spec) => ai_job_create($pdo, $spec, $uid, $isAdmin),
+    $deps = ['admin' => $isAdmin, 'store' => [], 'job' => function (array $spec) use ($pdo, $uid, $isAdmin) { $GLOBALS['ai_err_throw'] = true; try { return ai_job_create($pdo, $spec, $uid, $isAdmin); } finally { $GLOBALS['ai_err_throw'] = false; } },
              'job_status' => function (string $u) use ($pdo) { $st = $pdo->prepare("SELECT status FROM aiimg_jobs WHERE uuid=?"); $st->execute([$u]); return $st->fetchColumn() ?: null; },
              'job_info' => function (array $uu) use ($pdo): array {   // progresso das tarefas de uma execução do AI Assistant
                  $st = $pdo->prepare("SELECT j.uuid, j.status, j.run_id, j.error, j.progress_json, j.started_at, s.name AS server FROM aiimg_jobs j LEFT JOIN aiimg_servers s ON s.id=j.server_id WHERE j.uuid IN (" . implode(',', array_fill(0, count($uu), '?')) . ")");
@@ -3334,6 +3369,10 @@ if (in_array($action, AI_TS_ACTIONS, true)) {
     try { ai_json(ai_ts_api($pdo, $action, $method, $uid, $isAdmin, ai_names($pdo), $method === 'POST' ? ai_body() : [], $_GET, ai_md_deps($pdo, $uid, $isAdmin), fn(int $u) => ai_md_deps($pdo, $u, ai_st_is_admin($pdo, $u)), fn(int $u) => ai_st_is_admin($pdo, $u))); }
     catch (AiPjError $e) { ai_err($e->getCode(), $e->getMessage()); }
 }
+if (in_array($action, AI_PL_ACTIONS, true)) {
+    try { ai_json(ai_pl_api($pdo, $action, $method, $uid, $isAdmin, ai_names($pdo), $method === 'POST' ? ai_body() : [], $_GET, fn(int $u) => ai_pl_deps($pdo, $u, $u === $uid ? $isAdmin : ai_st_is_admin($pdo, $u)), fn(int $u) => $u === $uid ? $isAdmin : ai_st_is_admin($pdo, $u))); }
+    catch (AiPjError $e) { ai_err($e->getCode(), $e->getMessage()); }
+}
 if ($action === 'ts_download') {   // GET ?uuid&variant → .zip com o modelo exportado, o exemplo e as instruções
     try { $f = ai_ts_file($pdo, $_GET, $uid, $isAdmin); }
     catch (AiPjError $e) { ai_err($e->getCode(), $e->getMessage()); }
@@ -3428,31 +3467,7 @@ if (in_array($action, AI_IO_ACTIONS, true)) {
             return null;
         };
     }
-    $deps['s3list'] = function (int $cid, string $bucket, string $prefix, int $max) use ($pdo, $uid, $isAdmin) {
-        try { $st = $pdo->prepare("SELECT * FROM s3_connections WHERE id=?"); $st->execute([$cid]); $c = $st->fetch(); }
-        catch (PDOException $e) { return ['error' => 'Sem ligações S3 (página S3)', 'code' => 409]; }
-        if (!$c || (!$c['shared'] && (int)$c['owner_id'] !== $uid && !$isAdmin)) return ['error' => 'Ligação S3 não encontrada', 'code' => 404];
-        $c['secret'] = bk_decrypt($c['secret_enc']) ?? '';
-        $c['root_prefix'] = (string)$c['root_prefix'];
-        $b = !empty($c['bucket']) ? $c['bucket'] : $bucket;
-        if (!preg_match('/^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$/D', $b)) return ['error' => 'Bucket inválido', 'code' => 422];
-        $prefix = ltrim($prefix, '/');
-        if ($c['root_prefix'] !== '' && !str_starts_with($prefix, $c['root_prefix'])) $prefix = rtrim($c['root_prefix'], '/') . '/' . $prefix;
-        $objs = []; $token = null;
-        do {
-            $r = s3_request($c, 'GET', $b, '', ['list-type' => '2', 'prefix' => $prefix, 'max-keys' => '1000'] + ($token ? ['continuation-token' => $token] : []), ['timeout' => 60]);
-            if ($r['status'] !== 200) return ['error' => 'S3: ' . s3_error_msg($r), 'code' => 502];
-            $l = s3_parse_list($r['body']);
-            foreach ($l['files'] as $f) {
-                if (str_ends_with($f['key'], '/')) continue;
-                if (count($objs) >= $max) return ['error' => "Mais de $max objectos nesse prefixo: usa um prefixo mais estreito", 'code' => 413];
-                $objs[] = ['key' => ai_io_s3_rel($prefix, $f['key']), 'size' => $f['size'], 'etag' => $f['etag'],
-                           'url' => s3_presign($c, 'GET', $b, $f['key'], 86400)];
-            }
-            $token = $l['truncated'] ? $l['next'] : null;
-        } while ($token);
-        return ['connection' => $c['name'], 'bucket' => $b, 'prefix' => $prefix, 'verify_tls' => (bool)$c['verify_tls'], 'expires_at' => gmdate('Y-m-d\TH:i:s\Z', time() + 86400), 'objects' => $objs];
-    };
+    $deps['s3list'] = ai_s3list($pdo, $uid, $isAdmin);
     if ($scfg['enabled']) {   // envio de arquivos do browser: multipart no MinIO feito pelo PK (o browser só fala com o PK)
         $deps['upload'] = [
             'key' => ai_st_ticket_key($secret),

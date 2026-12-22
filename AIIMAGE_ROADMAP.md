@@ -28,6 +28,7 @@ Arquitectura e contratos: [AIIMAGE_ARCHITECTURE.md](AIIMAGE_ARCHITECTURE.md). Es
 - [x] **Training Manager** — YOLO e RT-DETR em pacotes independentes, versão publicada + modelo base aprovado, métricas, checkpoints no MinIO, retoma noutro servidor, validação e teste separados, registo automático em Models (rascunho), licenças documentadas. Por validar: treino real em GPU, MySQL e MinIO reais. Falta: várias GPUs por treino, limpeza de checkpoints
 - [x] **Experiments** — treinos e lotes de inferência numa lista pesquisável, comparação (métricas, evolução, hiperparâmetros, matrizes de confusão, CSV), falsos positivos e negativos ligados ao Data Explorer e ao Annotation Studio, origem verificada; sem MLflow. Por validar: MySQL, MinIO e modelos reais. Falta: métricas por máscara
 - [x] **Teacher–Student** — um ou vários professores e um estudante: pseudo-labels (comparação de professores, limiares por classe, revisão humana, treino misto) e, em separado, knowledge distillation por logits ou características; ciclos; exportação ONNX, INT8 e NCNN; medição em servidores e Raspberry Pi; comparação com frente de Pareto e limites. Por validar: bibliotecas reais, GPU, Raspberry Pi, MySQL e MinIO. Falta: formatos para NPU, máscaras
+- [x] **Pipelines** — editor visual (Vue Flow) e em lista, 16 operações de um catálogo fechado, documentos JSON versionados, execução paralela com checkpoints, cache, repetição, retoma e cancelamento, disparo à mão, por horário ou por dados novos, proveniência. Por validar: MySQL, MinIO, GPU e as operações com os modelos reais
 - [x] **Agent Updates** — releases assinadas, teste num servidor, aprovação (normal/urgente), retirar, pausa global e por servidor, "Tentar de novo", histórico por servidor
 - [x] Placeholders "Em desenvolvimento" para os outros módulos
 
@@ -67,7 +68,7 @@ Arquitectura e contratos: [AIIMAGE_ARCHITECTURE.md](AIIMAGE_ARCHITECTURE.md). Es
 | Data Explorer — embeddings | pacote `pkembed` (plugin `pkembed.index`, CLIP/DINOv2 num servidor GPU) para o contrato `pkembed/1` já suportado; pesquisa por texto; filtros por EXIF/GPS | Data Explorer |
 | Annotation Studio — 3.ª versão | revisão (validar/rejeitar) no estúdio; esquema de pontos-chave (nomes, esqueleto) na ontologia; máscara → polígono; ferramentas assistidas por modelos (opcionais, nos servidores remotos) | Annotation Studio |
 | Models | registo de modelos, versões, métricas, pesos | Storage |
-| Pipelines | Pipeline Builder (barra lateral recolhida) | Training |
+| Pipelines — 2.ª versão | ramos condicionais, repetir um nó por cada dataset ou modelo, avisar quando uma execução falha ou espera por alguém | Pipelines (1.ª versão implementada: `AIIMAGE_ARCHITECTURE.md` §4.34) |
 | Settings | preferências da aplicação | — |
 
 ### Próximos passos técnicos

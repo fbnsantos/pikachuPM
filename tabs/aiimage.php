@@ -24,7 +24,7 @@ $AIIMG_NAV = [
         'models'          => ['Models', 'boxes', ['file' => true, 'desc' => 'Registo de modelos, versões, métricas e pesos.']],
         'assistant'       => ['AI Assistant', 'chat-dots', ['file' => true, 'ctx' => true, 'desc' => 'Conversa com os agentes: procurar, anotar, segmentar, classificar, agrupar e treinar, com plano, confirmação e histórico por projecto.']],
         'active-learning' => ['Active Learning', 'arrow-repeat', ['file' => true, 'ctx' => true, 'desc' => 'Escolher o que anotar ou rever a seguir, com os motivos, e medir os modelos antes e depois de cada ciclo.']],
-        'pipelines'       => ['Pipelines', 'diagram-3', ['collapse' => true, 'desc' => 'Pipeline Builder: encadear pré-processamento, treino, avaliação e exportação.']],
+        'pipelines'       => ['Pipelines', 'diagram-3', ['file' => true, 'ctx' => true, 'collapse' => true, 'desc' => 'Pipeline Builder: encadear operações da plataforma, lançá-las à mão, num horário ou com dados novos, e seguir cada resultado até à origem.']],
         'training'        => ['Training', 'cpu', ['file' => true, 'ctx' => true, 'desc' => 'Treinar detectores (YOLO, RT-DETR) nos servidores emparelhados: métricas, checkpoints, retoma, avaliação e registo do modelo.']],
         'teacher-student' => ['Teacher–Student', 'mortarboard', ['file' => true, 'ctx' => true, 'desc' => 'Modelos professores a treinar um estudante mais leve: pseudo-labels, destilação, exportação para dispositivos edge e comparação entre precisão e custo.']],
         'experiments'     => ['Experiments', 'graph-up', ['file' => true, 'ctx' => true, 'desc' => 'Consultar e comparar treinos e inferências: métricas, confusão, hiperparâmetros, erros e origem de cada resultado.']],

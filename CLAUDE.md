@@ -339,6 +339,9 @@ Menu "Research" = `research_ideas` + `publication_venues`. Tabela `publication_v
 
 ---
 
+### Contadores do cabeçalho — `api/presence_lib.php` + `api/presence.php`
+Entre "Sair" e o espaço em disco: utilizadores ligados (sinal há menos de 3 min) / autenticados (sessão com sinal nas últimas 24 h, sem logout) e logins falhados em 24 h (`login_attempts`). Tabela `user_presence` (sha256 do id da sessão, `user_id`, `last_seen` unix), criada em `index.php`; a página envia um sinal a cada 60 s, que **não** prolonga a sessão. PWA/extensões (token) não contam; tentativas recusadas pelo limite de 5/15 min não ficam em `login_attempts`.
+
 ### Chat — `tabs/chat.php` + `api/chat.php` + `assets/chat/pkchat.{js,css}`
 Chat estilo Teams. Canais = sprints, protótipos e leads; membros = `responsavel_id` + `sprint_members` / `prototype_members` / `lead_members` (admins acedem a tudo). Entidade fechada → canal arquivado (só leitura), histórico mantém-se.
 - `api/chat.php`: autentica por sessão (web) ou `Authorization: Bearer <token>` (PWA). Acções GET `channels|unread|messages|poll|members|pinned|files|search|file|export`, POST `send|edit|delete|react|pin|read|typing`. Tabelas criadas inline: `chat_messages`, `chat_attachments`, `chat_reactions`, `chat_reads`, `chat_typing`. Ficheiros em `files/chat/YYYYMM/` (servidos só via `?action=file`, com `.htaccess` deny).

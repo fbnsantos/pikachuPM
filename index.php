@@ -114,6 +114,19 @@ try {
     error_log("Erro ao verificar permissões de tabs: " . $e->getMessage());
 }
 
+// Contadores do cabeçalho: utilizadores ligados e logins falhados
+$pk_presence = null;
+try {
+    if (isset($pdo_config)) {
+        require_once __DIR__ . '/api/presence_lib.php';
+        pk_presence_init($pdo_config);
+        pk_presence_touch($pdo_config, session_id(), (int)$_SESSION['user_id']);
+        $pk_presence = pk_presence_counts($pdo_config);
+    }
+} catch (Exception $e) {
+    error_log("Erro nos contadores de presença: " . $e->getMessage());
+}
+
 // Definição dos horários para reuniões e transições
 $HORA_REUNIAO_EQUIPA = "11:26"; // formato HH:MM - Hora para iniciar contagem para reunião
 $HORA_TRANSICAO_CALENDARIO = "12:00"; // formato HH:MM - Hora para transição para o calendário
@@ -926,10 +939,21 @@ document.addEventListener('DOMContentLoaded', function() {
                     <i class="bi bi-server" style="font-size:0.9em;"></i> <?= round(ini_get('session.gc_maxlifetime') / 60) ?>min
                 </span>
             </p>
-            <p class="mt-2" style="display:flex;align-items:center;gap:8px">
+            <p class="mt-2" style="display:flex;flex-wrap:wrap;align-items:center;gap:8px">
                 <a href="logout.php" class="logout-btn">
                     <i class="bi bi-box-arrow-right"></i> Sair
                 </a>
+                <?php if ($pk_presence): ?>
+                <span id="pk-presence" style="font-size:0.75em;opacity:0.85;white-space:nowrap">
+                    <span id="pk-pres-users" title="<?= $pk_presence['online'] ?> com o PK aberto agora · <?= $pk_presence['sessions'] ?> com sessão iniciada nas últimas 24 h">
+                        <i class="bi bi-people-fill"></i> <b><?= $pk_presence['online'] ?></b> ligados / <b><?= $pk_presence['sessions'] ?></b> autenticados
+                    </span>
+                    &nbsp;·&nbsp;
+                    <span id="pk-pres-failed" title="Tentativas de login falhadas nas últimas 24 horas">
+                        <i class="bi bi-shield-exclamation"></i> <b><?= $pk_presence['failed'] ?? '–' ?></b> logins errados (24 h)
+                    </span>
+                </span>
+                <?php endif; ?>
                 <?php
                     $free  = disk_free_space('/');
                     $total = disk_total_space('/');
@@ -1950,6 +1974,27 @@ document.addEventListener('keydown', e => {
         e.stopImmediatePropagation(); e.preventDefault();
         if (confirm('Tens alterações não guardadas. Fechar na mesma?')) _forceClose(m);
     }, true);
+})();
+</script>
+
+<!-- Presença: sinal de página aberta e contadores do cabeçalho -->
+<script>
+(function () {
+    var users = document.getElementById('pk-pres-users'), failed = document.getElementById('pk-pres-failed');
+    if (!users || !failed) return;
+    setInterval(function () {
+        fetch('api/presence.php', { credentials: 'same-origin', cache: 'no-store' })
+            .then(function (r) { return r.ok ? r.json() : null; })
+            .then(function (d) {
+                if (!d) return;
+                var b = users.querySelectorAll('b');
+                b[0].textContent = d.online;
+                b[1].textContent = d.sessions;
+                users.title = d.online + ' com o PK aberto agora · ' + d.sessions + ' com sessão iniciada nas últimas 24 h';
+                failed.querySelector('b').textContent = d.failed === null ? '–' : d.failed;
+            })
+            .catch(function () {});
+    }, 60000);
 })();
 </script>
 

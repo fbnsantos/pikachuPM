@@ -685,6 +685,7 @@ A página `#/assistant` é uma conversa por cima do Agentic Labeling (§4.28): *
 
 Os pesos de ambos foram treinados em COCO, cujos termos não se conseguiram ler: por verificar. Quem lança um treino tem de aceitar a licença, e isso fica registado.
 
+- **`transformers` ≥ 5.27** liga por omissão os «kernels» do hub (código optimizado que `model.train()` descarrega) e falha offline: o `pkrtdetr` (≥ 1.1.1) desliga-os com `USE_HUB_KERNELS=0`, sempre antes de importar o `transformers`.
 - **Não validado**: treino real (GPU, Ultralytics, `transformers`); os testes usam um backend simulado (`PK_TR_FAKE`). Também não: MySQL e a cópia entre buckets no MinIO real. Os aumentos do RT-DETR são menos do que os do original e o seu teste só corre com Pillow instalado.
 - **Espaço**: o PK não apaga ficheiros, por isso os checkpoints acumulam-se no MinIO; `checkpoint_every` controla quantos.
 

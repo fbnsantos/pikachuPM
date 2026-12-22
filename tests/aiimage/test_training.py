@@ -400,6 +400,23 @@ ok(api(ANN, "tr_cancel", uuid=r["uuid"])[0] == 403 and api(RES, "tr_cancel", uui
 ok(api(RES, "tr_resume", uuid=r["uuid"])[0] == 409 and api(RES, "tr_resume", uuid=r["uuid"], restart=True)[0] == 200 and get(r["uuid"])["training"]["status"] == "training", "sem checkpoint não se retoma, mas recomeça-se")
 api(RES, "tr_cancel", uuid=r["uuid"])
 
+# o transformers verdadeiro não corre aqui: um falso, que falha no train() como o 5.27 offline se os kernels do hub estiverem ligados
+FK = os.path.join(T, "falso")
+w(os.path.join(FK, "scipy.py"), "")
+w(os.path.join(FK, "torch.py"), "")
+w(os.path.join(FK, "transformers.py"), """import os
+class M:
+    config = type("C", (), {"model_type": "rt_detr_v2"})
+    def __init__(s): s.k = os.getenv("USE_HUB_KERNELS", "YES").lower() in ("true", "1", "y", "yes", "on")
+    @classmethod
+    def from_pretrained(c, *a, **k): return c()
+    def train(s):
+        if s.k and os.environ["HF_HUB_OFFLINE"] == "1": raise ValueError("kernels-community/activation is not available in the local cache")
+AutoImageProcessor = AutoModelForObjectDetection = M
+""")
+q = subprocess.run([sys.executable, "-c", "import sys; sys.path[:0] = sys.argv[1:]; import backend; backend.Backend()._load('x', ['uva'])[0].train()", FK, PK["rtdetr"]], capture_output=True, text=True, env=dict(os.environ, USE_HUB_KERNELS="YES"))
+ok(q.returncode == 0, "RT-DETR: os kernels do hub ficam desligados", q.stderr[-300:])
+
 # ── RT-DETR pelo contacto do agente, a partir do modelo base dele ──
 c, r = new(framework="rtdetr", base={"id": "rtdetr-r50vd", "version": "1.0"}, params={"epochs": 2}, name="Transformador", classes=[7])
 s5 = json.loads(one("SELECT spec FROM jobs WHERE uuid='%s'" % r["job_uuid"]))

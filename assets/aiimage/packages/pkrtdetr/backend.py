@@ -11,7 +11,8 @@ import shutil
 import tr_core as core
 
 FRAMEWORK = "rtdetr"
-os.environ.update(HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1", HF_HUB_DISABLE_TELEMETRY="1")   # os pesos vêm do MinIO, nunca do hub
+os.environ.update(HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1", HF_HUB_DISABLE_TELEMETRY="1",   # os pesos vêm do MinIO, nunca do hub
+                  USE_HUB_KERNELS="0")   # transformers >= 5.27 liga-os por omissão: ao treinar descarrega código do hub e, offline, falha
 
 
 def augment(im, anns, p, rnd):

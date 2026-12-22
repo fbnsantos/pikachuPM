@@ -1,6 +1,6 @@
 {
   "name": "pkrtdetr",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "description": "Treino, avaliação e inferência de detectores RT-DETR (transformers), lançados pelo Training Manager do PK. Licença da implementação: Apache-2.0. Não inclui pesos nem código de terceiros: ver LICENSE_NOTICE.md.",
   "requires": {
     "python": "3.9",

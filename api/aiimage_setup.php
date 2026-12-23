@@ -198,7 +198,7 @@ function ai_su_api(PDO $pdo, string $action, string $method, int $uid, bool $isA
         $w = is_array($in['weights'] ?? null) ? $in['weights'] : [];
         if (!preg_match('/^[a-z0-9][a-z0-9._-]{1,63}$/', $mid)) ai_pj_fail(422, 'model_id inválido');
         if (!$w || count($w) > 200) ai_pj_fail(422, 'weights: 1 a 200 ficheiros');
-        foreach ($w as $x) if (!is_array($x) || !preg_match('/^[A-Za-z0-9_][A-Za-z0-9_.-]{0,100}$/', (string)($x['name'] ?? '')) || !preg_match('/^[0-9a-f]{64}$/', (string)($x['sha256'] ?? '')) || !is_int($x['size'] ?? null) || $x['size'] < 1) ai_pj_fail(422, 'weights: nome, sha256 e size');
+        foreach ($w as $x) if (!is_array($x) || !preg_match('~^[A-Za-z0-9_][A-Za-z0-9_.-]{0,100}(/[A-Za-z0-9_][A-Za-z0-9_.-]{0,100}){0,3}$~D', (string)($x['name'] ?? '')) || str_contains((string)$x['name'], '..') || !preg_match('/^[0-9a-f]{64}$/', (string)($x['sha256'] ?? '')) || !is_int($x['size'] ?? null) || $x['size'] < 1) ai_pj_fail(422, 'weights: nome, sha256 e size');
         for ($n = 0; $n < 50; $n++) {
             $v = ai_mr_version($pdo, $mid, "1.$n");
             if ($v && $v['status'] === 'retired') continue;

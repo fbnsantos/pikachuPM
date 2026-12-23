@@ -308,7 +308,7 @@ function ai_io_api(PDO $pdo, string $action, string $method, int $uid, bool $isA
         if (!$up || empty($store['head'])) ai_pj_fail(409, 'O armazenamento MinIO não está configurado (página Storage)');
         $mid = (string)($in['model_id'] ?? ''); $ver = (string)($in['version'] ?? ''); $name = (string)($in['name'] ?? '');
         if (!preg_match('/^[a-z0-9][a-z0-9._-]{1,63}$/', $mid) || !preg_match('/^\d+(\.\d+){1,3}([-+][A-Za-z0-9.]{1,20})?$/', $ver)) ai_pj_fail(422, 'model_id/versão inválidos');
-        if (!preg_match('/^[A-Za-z0-9_][A-Za-z0-9_.-]{0,100}$/', $name) || str_contains($name, '..')) ai_pj_fail(422, 'Nome de ficheiro inválido (sem pastas)');
+        if (!preg_match('~^[A-Za-z0-9_][A-Za-z0-9_.-]{0,100}(/[A-Za-z0-9_][A-Za-z0-9_.-]{0,100}){0,3}$~D', $name) || str_contains($name, '..')) ai_pj_fail(422, 'Nome de ficheiro inválido');   // como no manifesto: até 3 subpastas
         $size = $in['size'] ?? null;
         if (!is_int($size) || $size < 1) ai_pj_fail(422, 'Tamanho inválido');
         if ($size > 40 << 30) ai_pj_fail(413, 'Ficheiro com mais de 40 GB');
@@ -321,7 +321,7 @@ function ai_io_api(PDO $pdo, string $action, string $method, int $uid, bool $isA
         $h = ($store['head'])('ai-models', $key);
         if (!is_array($h)) ai_pj_fail(502, 'Não foi possível consultar o MinIO');
         if (($h['size'] ?? -1) >= 0) ai_pj_fail(409, "ai-models/$key já existe e o PK nunca substitui objectos: usa uma versão nova do modelo");
-        $u = ($up['start'])('ai-models', $key, $name);
+        $u = ($up['start'])('ai-models', $key, basename($name));
         if (is_array($u)) ai_pj_fail(502, 'Não foi possível iniciar o envio para o MinIO: ' . $u['error']);
         $t = ai_st_ticket($up['key'], ['b' => 'ai-models', 'k' => $key, 'u' => $u, 'z' => $size, 'p' => $part, 'uid' => $uid, 'pid' => null, 'n' => $name, 'exp' => time() + 2 * 86400]);
         ai_pj_audit($pdo, $uid, null, 'models.upload', "ai-models/$key", ['size' => $size]);
@@ -545,6 +545,7 @@ function ai_io_api(PDO $pdo, string $action, string $method, int $uid, bool $isA
                     $q->execute(array_merge([$st['version_id'], $sp, $st['collection_id']], $shas));
                     $st['split_kept'] = ($st['split_kept'] ?? 0) + (int)$q->fetchColumn();
                 }
+                if (function_exists('ai_gi_guard') && ai_pj_row($pdo, "SELECT id FROM aiimg_ds_versions WHERE id=? AND status='draft'", [$st['version_id']])) ai_gi_guard($pdo, (int)$st['version_id']);   // imagens sintéticas: só em treino
             }
             $inPage = array_flip(array_column($page, 'sha256'));
             $batch = [];

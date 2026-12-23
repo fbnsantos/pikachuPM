@@ -106,12 +106,33 @@
     const P = window.AIIMG_MS.pick, h2 = ['h2detr_s.pth', 'H2-DETR-x.zip'];
     ok(!P([file('LibreYOLOXn.pt')], 'pklibre', ['LibreYOLOXn.pt']).errors.length && /LibreYOLOXn\.pt/.test(P([file('LibreDEIMv2s.pt')], 'pklibre', ['LibreYOLOXn.pt']).errors.join()), 'LibreYOLO: só o ficheiro daquele modelo');
     ok(P(h2.map(n => file(n)), 'pkh2detr', h2).use.length === 2 && /\.zip/.test(P([file(h2[0])], 'pkh2detr', h2).errors.join()), 'H2-DETR: pesos e código, os dois');
-    const tb = [...document.querySelectorAll('[data-trb]')];
+    const tb = re => until(() => [...document.querySelectorAll('[data-trb]')].find(x => re.test(x.textContent)));   // sempre o menu actual: a página redesenha-se a cada 5 s
     for (const [re, t] of [[/EfficientDet/, /tf_efficientdet_lite0/], [/H2-DETR/, /NÃO COMERCIAL[^]*h2detr_s\.pth/]]) {
-      tb.find(x => re.test(x.textContent)).click();
+      (await tb(re)).click();
       ok(await until(() => re.test($('#aiModalTitle').textContent) && $('#msFiles') && t.test($('#aiModalBody').textContent)), 'envio de ' + re.source, $('#aiModalBody')?.textContent.slice(0, 300));
       A.closeModal(); await closed();
     }
+    // LibreYOLO: um só ficheiro, sem config.json — tem de chegar ao fim do envio
+    const last = () => calls('ms_start').slice(-1)[0], nst = calls('ms_start').length;
+    (await tb(/YOLOX nano/)).click();
+    await until(() => /YOLOX nano/.test($('#aiModalTitle').textContent) && $('#msFiles'));
+    S.partial = []; choose(file('LibreYOLOXn.pt')); $('#msLic').click(); $('#msGo').click();
+    ok(await until(() => calls('ms_start').length > nst) && last().manifest.weights[0].name === 'LibreYOLOXn.pt', 'LibreYOLO: envio completo', $('#msMsg')?.textContent);
+    await closed();
+    // edição de imagens: uma pasta com subpastas; o nome de cada ficheiro é o caminho dentro dela
+    const man = await (await real('assets/aiimage/packages/pkgenimg/models/flux2-klein-4b.json')).json(), n1 = calls('ms_start').length;
+    const inDir = p => { const f = file(p.split('/').pop(), 5); Object.defineProperty(f, 'webkitRelativePath', {value: 'FLUX.2-klein-4B/' + p}); return f; };
+    const pickDir = l => { const i = $('#msFiles'); Object.defineProperty(i, 'files', {value: l, configurable: true}); i.dispatchEvent(new Event('change')); };
+    (await tb(/FLUX/)).click();
+    await until(() => /FLUX/.test($('#aiModalTitle').textContent) && $('#msFiles'));
+    ok($('#msFiles').webkitdirectory && /pasta do modelo/.test($('#aiModalBody').textContent) && /16 GB/.test($('#aiModalBody').textContent), 'FLUX: pede a pasta inteira');
+    pickDir(['model_index.json', 'README.md'].map(inDir));
+    ok(/Falta scheduler\/scheduler_config\.json.* e mais 14/.test($('#msPick').textContent), 'pasta incompleta: diz o que falta', $('#msPick').textContent);
+    S.partial = []; pickDir(man.weights.map(w => inDir(w.name)).concat(['README.md', 'flux-2-klein-4b.safetensors'].map(inDir)));
+    ok(/18 ficheiros/.test($('#msPick').textContent) && /não são precisos: README\.md, flux-2-klein-4b\.safetensors/.test($('#msPick').textContent), 'pasta completa; o que sobra não se envia', $('#msPick').textContent);
+    $('#msLic').click(); $('#msGo').click();
+    ok(await until(() => calls('ms_start').length > n1, 30000) && last().manifest.weights.length === 18 && last().manifest.weights.some(w => w.name === 'transformer/config.json' && w.ref === 'ai-models/models/flux2-klein-4b/1.0/transformer/config.json'), 'enviado com as subpastas', $('#msMsg')?.textContent);
+    await closed();
     $('#mrUp').parentElement.querySelector('[data-upw="2"]').click();
     ok(await until(() => /DINOv3 ViT-B/.test($('#aiModalTitle').textContent) && $('#msFiles')), 'DINOv3 abre o mesmo diálogo');
     A.closeModal(); await closed();

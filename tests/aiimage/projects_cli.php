@@ -9,7 +9,7 @@ require __DIR__ . '/../../api/aiimage_media.php';   // inclui ontologias, datase
 require __DIR__ . '/../../api/aiimage_context.php';
 require __DIR__ . '/../../api/aiimage_explorer.php';
 require __DIR__ . '/../../api/aiimage_studio.php';
-foreach (['embeddings', 'models', 'sam3', 'grounding', 'workflow', 'active', 'training', 'experiments', 'teacher', 'detect', 'agentic', 'pipelines'] as $f) require_once __DIR__ . "/../../api/aiimage_$f.php";
+foreach (['embeddings', 'models', 'sam3', 'grounding', 'workflow', 'active', 'training', 'experiments', 'teacher', 'detect', 'genimg', 'agentic', 'pipelines'] as $f) require_once __DIR__ . "/../../api/aiimage_$f.php";
 if (!function_exists('ai_history')) { function ai_history(...$a) {} }   // vive em api/aiimage.php
 [, $db, $action, $method, $uid] = $argv + [null, null, '', 'GET', '2'];
 $uid = (int)$uid;
@@ -27,7 +27,7 @@ ai_md_schema($pdo);
 ai_cx_schema($pdo);
 ai_ex_schema($pdo);
 ai_as_schema($pdo);
-foreach (['emb', 'mr', 'sam', 'gd', 'wf', 'ag', 'al', 'tr', 'xp', 'ts', 'dt', 'pl'] as $s) ("ai_{$s}_schema")($pdo);
+foreach (['emb', 'mr', 'sam', 'gd', 'wf', 'ag', 'al', 'tr', 'xp', 'ts', 'dt', 'gi', 'pl'] as $s) ("ai_{$s}_schema")($pdo);
 // servidores emparelhados (só as colunas que o contexto lê): dois online, um offline, um em manutenção
 $pdo->exec("CREATE TABLE IF NOT EXISTS aiimg_servers (id INTEGER PRIMARY KEY, name TEXT, owner_id INT, token_hash TEXT, last_seen TEXT, maintenance INT DEFAULT 0, runtime_json TEXT)");
 $pdo->exec("INSERT OR IGNORE INTO aiimg_servers VALUES (1, 'gpu-lab-01', 1, 'h1', NULL, 0, '{\"plugins\":[{\"id\":\"pkmedia.prepare\"},{\"id\":\"pkio.ds_import\"}]}'),
@@ -170,6 +170,36 @@ try {
         $body = ai_pl_api($pdo, $action, $method, $uid, $uid === 1, $names, $in, $get, fn($u) => $plDeps, fn($u) => $u === 1);
     } else if (in_array($action, AI_DT_ACTIONS, true)) {
         $body = ai_dt_api($pdo, $action, $method, $uid, $uid === 1, $names, $in, $get, $mdDeps);
+    } else if (in_array($action, AI_GI_ACTIONS, true)) {   // o estado das tarefas é o que o teste escrever (test_gi)
+        $giDeps = ['job_info' => function ($uu) use ($kv) { $o = []; foreach ($uu as $u) $o[$u] = json_decode((string)$kv("tr:$u"), true) ?: ['status' => 'queued', 'progress' => null, 'server' => null, 'error' => null]; return $o; },
+                   'job_status' => fn($u) => (json_decode((string)$kv("tr:$u"), true) ?: [])['status'] ?? 'queued', 'lines' => $agDeps['lines']] + $mdDeps;
+        $giDeps['store']['copy'] = function ($sb, $sk, $b, $k, $sha, $size) use ($store, $pdo) {
+            if (($t = ($store['get'])($sb, $sk)) === null || hash('sha256', $t) !== $sha) return 'a origem não corresponde';
+            ($store['put'])($b, $k, $t, $sha);
+            $pdo->prepare('INSERT INTO aiimg_store_objects (bucket, okey, key_hash, sha256, size, name) VALUES (?,?,?,?,?,?)')->execute([$b, $k, hash('sha256', $k), $sha, $size, basename($k)]);
+            return null;
+        };
+        $body = ai_gi_api($pdo, $action, $method, $uid, $uid === 1, $names, $in, $get, $giDeps);
+    } else if ($action === 'test_gi') {   // faz de servidor: {approve} aprova e instala o FLUX; {uuid, status, make} acaba um pedido com uma imagem por original e variante
+        if (isset($in['approve'])) {
+            $m = json_decode(file_get_contents(__DIR__ . '/../../assets/aiimage/packages/pkgenimg/models/flux2-klein-4b.json'), true);
+            $pdo->prepare("INSERT INTO aiimg_mr_versions (model_id, version, status, manifest, created_at) VALUES (?,'1.0','approved',?,?)")->execute([$m['id'], json_encode($m), ai_pj_now()]);
+            if ($in['approve'] === 'install') $pdo->prepare('REPLACE INTO aiimg_servers VALUES (8, ?, 4, ?, ?, 0, ?)')->execute(['gpu-<b>x</b>', 'h8', date('Y-m-d H:i:s'), json_encode(['models' => ['items' => [['name' => $m['id'], 'version' => '1.0']]]])]);
+        }
+        if (isset($in['install'])) $pdo->prepare('REPLACE INTO aiimg_servers VALUES (8, ?, 4, ?, ?, 0, ?)')->execute(['gpu-<b>x</b>', 'h8', date('Y-m-d H:i:s'), json_encode(['models' => ['items' => [['name' => 'flux2-klein-4b', 'version' => '1.0']]]])]);
+        $spec = null;
+        if (isset($in['uuid'])) {
+            $pre = "genimg/{$in['uuid']}"; $spec = json_decode((string)($store['get'])('ai-derived', "$pre/request/spec.json"), true);
+            $items = array_map(fn($l) => json_decode($l, true)['sha256'], explode("\n", trim((string)($store['get'])('ai-derived', "$pre/request/items.jsonl"))));
+            if (!empty($in['make'])) {
+                $l = '';
+                foreach ($items as $s) for ($v = 0; $v < $spec['variants']; $v++) { $t = "gerada $s $v {$in['uuid']}"; $h = hash('sha256', $t); ($store['put'])('ai-derived', "$pre/out/images/$h.jpg", $t, $h); $l .= json_encode(['src' => $s, 'variant' => $v, 'seed' => 1, 'sha256' => $h, 'width' => 1184, 'height' => 880, 'size' => strlen($t)]) . "\n"; }
+                ($store['put'])('ai-derived', "$pre/out/results-00000.jsonl", $l, hash('sha256', $l));
+                $r = json_encode(['format' => 'pkgenimg-batch/1', 'shards' => [0], 'images' => count($items), 'failed' => 1, 'seconds' => 12.4]); ($store['put'])('ai-derived', "$pre/out/run.json", $r, hash('sha256', $r));
+            }
+            $pdo->prepare('REPLACE INTO fake_kv VALUES (?, ?)')->execute(["tr:{$in['uuid']}", json_encode($in['job'])]);
+        }
+        $body = ['ok' => true, 'spec' => $spec, 'items' => $items ?? null];
     } else if ($action === 'gd_models') {
         $body = ai_gd_api($pdo, $action, $method, $uid, $uid === 1, $names, $in, $get, $mdDeps);
     } else if (in_array($action, ['mr_cmd', 'mr_cmd_get'], true)) {

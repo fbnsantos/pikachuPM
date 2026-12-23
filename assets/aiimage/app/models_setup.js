@@ -13,10 +13,14 @@
 
   // Ficheiros escolhidos → {use, skip, errors}. Só o formato Hugging Face (o que os adaptadores carregam por omissão).
   // names: os ficheiros do manifesto; quando não há config.json (pklibre, pkh2detr, EfficientDet-Lite) são exactamente esses, porque cada um tem a sua licença.
+  // Uma pasta inteira (pkgenimg): o nome de cada ficheiro passa a ser o caminho dentro dela, como no manifesto (transformer/config.json).
+  function fromFolder(files) {
+    return files.map(f => { const p = (f.webkitRelativePath || '').split('/').slice(1).join('/'); if (p && p !== f.name) Object.defineProperty(f, 'name', {value: p, configurable: true}); return f; });
+  }
   function pick(files, pkg, names) {
     if (names && names.length && pkg !== 'pkyolo' && !names.includes('config.json')) {
       const use = names.map(n => files.find(f => f.name === n && f.size)).filter(Boolean), miss = names.filter(n => !use.some(f => f.name === n));
-      return {use, skip: files.filter(f => !use.includes(f)), errors: miss.length ? ['Falta ' + miss.join(' e ') + ' (com este nome exacto)'] : []};
+      return {use, skip: files.filter(f => !use.includes(f)), errors: miss.length ? ['Falta ' + (miss.length > 4 ? miss.slice(0, 3).join(', ') + ` e mais ${miss.length - 3}` : miss.join(' e ')) + (pkg === 'pkgenimg' ? '. Escolhe a pasta do modelo tal como vem do Hugging Face' : ' (com este nome exacto)')] : []};
     }
     if (pkg === 'pkyolo') {   // um só ficheiro .pt da Ultralytics
       const pt = files.filter(f => /^[A-Za-z0-9_][A-Za-z0-9_.-]{0,100}\.pt$/.test(f.name) && f.size);
@@ -57,8 +61,8 @@
     const gpu = s => ((s.modelrt || {}).gpus || []).length ? '' : ' <span class="text-warning-emphasis">(sem GPU reportada)</span>';
     const mb = A.modal('Activar ' + o.title, `
       ${man ? `<div class="mb-3"><label class="form-label fw-semibold" for="msFiles">1. Ficheiros do modelo</label>
-        <input type="file" class="form-control form-control-sm" id="msFiles" multiple>
-        <div class="ai-meta mt-1">${pkg === 'pkyolo' ? 'Escolhe o ficheiro <code>.pt</code> de detecção da Ultralytics.' : !names.includes('config.json') ? `Escolhe ${names.map(n => `<code>${esc(n)}</code>`).join(' e ')}. ${esc(man.description || '')}` : `Escolhe todos os ficheiros da pasta do modelo (formato Hugging Face): ${['pkdino', 'pkrtdetr'].includes(pkg) ? '<code>config.json</code>, <code>preprocessor_config.json</code> e <code>model.safetensors</code>' : '<code>config.json</code>, <code>model.safetensors</code>, <code>preprocessor_config.json</code> e os do tokenizer'}.`}
+        <input type="file" class="form-control form-control-sm" id="msFiles" multiple ${pkg === 'pkgenimg' ? 'webkitdirectory' : ''}>
+        <div class="ai-meta mt-1">${pkg === 'pkyolo' ? 'Escolhe o ficheiro <code>.pt</code> de detecção da Ultralytics.' : pkg === 'pkgenimg' ? `Escolhe a pasta do modelo, tal como vem do Hugging Face (com <code>transformer</code>, <code>text_encoder</code>, <code>vae</code>…). ${esc(man.description)} São ${man.id.startsWith('qwen') ? 'cerca de 58 GB' : 'cerca de 16 GB'}: usa uma ligação por cabo e deixa a página aberta.` : !names.includes('config.json') ? `Escolhe ${names.map(n => `<code>${esc(n)}</code>`).join(' e ')}. ${esc(man.description || '')}` : `Escolhe todos os ficheiros da pasta do modelo (formato Hugging Face): ${['pkdino', 'pkrtdetr'].includes(pkg) ? '<code>config.json</code>, <code>preprocessor_config.json</code> e <code>model.safetensors</code>' : '<code>config.json</code>, <code>model.safetensors</code>, <code>preprocessor_config.json</code> e os do tokenizer'}.`}
           ${/^https:\/\//.test(man.source.url || '') ? `Obtém-nos em <a href="${esc(man.source.url)}" target="_blank" rel="noopener noreferrer">${esc(man.source.url.replace('https://', ''))}</a>.` : ''}</div>
         <div id="msPick" class="small mt-1"></div></div>` : ''}
       <div class="mb-3"><div class="fw-semibold small">${man ? '2. ' : ''}Servidores onde fica disponível</div>
@@ -72,17 +76,18 @@
     const [inp, pk, go, msg, list, licC, loadC] = ['#msFiles', '#msPick', '#msGo', '#msMsg', '#msList', '#msLic', '#msLoad'].map(s => mb.querySelector(s));
     const boxes = [...mb.querySelectorAll('[data-srv]')];
     const say = (t, bad) => { msg.className = 'small ' + (bad ? 'text-danger' : 'ai-meta'); msg.textContent = t; };
+    const chosen = () => pkg === 'pkgenimg' ? fromFolder([...inp.files]) : [...inp.files];
     if (inp) inp.onchange = () => {
-      const p = pick([...inp.files], pkg, names), cfg = p.use.find(f => f.name === 'config.json');
+      const p = pick(chosen(), pkg, names), cfg = p.use.find(f => f.name === 'config.json');
       showPick(p);
       checkType(p.use, man).then(t => { if (t && [...inp.files].includes(cfg)) { p.errors.unshift(t); showPick(p); } });
     };
     const showPick = p => {
       pk.innerHTML = !inp.files.length ? '' : p.errors.length ? `<ul class="text-danger mb-0">${p.errors.map(e => `<li>${esc(e)}</li>`).join('')}</ul>`
-        : `<span class="text-success"><i class="bi bi-check-circle"></i> ${p.use.length} ficheiros, ${fmtB(p.use.reduce((n, f) => n + f.size, 0))}</span>${p.skip.length ? ` <span class="ai-meta">· não são precisos: ${esc(p.skip.map(f => f.name).join(', '))}</span>` : ''}`;
+        : `<span class="text-success"><i class="bi bi-check-circle"></i> ${p.use.length} ficheiros, ${fmtB(p.use.reduce((n, f) => n + f.size, 0))}</span>${p.skip.length ? ` <span class="ai-meta">· não são precisos: ${esc(p.skip.slice(0, 6).map(f => f.name).join(', '))}${p.skip.length > 6 ? ` e mais ${p.skip.length - 6}` : ''}</span>` : ''}`;
     };
     go.onclick = async () => {
-      const ids = boxes.filter(b => b.checked).map(b => +b.dataset.srv), p = man ? pick([...inp.files], pkg) : null;
+      const ids = boxes.filter(b => b.checked).map(b => +b.dataset.srv), p = man ? pick(chosen(), pkg, names) : null;
       if (man && !inp.files.length) return say('Escolhe os ficheiros do modelo.', true);
       if (p && p.errors.length) return say(p.errors[0] + '.', true);
       const t = p && await checkType(p.use, man);

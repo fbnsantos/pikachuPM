@@ -129,11 +129,11 @@ old("$T/a");
 $d = ai_su_deps($pdo, 1, true);
 $pub = '';
 try {
-    foreach (['pkdino', 'pksam3', 'pkgrounding', 'pkyolo', 'pkrtdetr', 'pklibre', 'pkh2detr', 'pkactive', 'pkedge'] as $p) { $d['publish_package']($p); $d['publish_package']($p); }
-    foreach (['python-venv', 'pillow', 'hf-transformers', 'pytorch-cuda', 'dinov3', 'sam3', 'groundingdino', 'ultralytics', 'rtdetr', 'lwdetr', 'effdet', 'h2detr', 'libreyolo', 'edge-export', 'edge-runtime'] as $r) { $d['publish_recipe']($r); $x = $d['publish_recipe']($r); if ($x['id'] !== $r) $pub = "$r trocada"; }
+    foreach (['pkdino', 'pksam3', 'pkgrounding', 'pkyolo', 'pkrtdetr', 'pklibre', 'pkh2detr', 'pkactive', 'pkedge', 'pkgenimg'] as $p) { $d['publish_package']($p); $d['publish_package']($p); }
+    foreach (['python-venv', 'pillow', 'hf-transformers', 'pytorch-cuda', 'dinov3', 'sam3', 'groundingdino', 'ultralytics', 'rtdetr', 'lwdetr', 'effdet', 'h2detr', 'libreyolo', 'edge-export', 'edge-runtime', 'genimg'] as $r) { $d['publish_recipe']($r); $x = $d['publish_recipe']($r); if ($x['id'] !== $r) $pub = "$r trocada"; }
 } catch (Throwable $e) { $pub = $e->getMessage(); }
-ok($pub === '', 'pacotes e receitas do DINOv3, SAM 3, Grounding DINO, YOLO, RT-DETR, LibreYOLO, H2-DETR e Teacher–Student passam em todas as verificações' . ($pub ? ": $pub" : ''));
-ok((int)$pdo->query("SELECT COUNT(*) FROM aiimg_packages WHERE status='approved' AND approved_by=1")->fetchColumn() === 9 && (int)$pdo->query("SELECT COUNT(*) FROM aiimg_recipes")->fetchColumn() === 15, 'publicados uma só vez, os pacotes já aprovados');
+ok($pub === '', 'pacotes e receitas do DINOv3, SAM 3, Grounding DINO, YOLO, RT-DETR, LibreYOLO, H2-DETR, Teacher–Student e imagens sintéticas passam em todas as verificações' . ($pub ? ": $pub" : ''));
+ok((int)$pdo->query("SELECT COUNT(*) FROM aiimg_packages WHERE status='approved' AND approved_by=1")->fetchColumn() === 10 && (int)$pdo->query("SELECT COUNT(*) FROM aiimg_recipes")->fetchColumn() === 16, 'publicados uma só vez, os pacotes já aprovados');
 $bad = array_filter($pdo->query("SELECT manifest, signature FROM aiimg_recipes UNION ALL SELECT manifest, signature FROM aiimg_packages")->fetchAll(), fn($r) => !sodium_crypto_sign_verify_detached(base64_decode($r['signature']), $r['manifest'], sodium_crypto_sign_publickey_from_secretkey(substr(ai_keypair(), 0, 64))));
 ok(!$bad, 'todos com assinatura válida');
 $t = $d['S']['pkg']('pksam3');

@@ -778,6 +778,25 @@ As duas podem juntar-se no mesmo treino e ficam registadas em separado (`sources
 - **Permissões**: «anotar» no projecto e, para usar um servidor, as regras do Model Runtime (dono, administrador, gestor ou investigador). Só modelos aprovados. «Instalar» no servidor escolhido usa `mr_cmd install` (dono ou administrador).
 - **Testes**: `test_detect.php`, `ui/annotation_detect.test.js`.
 
+### 4.36 Imagens sintéticas (PK schema 39, pacote `pkgenimg`)
+
+`api/aiimage_genimg.php` (`gi_*`, tabelas `aiimg_gi_runs|images`), página `synthetic.js`, plugin `pkgenimg.batch` e receita `genimg` (ambiente próprio `pk-genimg`, para o diffusers não mexer nas versões dos outros modelos). Altera imagens de treino com uma instrução escrita, com modelos abertos que correm nos servidores próprios: sem serviço externo, sem custo por imagem e, depois de instalado, sem internet (`local_files_only`).
+
+| Modelo | Licença | Pesos | Passos | VRAM reservada (normal / a poupar) |
+|---|---|---|---|---|
+| FLUX.2 klein 4B (por omissão) | Apache-2.0 (só a 4B; as 9B e «dev» são não comerciais) | 16 GB | 4 | 21 / 14 GB |
+| Qwen-Image-Edit 2511 | Apache-2.0 | 58 GB | 40, a 4 bits (bitsandbytes) | 24 / 18 GB |
+
+As reservas de VRAM são estimativas a partir do tamanho dos pesos: **por medir** numa GPU real. «A poupar» usa `enable_model_cpu_offload` (um componente de cada vez na GPU); o plugin também o faz sozinho se não houver memória livre que chegue.
+
+- **Fluxo**: `gi_run` cria a tarefa (requisitos `models: ["id:versão"]` e VRAM; mais de 8 imagens exige `confirm`) → o servidor grava `ai-derived/genimg/<uuid>/out/` (`images/`, `thumbs/`, `before/`, `results-NNNNN.jsonl`, `run.json`), com retoma por fragmentos → `gi_results` valida e mostra antes/depois → uma pessoa escolhe → `gi_accept` copia dentro do MinIO para `ai-raw`, junta à colecção «Sintéticas — <dataset>» e à versão em trabalho.
+- **Só treino**. Parte-se só de imagens de treino ou sem split, que não sejam de teste em nenhuma versão do dataset nem já sintéticas. Uma sintética segue o split do original: `ai_gi_guard` corre depois de cada alteração de splits (acrescentar, mudar, divisão automática, importação) e `ai_gi_gate` recusa publicar, sem forma de aceitar, se alguma estiver em validação/teste ou tiver lá o original. `gi_fix` retira as que estão em conflito. Na divisão automática não contam para as proporções.
+- **Proveniência**: `meta` do item `{synthetic, parent, model, prompt, seed, run}`, os campos de grupo do original (campanha, local, data…) e «Synthetic image (AI-generated)» no EXIF.
+- **As anotações do original não se copiam**: a edição pode mover ou apagar objectos. A imagem entra por anotar.
+- **Pesos com subpastas**: `ms_version` e `mr_upload_start` aceitam nomes com até 3 subpastas, como o manifesto; em Models escolhe-se a pasta inteira e só seguem os ficheiros da lista. Em alternativa, pasta em `data/models/_import/` do servidor e «Importar pesos…».
+- **Limites**: imagens RGB de 8 bits; até 2000 de partida e 4000 geradas por pedido; não há nó de Pipelines nem ferramenta do AI Assistant.
+- **Testes**: `test_genimg.py` (plugin com modelo simulado e diffusers simulado), `test_genimg.php` (regras, com o plugin real), `ui/synthetic.test.js`, `ui/models.test.js` (envio da pasta). Os modelos reais só se provam num servidor com GPU.
+
 ## 6. Ficheiros no servidor de IA
 
 | Caminho | Conteúdo |
@@ -937,4 +956,5 @@ Custo: leitura de 3–4 ficheiros pequenos de `/proc` + um JSON de ≤ ~7 KB (< 
 | `tests/aiimage/ui/models.test.js` | página Models: «Enviar pesos e activar» (envio por partes, retoma, licença, andamento; `ms_*` simulado) |
 | `tests/aiimage/ui/assistant.test.js` | página AI Assistant (conversa, correcções, progresso, decisão de propostas, confirmações, leitora) sobre o backend real; o teste faz de motor |
 | `tests/aiimage/test_grounding.php` | regras puras de `aiimage_grounding.php` (frases, sanitização das caixas, caixas → prompts do SAM 3) |
+| `tests/aiimage/test_genimg.py` + `test_genimg.php` e `ui/synthetic.test.js` | imagens sintéticas: lote com retoma e argumentos de cada modelo (simulados), permissões, resultados hostis do servidor, e prova de que nenhuma chega a validação/teste por nenhum caminho | — |
 | `tests/aiimage/run_all.sh` | lint + todos os anteriores excepto o harness (o da API é saltado, código 77, sem BD) | — |

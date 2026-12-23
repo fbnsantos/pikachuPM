@@ -69,6 +69,7 @@ Arquitectura e contratos: [AIIMAGE_ARCHITECTURE.md](AIIMAGE_ARCHITECTURE.md). Es
 | Annotation Studio — 3.ª versão | revisão (validar/rejeitar) no estúdio; esquema de pontos-chave (nomes, esqueleto) na ontologia; máscara → polígono; ferramentas assistidas por modelos (opcionais, nos servidores remotos) | Annotation Studio |
 | Models | registo de modelos, versões, métricas, pesos | Storage |
 | Pipelines — 2.ª versão | ramos condicionais, repetir um nó por cada dataset ou modelo, avisar quando uma execução falha ou espera por alguém | Pipelines (1.ª versão implementada: `AIIMAGE_ARCHITECTURE.md` §4.34) |
+| Imagens sintéticas — 2.ª versão | nó de Pipelines, propor anotações nas sintéticas com um modelo guardado, medir o ganho no treino com e sem elas | Imagens sintéticas (1.ª versão implementada: `AIIMAGE_ARCHITECTURE.md` §4.36) |
 | Settings | preferências da aplicação | — |
 
 ### Próximos passos técnicos

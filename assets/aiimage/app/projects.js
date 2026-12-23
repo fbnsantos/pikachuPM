@@ -16,7 +16,7 @@
     'collection.create': 'criou a colecção', 'collection.update': 'alterou a colecção', 'collection.import': 'importou originais para a colecção', 'collection.meta': 'alterou o agrupamento na colecção',
     'collection.remove': 'retirou imagens da colecção', 'collection.delete': 'apagou a colecção', 'dataset.create': 'criou o dataset', 'dataset.update': 'alterou o dataset', 'dataset.draft': 'criou uma versão de trabalho de',
     'dataset.discard': 'descartou a versão de trabalho de', 'dataset.add': 'acrescentou imagens a', 'dataset.remove': 'retirou imagens de', 'dataset.split': 'mudou splits em',
-    'dataset.autosplit': 'dividiu automaticamente', 'dataset.publish': 'publicou uma versão de', 'dataset.delete': 'apagou o dataset',
+    'genimg.run': 'pediu imagens sintéticas para', 'genimg.accept': 'acrescentou imagens sintéticas a', 'dataset.autosplit': 'dividiu automaticamente', 'dataset.publish': 'publicou uma versão de', 'dataset.delete': 'apagou o dataset',
     'annotation.put': 'gravou anotações em', 'annotation.review': 'reviu anotações de',
     'io.import': 'criou uma importação', 'io.apply': 'aplicou uma importação', 'io.export': 'criou uma exportação de',
     'ontology.create': 'criou a ontologia', 'ontology.update': 'alterou a ontologia', 'mapping.create': 'criou a correspondência', 'mapping.decide': 'decidiu correspondências em',
@@ -79,7 +79,9 @@
           <kbd>C</kbd> «completa» (todos os objectos marcados), <kbd>E</kbd> «sem objectos» (imagem vazia verificada), <kbd>?</kbd> todos os atalhos.
           Grava sozinho; se a rede falhar fica uma cópia no browser para recuperar. Se outra pessoa gravou a mesma imagem entretanto, aparece um aviso em vez de se sobrepor.</div>`)}
       ${step(7, 'Rever e publicar', `Quem tem o papel de revisão valida ou rejeita as anotações; quando a versão estiver pronta, no dataset → <b>Publicar</b> (fica imutável e pode ser exportada ou usada em treino).
-        Para continuar a anotar depois, cria uma nova versão de trabalho a partir da publicada.`)}`, 'lg');
+        Para continuar a anotar depois, cria uma nova versão de trabalho a partir da publicada.`)}
+      ${step(8, 'Mais variedade no treino (opcional)', `<a href="#/synthetic">Imagens sintéticas</a>: escreve o que mudar (chuva, outra luz, nevoeiro) e <b>Experimentar em 4 imagens</b>. Se o resultado servir, gera o lote, escolhe as boas e
+        <b>Acrescentar ao treino</b>. Só podem ser usadas em treino e entram por anotar. Um administrador activa antes o modelo em <a href="#/models">Models</a> → <b>Enviar pesos e activar</b> → <b>Edição de imagens</b> (corre nos vossos servidores, sem custos por imagem).`)}`, 'lg');
     mb.onclick = ev => { if (ev.target.closest('a[href^="#/"]')) A.closeModal(); };
   }
 

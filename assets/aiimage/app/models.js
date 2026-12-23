@@ -118,7 +118,7 @@
     return `${D.is_admin ? `<div class="mb-3"><div class="btn-group btn-group-sm me-1"><button class="btn btn-success dropdown-toggle" data-bs-toggle="dropdown" id="mrUp"><i class="bi bi-cloud-upload"></i> Enviar pesos e activar</button>
           <ul class="dropdown-menu" style="max-height:70vh;overflow-y:auto">${DINO.map((d, i) => `<li><a class="dropdown-item" href="#" data-upw="${i}">DINOv3 ${esc(d.name)}</a></li>`).join('')}<li><hr class="dropdown-divider"></li>
             <li><a class="dropdown-item" href="#" data-sam="up">SAM 3</a></li><li><a class="dropdown-item" href="#" data-gd="up">Grounding DINO</a></li><li><hr class="dropdown-divider"></li>
-            ${BASES.map((b, i) => `${i && BASES[i - 1][3] === b[3] ? '' : `<li><h6 class="dropdown-header">Modelos base para treinar: ${esc(b[3])}</h6></li>`}<li><a class="dropdown-item" href="#" data-trb="${i}">${esc(b[2])}</a></li>`).join('')}<li><hr class="dropdown-divider"></li>
+            ${BASES.map((b, i) => `${i && BASES[i - 1][3] === b[3] ? '' : `<li><h6 class="dropdown-header">${b[0] === 'pkgenimg' ? '' : 'Modelos base para treinar: '}${esc(b[3])}</h6></li>`}<li><a class="dropdown-item" href="#" data-trb="${i}">${esc(b[2])}</a></li>`).join('')}<li><hr class="dropdown-divider"></li>
             <li><a class="dropdown-item" href="#" data-upw="x">Outro modelo (só envia os pesos)</a></li></ul></div>
         <button class="btn btn-sm btn-outline-primary" id="mrNew"><i class="bi bi-plus-lg"></i> Novo modelo</button>
         <div class="btn-group btn-group-sm ms-1"><button class="btn btn-outline-primary dropdown-toggle" data-bs-toggle="dropdown"><i class="bi bi-stars"></i> Novo modelo DINOv3</button>
@@ -405,7 +405,9 @@
     ['pkrtdetr', 'rtdetr-v2-r18vd', 'RT-DETRv2 R18vd (Apache-2.0)', 'RT-DETR, LW-DETR e EfficientDet'],
     ['pkrtdetr', 'lw-detr-tiny', 'LW-DETR tiny (Apache-2.0)', 'RT-DETR, LW-DETR e EfficientDet'],
     ['pkrtdetr', 'efficientdet-lite0', 'EfficientDet-Lite0 (Apache-2.0)', 'RT-DETR, LW-DETR e EfficientDet'],
-    ['pkh2detr', 'h2-detr-s', 'H2-DETR small (uso não comercial)', 'H2-DETR']
+    ['pkh2detr', 'h2-detr-s', 'H2-DETR small (uso não comercial)', 'H2-DETR'],
+    ['pkgenimg', 'flux2-klein-4b', 'FLUX.2 klein 4B (Apache-2.0)', 'Edição de imagens (Imagens sintéticas)'],
+    ['pkgenimg', 'qwen-image-edit-2511', 'Qwen-Image-Edit 2511 (Apache-2.0)', 'Edição de imagens (Imagens sintéticas)']
   ];
   async function trainBase(i) {
     const [p, f, t] = BASES[i];

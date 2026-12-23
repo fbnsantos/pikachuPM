@@ -1,0 +1,326 @@
+{
+ "id": "qwen-image-edit-2511",
+ "version": "1.0",
+ "name": "Qwen-Image-Edit 2511",
+ "description": "Edição de imagens por instrução, mais lenta (40 passos), carregada a 4 bits para caber numa GPU de 24 GB (VRAM por medir).",
+ "license": {
+  "spdx": "Apache-2.0",
+  "url": "https://huggingface.co/Qwen/Qwen-Image-Edit-2511",
+  "commercial": true
+ },
+ "source": {
+  "kind": "huggingface",
+  "url": "https://huggingface.co/Qwen/Qwen-Image-Edit-2511",
+  "ref": "Qwen/Qwen-Image-Edit-2511",
+  "citation": "Qwen Team, Qwen-Image"
+ },
+ "weights": [
+  {
+   "name": "model_index.json",
+   "sha256": "<sha256>",
+   "size": 0,
+   "ref": "ai-models/models/qwen-image-edit-2511/1.0/model_index.json"
+  },
+  {
+   "name": "processor/added_tokens.json",
+   "sha256": "<sha256>",
+   "size": 0,
+   "ref": "ai-models/models/qwen-image-edit-2511/1.0/processor/added_tokens.json"
+  },
+  {
+   "name": "processor/chat_template.jinja",
+   "sha256": "<sha256>",
+   "size": 0,
+   "ref": "ai-models/models/qwen-image-edit-2511/1.0/processor/chat_template.jinja"
+  },
+  {
+   "name": "processor/merges.txt",
+   "sha256": "<sha256>",
+   "size": 0,
+   "ref": "ai-models/models/qwen-image-edit-2511/1.0/processor/merges.txt"
+  },
+  {
+   "name": "processor/preprocessor_config.json",
+   "sha256": "<sha256>",
+   "size": 0,
+   "ref": "ai-models/models/qwen-image-edit-2511/1.0/processor/preprocessor_config.json"
+  },
+  {
+   "name": "processor/special_tokens_map.json",
+   "sha256": "<sha256>",
+   "size": 0,
+   "ref": "ai-models/models/qwen-image-edit-2511/1.0/processor/special_tokens_map.json"
+  },
+  {
+   "name": "processor/tokenizer.json",
+   "sha256": "<sha256>",
+   "size": 0,
+   "ref": "ai-models/models/qwen-image-edit-2511/1.0/processor/tokenizer.json"
+  },
+  {
+   "name": "processor/tokenizer_config.json",
+   "sha256": "<sha256>",
+   "size": 0,
+   "ref": "ai-models/models/qwen-image-edit-2511/1.0/processor/tokenizer_config.json"
+  },
+  {
+   "name": "processor/video_preprocessor_config.json",
+   "sha256": "<sha256>",
+   "size": 0,
+   "ref": "ai-models/models/qwen-image-edit-2511/1.0/processor/video_preprocessor_config.json"
+  },
+  {
+   "name": "processor/vocab.json",
+   "sha256": "<sha256>",
+   "size": 0,
+   "ref": "ai-models/models/qwen-image-edit-2511/1.0/processor/vocab.json"
+  },
+  {
+   "name": "scheduler/scheduler_config.json",
+   "sha256": "<sha256>",
+   "size": 0,
+   "ref": "ai-models/models/qwen-image-edit-2511/1.0/scheduler/scheduler_config.json"
+  },
+  {
+   "name": "text_encoder/config.json",
+   "sha256": "<sha256>",
+   "size": 0,
+   "ref": "ai-models/models/qwen-image-edit-2511/1.0/text_encoder/config.json"
+  },
+  {
+   "name": "text_encoder/generation_config.json",
+   "sha256": "<sha256>",
+   "size": 0,
+   "ref": "ai-models/models/qwen-image-edit-2511/1.0/text_encoder/generation_config.json"
+  },
+  {
+   "name": "text_encoder/model-00001-of-00004.safetensors",
+   "sha256": "<sha256>",
+   "size": 0,
+   "ref": "ai-models/models/qwen-image-edit-2511/1.0/text_encoder/model-00001-of-00004.safetensors"
+  },
+  {
+   "name": "text_encoder/model-00002-of-00004.safetensors",
+   "sha256": "<sha256>",
+   "size": 0,
+   "ref": "ai-models/models/qwen-image-edit-2511/1.0/text_encoder/model-00002-of-00004.safetensors"
+  },
+  {
+   "name": "text_encoder/model-00003-of-00004.safetensors",
+   "sha256": "<sha256>",
+   "size": 0,
+   "ref": "ai-models/models/qwen-image-edit-2511/1.0/text_encoder/model-00003-of-00004.safetensors"
+  },
+  {
+   "name": "text_encoder/model-00004-of-00004.safetensors",
+   "sha256": "<sha256>",
+   "size": 0,
+   "ref": "ai-models/models/qwen-image-edit-2511/1.0/text_encoder/model-00004-of-00004.safetensors"
+  },
+  {
+   "name": "text_encoder/model.safetensors.index.json",
+   "sha256": "<sha256>",
+   "size": 0,
+   "ref": "ai-models/models/qwen-image-edit-2511/1.0/text_encoder/model.safetensors.index.json"
+  },
+  {
+   "name": "tokenizer/added_tokens.json",
+   "sha256": "<sha256>",
+   "size": 0,
+   "ref": "ai-models/models/qwen-image-edit-2511/1.0/tokenizer/added_tokens.json"
+  },
+  {
+   "name": "tokenizer/chat_template.jinja",
+   "sha256": "<sha256>",
+   "size": 0,
+   "ref": "ai-models/models/qwen-image-edit-2511/1.0/tokenizer/chat_template.jinja"
+  },
+  {
+   "name": "tokenizer/merges.txt",
+   "sha256": "<sha256>",
+   "size": 0,
+   "ref": "ai-models/models/qwen-image-edit-2511/1.0/tokenizer/merges.txt"
+  },
+  {
+   "name": "tokenizer/special_tokens_map.json",
+   "sha256": "<sha256>",
+   "size": 0,
+   "ref": "ai-models/models/qwen-image-edit-2511/1.0/tokenizer/special_tokens_map.json"
+  },
+  {
+   "name": "tokenizer/tokenizer_config.json",
+   "sha256": "<sha256>",
+   "size": 0,
+   "ref": "ai-models/models/qwen-image-edit-2511/1.0/tokenizer/tokenizer_config.json"
+  },
+  {
+   "name": "tokenizer/vocab.json",
+   "sha256": "<sha256>",
+   "size": 0,
+   "ref": "ai-models/models/qwen-image-edit-2511/1.0/tokenizer/vocab.json"
+  },
+  {
+   "name": "transformer/config.json",
+   "sha256": "<sha256>",
+   "size": 0,
+   "ref": "ai-models/models/qwen-image-edit-2511/1.0/transformer/config.json"
+  },
+  {
+   "name": "transformer/diffusion_pytorch_model-00001-of-00005.safetensors",
+   "sha256": "<sha256>",
+   "size": 0,
+   "ref": "ai-models/models/qwen-image-edit-2511/1.0/transformer/diffusion_pytorch_model-00001-of-00005.safetensors"
+  },
+  {
+   "name": "transformer/diffusion_pytorch_model-00002-of-00005.safetensors",
+   "sha256": "<sha256>",
+   "size": 0,
+   "ref": "ai-models/models/qwen-image-edit-2511/1.0/transformer/diffusion_pytorch_model-00002-of-00005.safetensors"
+  },
+  {
+   "name": "transformer/diffusion_pytorch_model-00003-of-00005.safetensors",
+   "sha256": "<sha256>",
+   "size": 0,
+   "ref": "ai-models/models/qwen-image-edit-2511/1.0/transformer/diffusion_pytorch_model-00003-of-00005.safetensors"
+  },
+  {
+   "name": "transformer/diffusion_pytorch_model-00004-of-00005.safetensors",
+   "sha256": "<sha256>",
+   "size": 0,
+   "ref": "ai-models/models/qwen-image-edit-2511/1.0/transformer/diffusion_pytorch_model-00004-of-00005.safetensors"
+  },
+  {
+   "name": "transformer/diffusion_pytorch_model-00005-of-00005.safetensors",
+   "sha256": "<sha256>",
+   "size": 0,
+   "ref": "ai-models/models/qwen-image-edit-2511/1.0/transformer/diffusion_pytorch_model-00005-of-00005.safetensors"
+  },
+  {
+   "name": "transformer/diffusion_pytorch_model.safetensors.index.json",
+   "sha256": "<sha256>",
+   "size": 0,
+   "ref": "ai-models/models/qwen-image-edit-2511/1.0/transformer/diffusion_pytorch_model.safetensors.index.json"
+  },
+  {
+   "name": "vae/config.json",
+   "sha256": "<sha256>",
+   "size": 0,
+   "ref": "ai-models/models/qwen-image-edit-2511/1.0/vae/config.json"
+  },
+  {
+   "name": "vae/diffusion_pytorch_model.safetensors",
+   "sha256": "<sha256>",
+   "size": 0,
+   "ref": "ai-models/models/qwen-image-edit-2511/1.0/vae/diffusion_pytorch_model.safetensors"
+  }
+ ],
+ "entry": {
+  "package": "pkgenimg",
+  "module": "adapters",
+  "class": "ImageEdit"
+ },
+ "runtime": {
+  "type": "venv",
+  "venv": {
+   "name": "pk-genimg"
+  }
+ },
+ "dependencies": {
+  "python": ">=3.10",
+  "packages": [
+   "torch>=2.6",
+   "diffusers>=0.37",
+   "transformers>=4.51",
+   "Pillow>=9.1"
+  ],
+  "recipe": "genimg"
+ },
+ "requirements": {
+  "gpu": true,
+  "gpu_count": 1,
+  "vram_mb": 18432,
+  "ram_mb": 32768
+ },
+ "tasks": [
+  "other"
+ ],
+ "io": {
+  "other": {
+   "input": {
+    "type": "object",
+    "required": [
+     "image",
+     "prompt"
+    ],
+    "properties": {
+     "image": {
+      "type": "image"
+     },
+     "prompt": {
+      "type": "string",
+      "max_len": 2000
+     },
+     "seed": {
+      "type": "integer",
+      "min": 0,
+      "max": 2147483646
+     }
+    }
+   },
+   "output": {
+    "type": "object",
+    "required": [
+     "width",
+     "height"
+    ],
+    "properties": {
+     "preview_jpeg_b64": {
+      "type": "string",
+      "max_len": 190000
+     },
+     "width": {
+      "type": "integer"
+     },
+     "height": {
+      "type": "integer"
+     }
+    }
+   }
+  }
+ },
+ "params": {
+  "type": "object",
+  "properties": {
+   "backend": {
+    "type": "enum",
+    "values": [
+     "diffusers"
+    ],
+    "default": "diffusers"
+   },
+   "quant": {
+    "type": "enum",
+    "values": [
+     "none",
+     "4bit"
+    ],
+    "default": "4bit"
+   },
+   "max_mp": {
+    "type": "number",
+    "min": 0.25,
+    "max": 4,
+    "default": 1
+   },
+   "offload": {
+    "type": "boolean",
+    "default": true
+   }
+  }
+ },
+ "policy": {
+  "idle_unload_s": 300,
+  "keep_loaded": false,
+  "max_concurrency": 1
+ }
+}

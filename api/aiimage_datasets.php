@@ -858,6 +858,7 @@ function ai_ds_api(PDO $pdo, string $action, string $method, int $uid, bool $isA
         $st = $pdo->prepare($sql);
         $st->execute($args);
         $n = $st->rowCount();
+        if (function_exists('ai_gi_guard')) ai_gi_guard($pdo, $vid);   // imagens sintéticas: só em treino
         ai_pj_audit($pdo, $uid, (int)$c['d']['project_id'], 'dataset.add', "dataset:{$c['id']}", ['name' => $c['d']['name'], 'items' => $n] + $what);
         return ['ok' => true, 'added' => $n, 'counts' => ai_ds_counts($pdo, $vid)];
     }
@@ -881,9 +882,10 @@ function ai_ds_api(PDO $pdo, string $action, string $method, int $uid, bool $isA
             $st->execute(array_merge([$vid], $sa, $args));
         }
         $n = $st->rowCount();
+        $syn = function_exists('ai_gi_guard') ? ai_gi_guard($pdo, $vid) : 0;
         ai_pj_audit($pdo, $uid, (int)$c['d']['project_id'], $action === 'ds_split_set' ? 'dataset.split' : 'dataset.remove', "dataset:{$c['id']}",
                     ['name' => $c['d']['name'], 'items' => $n] + ($action === 'ds_split_set' ? ['to' => $in['to']] : []));
-        return ['ok' => true, 'changed' => $n, 'counts' => ai_ds_counts($pdo, $vid)];
+        return ['ok' => true, 'changed' => $n, 'synthetic' => $syn, 'counts' => ai_ds_counts($pdo, $vid)];
     }
     case 'ds_split_auto': {   // grupos inteiros no mesmo split (evita fugas entre treino/validação/teste)
         $c = ai_ds_version_ctx($pdo, (int)($in['version_id'] ?? 0), $uid, $isAdmin);
@@ -900,7 +902,9 @@ function ai_ds_api(PDO $pdo, string $action, string $method, int $uid, bool $isA
         $st = $pdo->prepare("SELECT m.item_id, m.split, i.sha256$cols FROM aiimg_ds_members m JOIN aiimg_items i ON i.id=m.item_id WHERE m.version_id=?");
         $st->execute([$vid]);
         $items = $fixed = [];
+        $syn = function_exists('ai_gi_members') ? ai_gi_members($pdo, $vid) : [];   // as sintéticas não entram na divisão: seguem o original (ai_gi_guard)
         foreach ($st->fetchAll(PDO::FETCH_ASSOC) as $r) {
+            if (isset($syn[(int)$r['item_id']])) continue;
             $parts = array_map(fn($k) => $r[$k], $gb);
             // um campo vazio é mais um valor da combinação; sem nenhum valor (ou sem agrupamento) a chave é a própria
             // imagem — imagens iguais (mesmo SHA-256) ficam sempre juntas
@@ -909,6 +913,7 @@ function ai_ds_api(PDO $pdo, string $action, string $method, int $uid, bool $isA
             $items[(int)$r['item_id']] = $key;
         }
         $plan = ai_ds_auto_split($items, $ratios, $seed, $fixed);
+        foreach ($syn as $id => $m) if ($m['src'] === null) $plan[$id] = 'train';
         $by = [];
         foreach ($plan as $id => $s) $by[$s][] = $id;
         $pdo->beginTransaction();
@@ -919,6 +924,7 @@ function ai_ds_api(PDO $pdo, string $action, string $method, int $uid, bool $isA
         $missing = 0;
         if ($gb) foreach ($items as $k) if (str_starts_with($k, 'sha:')) $missing++;
         ai_pj_audit($pdo, $uid, (int)$c['d']['project_id'], 'dataset.autosplit', "dataset:{$c['id']}", ['name' => $c['d']['name'], 'items' => count($plan), 'group_by' => $gb] + $cfg);
+        if ($syn) ai_gi_guard($pdo, $vid);
         $pdo->commit();
         return ['ok' => true, 'assigned' => count($plan), 'without_group' => $missing, 'counts' => ai_ds_counts($pdo, $vid), 'leakage' => ai_ds_leakage($pdo, $vid, $gb)];
     }
@@ -931,6 +937,7 @@ function ai_ds_api(PDO $pdo, string $action, string $method, int $uid, bool $isA
         $d = $c['d'];
         $cnt = ai_ds_counts($pdo, $vid);
         if (!$cnt['total']) ai_pj_fail(409, 'A versão não tem imagens');
+        if (function_exists('ai_gi_gate')) ai_gi_gate($pdo, $vid);   // imagens sintéticas nunca em validação/teste, nem feitas a partir delas
         if ($cnt['none']) ai_pj_fail(409, "Há {$cnt['none']} imagem(ns) sem split: atribui treino/validação/teste (ou retira-as) antes de publicar");
         $gb = $v['group_by'] ? explode(',', $v['group_by']) : [];
         $leak = ai_ds_leakage($pdo, $vid, $gb);

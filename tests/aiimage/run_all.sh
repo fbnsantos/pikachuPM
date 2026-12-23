@@ -32,6 +32,9 @@ python3 -I tests/aiimage/test_grounding.py || rc=1
 php tests/aiimage/test_grounding.php || rc=1
 echo "== anotar com um modelo guardado (etiquetas → classes, o que já existe, permissões, só propostas; SQLite) =="
 php -l api/aiimage_detect.php >/dev/null && php tests/aiimage/test_detect.php || rc=1
+echo "== imagens sintéticas (pacote pkgenimg com modelo simulado; nunca em validação/teste, por nenhum caminho; SQLite) =="
+python3 -I tests/aiimage/test_genimg.py || rc=1
+php -l api/aiimage_genimg.php >/dev/null && php tests/aiimage/test_genimg.php || rc=1
 echo "== Agentic Labeling (motor real, PK real sobre SQLite, planos, limites, retoma, cancelamento, proveniência) =="
 php -l api/aiimage_agentic.php >/dev/null && php -l tests/aiimage/agentic_cli.php >/dev/null || rc=1
 python3 -I tests/aiimage/test_agentic.py || rc=1

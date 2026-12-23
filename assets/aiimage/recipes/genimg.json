@@ -1,0 +1,23 @@
+{
+  "id": "genimg",
+  "version": "1.0.0",
+  "title": "Edição de imagens (diffusers)",
+  "description": "Ambiente do pacote pkgenimg: diffusers, transformers e bitsandbytes (modelos a 4 bits). Usa um ambiente próprio (pk-genimg) para não mexer nas versões dos outros modelos. Para a GPU instala antes a receita PyTorch com CUDA no mesmo ambiente.",
+  "requires": {"python": "3.10", "min_free_mb": 4000},
+  "depends": [
+    {"recipe": "python-venv", "params": {"venv": "{venv}"}},
+    {"recipe": "pillow", "params": {"venv": "{venv}"}}
+  ],
+  "params": {"venv": {"type": "name", "default": "pk-genimg"}},
+  "privileged": false,
+  "operations": ["pip_install"],
+  "steps": [
+    {"id": "pip", "title": "diffusers, transformers e bitsandbytes", "op": "pip_install",
+     "args": {"venv": "{venv}", "packages": ["diffusers>=0.37,<1", "transformers>=4.51,<6", "accelerate>=1.0", "bitsandbytes>=0.45", "safetensors>=0.4"]}}
+  ],
+  "verify": [
+    {"title": "pacotes", "check": "pip_installed", "args": {"venv": "{venv}", "packages": ["diffusers>=0.37", "transformers>=4.51", "accelerate>=1.0", "bitsandbytes>=0.45"]}},
+    {"title": "import transformers", "check": "python_probe", "args": {"venv": "{venv}", "probe": "transformers"}}
+  ],
+  "recover": {"undo": ["pip_install"], "auto": false}
+}

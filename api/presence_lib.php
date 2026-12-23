@@ -39,3 +39,42 @@ function pk_presence_counts(PDO $pdo, ?int $now = null): array {
     } catch (Exception $e) { error_log('Logins falhados: ' . $e->getMessage()); }
     return ['online' => $n($now - PK_PRESENCE_ONLINE), 'sessions' => $n($now - PK_PRESENCE_SESSION), 'failed' => $failed];
 }
+
+function pk_presence_is_admin(PDO $pdo, int $uid): bool {
+    try {
+        $st = $pdo->prepare("SELECT COUNT(*) FROM admin_users WHERE user_id = ?");
+        $st->execute([$uid]);
+        return (int)$st->fetchColumn() > 0;
+    } catch (Exception $e) { return false; }   // sem a tabela ninguém é administrador
+}
+
+/** Quem está por trás de "ligados / autenticados": uma linha por utilizador, o sinal mais recente primeiro. */
+function pk_presence_users(PDO $pdo, ?int $now = null): array {
+    $now = $now ?? time();
+    $st = $pdo->prepare("SELECT p.user_id, MAX(t.username) AS username, MAX(t.full_name) AS full_name, MAX(p.last_seen) AS last_seen, COUNT(*) AS sessions
+        FROM user_presence p LEFT JOIN user_tokens t ON t.user_id = p.user_id
+        WHERE p.last_seen >= ? GROUP BY p.user_id ORDER BY MAX(p.last_seen) DESC, p.user_id");
+    $st->execute([$now - PK_PRESENCE_SESSION]);
+    return array_map(fn($r) => [
+        'name'     => trim((string)$r['full_name']) ?: ((string)$r['username'] ?: 'Utilizador ' . $r['user_id']),
+        'username' => (string)$r['username'],
+        'online'   => (int)$r['last_seen'] >= $now - PK_PRESENCE_ONLINE,
+        'ago'      => max(0, $now - (int)$r['last_seen']),
+        'sessions' => (int)$r['sessions'],
+    ], $st->fetchAll(PDO::FETCH_ASSOC));
+}
+
+/** Logins falhados das últimas 24 h, o mais recente primeiro. Só para administradores: tem IPs e o que foi escrito como nome. */
+function pk_presence_failed(PDO $pdo, int $max = 200): array {
+    $rows = $pdo->query("SELECT id, username, ip_address, success, UNIX_TIMESTAMP(attempted_at) AS ts FROM login_attempts
+        WHERE attempted_at > DATE_SUB(NOW(), INTERVAL 24 HOUR) ORDER BY id DESC")->fetchAll(PDO::FETCH_ASSOC);
+    $key = fn($u) => mb_strtolower(trim((string)$u));
+    $known = array_flip(array_map($key, $pdo->query("SELECT username FROM user_tokens")->fetchAll(PDO::FETCH_COLUMN)));   // comparado aqui: as tabelas podem ter collations diferentes
+    $in = $o = [];
+    foreach ($rows as $r) {
+        $k = $key($r['username']);
+        if ((int)$r['success']) { $in[$k] = true; continue; }
+        if (count($o) < $max) $o[] = ['username' => (string)$r['username'], 'ip' => (string)$r['ip_address'], 'at' => (int)$r['ts'], 'known' => isset($known[$k]), 'later_ok' => isset($in[$k])];
+    }
+    return $o;
+}

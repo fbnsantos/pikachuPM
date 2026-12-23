@@ -945,11 +945,11 @@ document.addEventListener('DOMContentLoaded', function() {
                 </a>
                 <?php if ($pk_presence): ?>
                 <span id="pk-presence" style="font-size:0.75em;opacity:0.85;white-space:nowrap">
-                    <span id="pk-pres-users" title="<?= $pk_presence['online'] ?> com o PK aberto agora · <?= $pk_presence['sessions'] ?> com sessão iniciada nas últimas 24 h">
+                    <span id="pk-pres-users" class="pk-pres-btn" role="button" tabindex="0" title="<?= $pk_presence['online'] ?> com o PK aberto agora · <?= $pk_presence['sessions'] ?> com sessão iniciada nas últimas 24 h · clica para ver quem">
                         <i class="bi bi-people-fill"></i> <b><?= $pk_presence['online'] ?></b> ligados / <b><?= $pk_presence['sessions'] ?></b> autenticados
                     </span>
                     &nbsp;·&nbsp;
-                    <span id="pk-pres-failed" title="Tentativas de login falhadas nas últimas 24 horas">
+                    <span id="pk-pres-failed" <?= pk_presence_is_admin($pdo_config, (int)$_SESSION['user_id']) ? 'class="pk-pres-btn" role="button" tabindex="0" title="Tentativas de login falhadas nas últimas 24 horas · clica para ver quem"' : 'title="Tentativas de login falhadas nas últimas 24 horas (só os administradores vêem quem)"' ?>>
                         <i class="bi bi-shield-exclamation"></i> <b><?= $pk_presence['failed'] ?? '–' ?></b> logins errados (24 h)
                     </span>
                 </span>
@@ -1977,6 +1977,68 @@ document.addEventListener('keydown', e => {
 })();
 </script>
 
+<!-- Presença: quem está ligado e quem falhou o login (clicar nos contadores do cabeçalho) -->
+<style>
+    .pk-pres-btn { cursor:pointer; border-bottom:1px dotted currentColor; }
+    .pk-pres-btn:hover, .pk-pres-btn:focus-visible { border-bottom-style:solid; }
+    #pk-pres-dlg { border:0; border-radius:12px; padding:0; width:min(680px,94vw); max-height:80vh; color:#212529; background:#fff; box-shadow:0 15px 45px rgba(0,0,0,.35); font-size:14px; }
+    #pk-pres-dlg::backdrop { background:rgba(0,0,0,.45); }
+    #pk-pres-dlg header { all:unset; display:flex; align-items:center; justify-content:space-between; padding:12px 16px; border-bottom:1px solid #dee2e6; font-weight:600; }
+    #pk-pres-dlg header button { border:0; background:none; font-size:22px; line-height:1; color:inherit; }
+    #pk-pres-body { padding:8px 16px 14px; overflow:auto; max-height:calc(80vh - 52px); }
+    #pk-pres-body table { width:100%; border-collapse:collapse; }
+    #pk-pres-body th { text-align:left; font-weight:600; color:#6c757d; font-size:12px; }
+    #pk-pres-body th, #pk-pres-body td { padding:6px 8px 6px 0; border-bottom:1px solid #eee; vertical-align:top; overflow-wrap:anywhere; }
+    #pk-pres-body small { color:#6c757d; }
+</style>
+<dialog id="pk-pres-dlg" aria-labelledby="pk-pres-title">
+    <header><span id="pk-pres-title"></span><button type="button" title="Fechar" aria-label="Fechar">&times;</button></header>
+    <div id="pk-pres-body"></div>
+</dialog>
+<script>
+(function () {
+    var dlg = document.getElementById('pk-pres-dlg'), body = document.getElementById('pk-pres-body'), title = document.getElementById('pk-pres-title'), seq = 0;
+    function esc(s) { var d = document.createElement('div'); d.textContent = s; return d.innerHTML; }
+    function ago(s) { return s < 60 ? 'agora' : s < 3600 ? 'há ' + Math.floor(s / 60) + ' min' : 'há ' + Math.floor(s / 3600) + ' h'; }
+    function table(head, rows) { return '<table><thead><tr>' + head.map(function (h) { return '<th>' + h + '</th>'; }).join('') + '</tr></thead><tbody>' + rows.join('') + '</tbody></table>'; }
+    var views = {
+        users: ['Quem está ligado', function (d) {
+            if (!d.users.length) return 'Ninguém.';
+            return table(['Utilizador', 'Estado', 'Último sinal'], d.users.map(function (u) {
+                return '<tr><td>' + esc(u.name) + (u.username && u.username !== u.name ? ' <small>' + esc(u.username) + '</small>' : '') + '</td><td>' +
+                    (u.online ? '<i class="bi bi-circle-fill" style="color:#198754;font-size:.7em"></i> ligado' : '<i class="bi bi-circle" style="color:#6c757d;font-size:.7em"></i> autenticado') +
+                    (u.sessions > 1 ? ' <small>· ' + u.sessions + ' sessões</small>' : '') + '</td><td>' + ago(u.ago) + '</td></tr>';
+            })) + '<p style="margin:10px 0 0"><small>Ligado: tem o PK aberto agora. Autenticado: tem a sessão iniciada, mas a página fechada ou suspensa.</small></p>';
+        }],
+        failed: ['Logins errados nas últimas 24 h', function (d) {
+            var note = '<p style="margin:10px 0 0"><small>Depois de 5 falhas em 15 minutos o PK recusa o login sem o registar, por isso as tentativas podem ter sido mais.</small></p>';
+            if (!d.failed.length) return 'Nenhum.' + note;
+            return table(['Quando', 'Nome escrito', 'Endereço IP', ''], d.failed.map(function (f) {
+                return '<tr><td style="white-space:nowrap">' + new Date(f.at * 1000).toLocaleString('pt-PT', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' }) + '</td><td>' + esc(f.username) + '</td><td>' + esc(f.ip) + '</td><td><small>' +
+                    (f.known ? 'utilizador do PK' : 'nome desconhecido no PK') + (f.later_ok ? ' · entrou depois' : '') + '</small></td></tr>';
+            })) + note;
+        }]
+    };
+    function open(kind) {
+        var my = ++seq;
+        title.textContent = views[kind][0];
+        body.textContent = 'A carregar…';
+        if (!dlg.open) dlg.showModal();
+        fetch('api/presence.php?list=' + kind, { credentials: 'same-origin', cache: 'no-store' })
+            .then(function (r) { return r.json(); })
+            .then(function (d) { if (my !== seq) return; if (d.error) body.textContent = d.error; else body.innerHTML = views[kind][1](d); })
+            .catch(function () { if (my === seq) body.textContent = 'Não foi possível carregar a lista.'; });
+    }
+    [['pk-pres-users', 'users'], ['pk-pres-failed', 'failed']].forEach(function (x) {
+        var el = document.getElementById(x[0]);
+        if (!el || !el.classList.contains('pk-pres-btn')) return;
+        el.addEventListener('click', function () { open(x[1]); });
+        el.addEventListener('keydown', function (e) { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); open(x[1]); } });
+    });
+    dlg.addEventListener('click', function (e) { if (e.target === dlg || e.target.closest('header button')) dlg.close(); });
+})();
+</script>
+
 <!-- Presença: sinal de página aberta e contadores do cabeçalho -->
 <script>
 (function () {
@@ -1990,7 +2052,7 @@ document.addEventListener('keydown', e => {
                 var b = users.querySelectorAll('b');
                 b[0].textContent = d.online;
                 b[1].textContent = d.sessions;
-                users.title = d.online + ' com o PK aberto agora · ' + d.sessions + ' com sessão iniciada nas últimas 24 h';
+                users.title = d.online + ' com o PK aberto agora · ' + d.sessions + ' com sessão iniciada nas últimas 24 h · clica para ver quem';
                 failed.querySelector('b').textContent = d.failed === null ? '–' : d.failed;
             })
             .catch(function () {});

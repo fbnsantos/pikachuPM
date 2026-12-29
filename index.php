@@ -148,6 +148,7 @@ $tabs = [
             'inventario'  => 'Inventário',
             'remote_shell' => 'Shell remota',
             'broker'       => 'MQTT & WebRTC',
+            'mqtt_client'  => 'Cliente MQTT',
             'shellmq'      => 'ShellMQ',
             's3'           => 'Object Storage (S3)',
             'aiimage'      => 'AI Image',
@@ -187,6 +188,10 @@ if (!empty($allowed_tabs_for_user)) {
     // Quem tem acesso a Research Ideas também vê "Onde Publicar"
     if (in_array('research_ideas', $allowed_tabs_for_user) && !in_array('publication_venues', $allowed_tabs_for_user)) {
         $allowed_tabs_for_user[] = 'publication_venues';
+    }
+    // Quem tem acesso a MQTT & WebRTC também vê o "Cliente MQTT"
+    if (in_array('broker', $allowed_tabs_for_user) && !in_array('mqtt_client', $allowed_tabs_for_user)) {
+        $allowed_tabs_for_user[] = 'mqtt_client';
     }
     $filtered_tabs = [];
     foreach ($tabs as $key => $value) {

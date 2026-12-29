@@ -893,6 +893,7 @@ if ($has_local_auth) {
         'equipment'                  => 'Infraestrutura',
         'remote_shell'               => 'Shell remota',
         'broker'                     => 'MQTT & WebRTC',
+        'mqtt_client'                => 'Cliente MQTT',
         'shellmq'                    => 'ShellMQ',
         's3'                         => 'Object Storage (S3)',
         'aiimage'                    => 'AI Image',

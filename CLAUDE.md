@@ -366,6 +366,12 @@ Chat estilo Teams. Canais = sprints, protótipos e leads; membros = `responsavel
 
 ---
 
+## Actualização do servidor — `git.php`
+
+Página autónoma (fora do `index.php`), só para `admin_users` com sessão; `pull` e bundle pedem a password e têm CSRF. Três acções: testar ligação (só leitura), `git pull --ff-only`, e carregar `pk.bundle` (`git bundle create ~/pk.bundle main`; verificar ou aplicar com `merge --ff-only`). Saída em directo, com tempo limite por comando. O servidor está numa VPN e pode não ter saída para o GitHub.
+
+---
+
 ## Notas de ambiente
 
 - **PWA / Android Chrome**: nunca usar `window.location.reload()` para forçar update de SW. Usar navegação com `?_sw=timestamp`.

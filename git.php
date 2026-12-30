@@ -1,6 +1,7 @@
 <?php
 // git.php — Actualizar o PK: diagnóstico da ligação, git pull, ou carregamento de um pk.bundle.
-// Só administradores com sessão iniciada; o que altera código pede outra vez a password.
+// Qualquer pedido ao URL faz o git pull (como o webhook do GitHub). A página, o diagnóstico e o bundle são só
+// para administradores (git.php?auto=0 para abrir sem actualizar; "Actualizar" e "Aplicar" pedem a password).
 // Autónomo de propósito (não depende do index.php), para funcionar mesmo com um tab partido.
 
 ini_set('session.gc_maxlifetime', 86400);   // como no login.php, para não expirar sessões dos outros
@@ -17,6 +18,24 @@ function h($s): string { return htmlspecialchars((string)$s, ENT_QUOTES | ENT_SU
 function gu_stop(int $code, string $html): void {
     http_response_code($code);
     exit('<!DOCTYPE html><meta charset="utf-8"><title>Actualizar PK</title><p style="font:16px sans-serif">' . $html . '</p>');
+}
+
+// ── Actualização sem sessão (webhook do GitHub ou abrir o URL) ───
+// Só traz a última versão do próprio repositório (pull --ff-only). Quem não tem sessão vê apenas o
+// resultado; diagnóstico e carregamento de bundle continuam só para administradores.
+if (isset($_SERVER['HTTP_X_GITHUB_EVENT']) || (!isset($_SESSION['username']) && !isset($_POST['action']))) {
+    define('GU_PLAIN', true);
+    session_write_close();
+    header('Content-Type: text/plain; charset=utf-8');
+    set_time_limit(0);
+    ignore_user_abort(true);   // o GitHub desliga ao fim de 10 s; a actualização continua
+    if (!gu_lock()) { http_response_code(409); exit("Já há uma actualização a correr.\n"); }
+    ob_start();                // os detalhes dos comandos não saem para fora
+    $ok = update_auto();
+    ob_end_clean();
+    error_log('PK git.php (sem sessão): ' . ($ok ? 'na versão ' . git_val(['rev-parse', 'HEAD']) : 'falhou'));
+    if (!$ok) http_response_code(500);
+    exit($ok ? 'OK — versão ' . git_val(['rev-parse', '--short', 'HEAD']) . "\n" : "Falhou — entra no PK como administrador e abre esta página para ver porquê.\n");
 }
 
 // ── Acesso ───────────────────────────────────────────────────────
@@ -55,6 +74,7 @@ function gu_password_ok(PDO $pdo, string $pass): ?string {
 // ── Saída em directo ─────────────────────────────────────────────
 function out(string $text, string $cls = ''): void {
     $text = preg_replace('~((?:https?|ssh)://)[^/@\s]+@~', '$1***@', $text);   // nunca mostrar credenciais de URLs
+    if (defined('GU_PLAIN')) { echo $text; return; }   // webhook: texto simples, enviado só no fim (para o código HTTP contar)
     echo $cls ? '<span class="' . $cls . '">' . h($text) . '</span>' : h($text);
     @ob_flush(); flush();
 }
@@ -220,6 +240,29 @@ function update_bundle(string $file, bool $apply): bool {
     return git(['merge', '--ff-only', 'FETCH_HEAD'], $o, true, 120) === 0;
 }
 
+// Só se há ligação; como a versão anterior compilava o PKMT, aqui compila-se quando ele muda
+function update_auto(): bool {
+    step('A contactar o repositório');
+    if (git(['rev-parse', '--abbrev-ref', 'HEAD'], $branch) !== 0 || trim($branch) !== GU_BRANCH) {
+        line('O servidor não está no ramo ' . GU_BRANCH . ' (ou o git não responde). Nada foi alterado.', 'err');
+        return false;
+    }
+    if (git(['ls-remote', '--heads', 'origin', GU_BRANCH], $o, true, 20) !== 0) {
+        line('Sem ligação ao repositório: nada foi actualizado. Usa "Testar ligação" ou carrega um pk.bundle.', 'err');
+        return false;
+    }
+    $before = git_val(['rev-parse', 'HEAD']);
+    if (!update_pull()) return false;
+    if (git_val(['diff', '--name-only', $before, 'HEAD', '--', 'PKMT'])) build_pkmt();
+    return true;
+}
+/** Uma actualização de cada vez (o cadeado solta-se quando o pedido termina). */
+function gu_lock(): bool {
+    static $f;
+    $f = fopen(sys_get_temp_dir() . '/pk-update-' . md5(__DIR__) . '.lock', 'c');
+    return $f && flock($f, LOCK_EX | LOCK_NB);
+}
+
 // ── Página ───────────────────────────────────────────────────────
 $action = $_SERVER['REQUEST_METHOD'] === 'POST' ? (string)($_POST['action'] ?? '') : '';
 $error = null;
@@ -235,6 +278,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         elseif ($err !== UPLOAD_ERR_OK) $error = "O envio falhou (erro $err).";
     }
 }
+// Abrir a página actualiza logo (a sessão de administrador já foi confirmada acima)
+if ($_SERVER['REQUEST_METHOD'] === 'GET' && ($_GET['auto'] ?? '1') !== '0') $action = 'auto';
 session_write_close();   // não prender o resto do PK enquanto isto corre
 ?>
 <!DOCTYPE html>
@@ -302,8 +347,7 @@ git bundle create ~/pk.bundle <?= h(GU_BRANCH) ?></pre>
     while (ob_get_level()) ob_end_flush();
     echo str_repeat(' ', 4096), "\n";              // força o browser a começar a mostrar
 
-    $lock = fopen(sys_get_temp_dir() . '/pk-update-' . md5(__DIR__) . '.lock', 'c');
-    if (!$lock || !flock($lock, LOCK_EX | LOCK_NB)) {
+    if (!gu_lock()) {
         line('Já há uma actualização a correr. Espera que termine.', 'err');
     } else {
         line('Início: ' . date('Y-m-d H:i:s') . ' · ' . $_SESSION['username']);
@@ -313,7 +357,9 @@ git bundle create ~/pk.bundle <?= h(GU_BRANCH) ?></pre>
             line('O servidor não está no ramo ' . GU_BRANCH . ' (ou o git não responde). Nada foi alterado.', 'err');
         } else {
             $file = null;
-            if ($action === 'pull') {
+            if ($action === 'auto') {
+                $ok = update_auto();
+            } elseif ($action === 'pull') {
                 $ok = update_pull();
             } else {
                 $file = tempnam(sys_get_temp_dir(), 'pkbundle');

@@ -368,7 +368,7 @@ Chat estilo Teams. Canais = sprints, protótipos e leads; membros = `responsavel
 
 ## Actualização do servidor — `git.php`
 
-Página autónoma (fora do `index.php`), só para `admin_users` com sessão; `pull` e bundle pedem a password e têm CSRF. Três acções: testar ligação (só leitura), `git pull --ff-only`, e carregar `pk.bundle` (`git bundle create ~/pk.bundle main`; verificar ou aplicar com `merge --ff-only`). Saída em directo, com tempo limite por comando. O servidor está numa VPN e pode não ter saída para o GitHub.
+Página autónoma (fora do `index.php`); a página e os botões são só para `admin_users`; `pull` e bundle pedem a password e têm CSRF. Abrir a página (GET) faz logo o `git pull` sem password (`?auto=0` para não fazer). Três acções nos botões: testar ligação (só leitura), `git pull --ff-only`, e carregar `pk.bundle` (`git bundle create ~/pk.bundle main`; verificar ou aplicar com `merge --ff-only`). Sem sessão (webhook do GitHub ou abrir o URL) faz o mesmo `pull`, sem segredo, e responde só OK/Falhou (decisão do utilizador). Saída em directo, com tempo limite por comando. O servidor está numa VPN e pode não ter saída para o GitHub.
 
 ---
 
